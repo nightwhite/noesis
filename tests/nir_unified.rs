@@ -1015,13 +1015,13 @@ end
 fn lower_n2_own_and_contracts_lossless_noeb_v2_roundtrip() {
     let src = "\
 !N2
-fn checked_get (%0:ro<f32> %1:usize) -> f32
+fn checked_get %0:ro<f32> %1:usize -> f32
   requires < %1 len(%0)
   %2:f32 = ld %0 %1
   ret %2
 end
 
-fn make_and_sum (%0:usize) -> f32
+fn make_and_sum %0:usize -> f32
   guard <= 1 %0
   own_alloc %1:own<f32> %0
   own_mut %2:mut<f32> %1
