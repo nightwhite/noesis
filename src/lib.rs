@@ -17,6 +17,7 @@ pub mod ir;
 pub mod jit;
 pub mod lens;
 pub mod mcp;
+pub mod net_std;
 pub mod nir;
 pub mod parallel;
 pub mod parser;
