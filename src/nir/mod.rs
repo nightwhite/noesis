@@ -9,6 +9,7 @@ pub mod codec;
 pub mod hash;
 pub mod interp;
 pub mod ir;
+pub mod llvm;
 pub mod lower_n1;
 pub mod lower_n2;
 pub mod opt;
@@ -22,6 +23,11 @@ pub use ir::{
     BlockId, NirBinOp, NirBlock, NirConst, NirDialect, NirFunction, NirInst, NirLoopHint,
     NirLoopKind, NirModule, NirOperand, NirParam, NirSchema, NirSchemaField, NirSlot,
     NirTerminator, NirType, NirUnaryOp, SlotId, ValueId,
+};
+pub use llvm::{
+    compile_nir_llvm, detect_archiver, detect_llvm_clang, emit_llvm_ir, emit_llvm_ir_detailed,
+    CrateType, LlvmBuildOptions, LlvmBuildOutput, LlvmEmitOutput, LlvmError, TargetSpec,
+    TargetTriple,
 };
 pub use lower_n1::{lower_n1_module, REFLEX_ENTRY_FN};
 pub use lower_n2::lower_n2_module;
