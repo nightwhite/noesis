@@ -1,0 +1,7 @@
+!N2
+
+// Negative Conformance Fixture: E3001 (Unproven OOB Index + Concrete Witness + 1-Turn Patch)
+fn unproven_oob_load %0:ro<i32> %1:usize -> i32
+  %2:i32 = ld %0 %1
+  ret %2
+end

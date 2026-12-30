@@ -1,0 +1,9 @@
+!N2
+
+// Negative Conformance Fixture: E3004 (Attempted Mutation of Read-Only ro<T> Slice)
+fn mutate_ro_slice %0:ro<i32> -> void
+  %1:usize = len %0
+  guard <= 1 %1
+  st %0 0 99
+  ret
+end

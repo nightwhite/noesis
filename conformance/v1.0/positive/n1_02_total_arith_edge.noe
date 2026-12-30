@@ -1,0 +1,11 @@
+// Conformance v1.0 Positive Fixture: !N1 Scalar Total-Arithmetic Edge Cases
+// Covers: div-by-zero -> 0, euclid-mod-by-zero -> 0, sqrt(neg) -> 0,
+//         pow(neg, non-int) -> 0, ordered clamp, lazy select, floor, sin.
+!N1 2
+= / r0 0
+= M r0 0
+= Q - 0 B r0
+= P -2 0.5
+= K + r0 r1 -10 10
+= ? > r0 r1 + r2 + r3 + r4 + r5 r6 - r6 F r1
+@ + r7 * 0.25 S + r0 r1

@@ -1,0 +1,282 @@
+{
+  "spec_version": "1.0",
+  "edition": "2026",
+  "container_magic": "NOE\\x02",
+  "hash_algorithm": "BLAKE3-256",
+  "spec_document": "docs/SPEC-v1.0.md",
+  "positive": [
+    {
+      "id": "n1_01_reflex_capsule",
+      "path": "positive/n1_01_reflex_capsule.noe",
+      "dialect": "!N1",
+      "category": "reflex_capsule_q8_generator",
+      "description": "!N1 reflex capsule with inline @Q8 cell, V/W/L/K/?/G/i0/D/X/Z/R total ops"
+    },
+    {
+      "id": "n1_02_total_arith_edge",
+      "path": "positive/n1_02_total_arith_edge.noe",
+      "dialect": "!N1",
+      "category": "reflex_scalar_total_arith",
+      "description": "!N1 scalar total-arithmetic edge cases (div/0, mod/0, sqrt(neg), pow(neg,0.5), clamp, lazy select)"
+    },
+    {
+      "id": "n2_01_scalars_i128_bitops",
+      "path": "positive/n2_01_scalars_i128_bitops.noe",
+      "dialect": "!N2",
+      "category": "scalars_i128_zero_ub_bitops",
+      "description": "All integer widths i8..i128/u8..u128/usize, zero-safe div/rem & MIN/-1, masked shifts, saturating arithmetic, clz/ctz/popcnt/rotl/rotr/bswap/bitrev/mul_hi"
+    },
+    {
+      "id": "n2_02_floats_f16_bf16",
+      "path": "positive/n2_02_floats_f16_bf16.noe",
+      "dialect": "!N2",
+      "category": "floats_f16_bf16_f32_f64",
+      "description": "IEEE-754 f64/f32 (clamped total sqrt) and soft-float f16/bf16 RNE arithmetic, FMA, casts, and slice reduction"
+    },
+    {
+      "id": "n2_03_portable_simd",
+      "path": "positive/n2_03_portable_simd.noe",
+      "dialect": "!N2",
+      "category": "portable_simd_vec",
+      "description": "Portable SIMD vec<f32,4> & vec<i32,4>: v_splat, v_load, v_store, v_fma, v_div(0), v_cmp_gt, v_select, v_hadd/v_hmax/v_hmin, v_extract, v_shuffle"
+    },
+    {
+      "id": "n2_04_schema_soa_res_try",
+      "path": "positive/n2_04_schema_soa_res_try.noe",
+      "dialect": "!N2",
+      "category": "schema_soa_res_try_ret",
+      "description": "Columnar schema align(64), soa_ro/soa_mut, col_ro/col_mut, res<T,E> (DirectInt/X86Pair/SretByval), ok/err/is_ok/unwrap_ok/unwrap_err/try_ret"
+    },
+    {
+      "id": "n2_05_own_arena_split",
+      "path": "positive/n2_05_own_arena_split.noe",
+      "dialect": "!N2",
+      "category": "linear_own_arena_split_mut",
+      "description": "Linear move-only own<T> (own_alloc align, own_ro/mut/move/free), bump arena_alloc align(64), and disjoint split_mut"
+    },
+    {
+      "id": "n2_06_contracts_octagon_0bc",
+      "path": "positive/n2_06_contracts_octagon_0bc.noe",
+      "dialect": "!N2",
+      "category": "contracts_octagon_presburger_0bc",
+      "description": "Interprocedural requires/ensures contracts, guard_pow2 bitmask theorem, 2D mul_checked affine matrix theorem, Conservation-of-Span binary search (0 BCs)"
+    },
+    {
+      "id": "n2_07_q8_inline_table",
+      "path": "positive/n2_07_q8_inline_table.noe",
+      "dialect": "!N2",
+      "category": "inline_q8_reflex_table",
+      "description": "Inline @Q8 Reflex Cell in !N2 with statically bounds-proven q8_ld and reduce_add"
+    },
+    {
+      "id": "n2_08_frontend_struct_enum_dyn",
+      "path": "positive/n2_08_frontend_struct_enum_dyn.noe",
+      "dialect": "!N2-extended",
+      "category": "extended_frontend_struct_enum_dyn_closure_utf8",
+      "description": "Extended frontend: const/const_table, struct, [T;N], enum/match, generics <T:Ord>, interface/impl/dyn<I>, explicit-capture closure, fn_ref/call_fn, RFC 3629 str_validate"
+    },
+    {
+      "id": "n2_09_trusted_pal_boundary",
+      "path": "positive/n2_09_trusted_pal_boundary.noe",
+      "dialect": "!N2-trusted",
+      "category": "trusted_pal_ffi_mmio_repr_c",
+      "source_blake3_256": "8318bf74eaed8f03009a9645b67c7534191d13c773c80ec9be09ed64c27d8e7a",
+      "capabilities": ["ffi", "mmio"],
+      "description": "Isolated !N2 trusted [ffi, mmio] PAL boundary with repr(C) struct, extern \"C\" call, and volatile MMIO load/store"
+    }
+  ],
+  "negative": [
+    {
+      "id": "e1001_syntax_error",
+      "path": "negative/e1001_syntax_error.noe",
+      "expected_code": "E1001",
+      "phase": "parse",
+      "category": "syntax_error"
+    },
+    {
+      "id": "e2001_type_mismatch",
+      "path": "negative/e2001_type_mismatch.noe",
+      "expected_code": "E2001",
+      "phase": "typecheck",
+      "category": "type_mismatch"
+    },
+    {
+      "id": "e2002_undefined_reg",
+      "path": "negative/e2002_undefined_reg.noe",
+      "expected_code": "E2002",
+      "phase": "typecheck",
+      "category": "undefined_register"
+    },
+    {
+      "id": "e3001_unproven_oob_witness",
+      "path": "negative/e3001_unproven_oob_witness.noe",
+      "expected_code": "E3001",
+      "phase": "prover",
+      "requires_witness": true,
+      "requires_patch": true,
+      "category": "unproven_bounds_oob"
+    },
+    {
+      "id": "e3002_mut_alias_violation",
+      "path": "negative/e3002_mut_alias_violation.noe",
+      "expected_code": "E3002",
+      "phase": "prover",
+      "requires_patch": true,
+      "category": "mutable_slice_aliasing"
+    },
+    {
+      "id": "e3003_ssa_immutability",
+      "path": "negative/e3003_ssa_immutability.noe",
+      "expected_code": "E3003",
+      "phase": "prover",
+      "category": "ssa_immutability"
+    },
+    {
+      "id": "e3004_ro_slice_mutation",
+      "path": "negative/e3004_ro_slice_mutation.noe",
+      "expected_code": "E3004",
+      "phase": "prover",
+      "requires_patch": true,
+      "category": "ro_slice_mutation"
+    },
+    {
+      "id": "e3005_contract_violation_witness",
+      "path": "negative/e3005_contract_violation_witness.noe",
+      "expected_code": "E3005",
+      "phase": "prover",
+      "requires_witness": true,
+      "requires_patch": true,
+      "category": "requires_contract_violation"
+    },
+    {
+      "id": "e3006_own_use_after_move",
+      "path": "negative/e3006_own_use_after_move.noe",
+      "expected_code": "E3006",
+      "phase": "prover",
+      "requires_patch": true,
+      "category": "own_use_after_move"
+    },
+    {
+      "id": "e3006_own_leak",
+      "path": "negative/e3006_own_leak.noe",
+      "expected_code": "E3006",
+      "phase": "prover",
+      "requires_patch": true,
+      "category": "own_memory_leak"
+    },
+    {
+      "id": "e3007_parallel_data_race",
+      "path": "negative/e3007_parallel_data_race.noe",
+      "expected_code": "E3007",
+      "phase": "parallel",
+      "category": "parallel_data_race"
+    },
+    {
+      "id": "e3008_app_unsafe_extern",
+      "path": "negative/e3008_app_unsafe_extern.noe",
+      "expected_code": "E3008",
+      "phase": "trusted",
+      "category": "iron_law_app_extern_forbidden"
+    },
+    {
+      "id": "e3008_app_trusted_mmio",
+      "path": "negative/e3008_app_trusted_mmio.noe",
+      "expected_code": "E3008",
+      "phase": "trusted",
+      "category": "iron_law_app_mmio_forbidden"
+    },
+    {
+      "id": "e3008_trusted_under_forbid_all",
+      "path": "negative/e3008_trusted_under_forbid_all.noe",
+      "expected_code": "E3008",
+      "phase": "trusted",
+      "category": "trusted_forbid_all_default_policy"
+    }
+  ],
+  "golden_noeb_v2": [
+    {
+      "path": "golden_noeb_v2/n1_01_reflex_capsule.noeb",
+      "source": "positive/n1_01_reflex_capsule.noe",
+      "dialect": "reflex-n1",
+      "extended_frontend": false,
+      "bytes": 242,
+      "blake3_256": "41b7d893da77dd68c0022214770152b614666ffa89a09a8d3df80b2a13ec32ae"
+    },
+    {
+      "path": "golden_noeb_v2/n1_02_total_arith_edge.noeb",
+      "source": "positive/n1_02_total_arith_edge.noe",
+      "dialect": "reflex-n1",
+      "extended_frontend": false,
+      "bytes": 179,
+      "blake3_256": "70ac9d13d5f030a4ad606f65addfd64039eec855d97be238a9b291095a6feb4a"
+    },
+    {
+      "path": "golden_noeb_v2/n2_01_scalars_i128_bitops.noeb",
+      "source": "positive/n2_01_scalars_i128_bitops.noe",
+      "dialect": "systems-n2",
+      "extended_frontend": false,
+      "bytes": 418,
+      "blake3_256": "4e3cd0810f08bb050691910ce723b3956c802c33dcc0d74d339aff5aab106d6c"
+    },
+    {
+      "path": "golden_noeb_v2/n2_02_floats_f16_bf16.noeb",
+      "source": "positive/n2_02_floats_f16_bf16.noe",
+      "dialect": "systems-n2",
+      "extended_frontend": false,
+      "bytes": 296,
+      "blake3_256": "4a774e5b78221d7dd2812cd36031c4618353d60b3b9826fffbed067d36b90114"
+    },
+    {
+      "path": "golden_noeb_v2/n2_03_portable_simd.noeb",
+      "source": "positive/n2_03_portable_simd.noe",
+      "dialect": "systems-n2",
+      "extended_frontend": false,
+      "bytes": 345,
+      "blake3_256": "d5dec6b9787435372b956c7ba0380126d61ec759fd0666981196689512ee7205"
+    },
+    {
+      "path": "golden_noeb_v2/n2_04_schema_soa_res_try.noeb",
+      "source": "positive/n2_04_schema_soa_res_try.noe",
+      "dialect": "systems-n2",
+      "extended_frontend": false,
+      "bytes": 632,
+      "blake3_256": "def01c3958922481061da3436d7c8b499d6d1a0a1b18cedad529fcb4d6c25c46"
+    },
+    {
+      "path": "golden_noeb_v2/n2_05_own_arena_split.noeb",
+      "source": "positive/n2_05_own_arena_split.noe",
+      "dialect": "systems-n2",
+      "extended_frontend": false,
+      "bytes": 686,
+      "blake3_256": "ec64531a4279665183194d7b9db58dfe5a72452dfdab76cc298e9bd6c1e0307f"
+    },
+    {
+      "path": "golden_noeb_v2/n2_06_contracts_octagon_0bc.noeb",
+      "source": "positive/n2_06_contracts_octagon_0bc.noe",
+      "dialect": "systems-n2",
+      "extended_frontend": false,
+      "bytes": 500,
+      "blake3_256": "e5d0a106d24facd63b7c0e7ba77fca3341a5003d1a83dba7e14da56f9386fc71"
+    },
+    {
+      "path": "golden_noeb_v2/n2_07_q8_inline_table.noeb",
+      "source": "positive/n2_07_q8_inline_table.noe",
+      "dialect": "systems-n2",
+      "extended_frontend": false,
+      "bytes": 168,
+      "blake3_256": "c59abdfeb63a3688c7e0428468772b6287d37eda12563c3f0175971bd247b8bb"
+    },
+    {
+      "path": "golden_noeb_v2/n2_08_frontend_struct_enum_dyn.noeb",
+      "source": "positive/n2_08_frontend_struct_enum_dyn.noe",
+      "dialect": "systems-n2",
+      "extended_frontend": true,
+      "bytes": 1530,
+      "blake3_256": "75cc69e65fea21e6dd33392b0079a6204f0ee57835bc453686c377cb47499335"
+    }
+  ],
+  "abi_fixtures": [
+    "abi/abi_vectors.json",
+    "abi/c11_abi_probe.c"
+  ]
+}

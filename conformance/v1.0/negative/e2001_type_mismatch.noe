@@ -1,0 +1,7 @@
+!N2
+
+// Negative Conformance Fixture: E2001 (Type Mismatch)
+fn type_mismatch %0:i32 %1:f32 -> i32
+  %2:i32 = add %0 %1
+  ret %2
+end

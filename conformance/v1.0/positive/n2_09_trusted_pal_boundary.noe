@@ -1,0 +1,23 @@
+!N2 trusted [ffi, mmio] "Conformance v1.0 trusted PAL boundary fixture"
+
+repr(C) struct PalPacket
+  tag: u8
+  flags: u16
+  seq: u32
+  timestamp: u64
+  samples: [u16; 3]
+  tail: u8
+end
+
+extern "C" fn abs %x:i32 -> i32
+
+fn pal_abs %x:i32 -> i32
+  %r:i32 = extern_call abs %x
+  ret %r
+end
+
+fn pal_mmio_write_read %reg:ptr<u32> %val:u32 -> u32
+  volatile_st u32 %reg 0 %val
+  %out:u32 = volatile_ld u32 %reg 0
+  ret %out
+end
