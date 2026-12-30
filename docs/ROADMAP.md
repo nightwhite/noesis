@@ -74,7 +74,7 @@ To deliver universal systems modeling power (structs, sum types, generics) while
 | **Machine Scalars & Wide Vectors** | `i8..i128`, `u8..u128`, `usize`, `f16/bf16/f32/f64`, `bool`, native `vec<T, Lanes>` | Vector lanes and associative horizontal reductions are first-class primitives—no platform-specific `std::arch` `unsafe` intrinsics required |
 | **Structured `schema` & Native `SoA`** | `schema Packet { ts:u64 price:f32 qty:f32 flags:u32 }`, deriving both scalar records and columnar `soa<Packet>` tables | Humans struggle to maintain parallel arrays; AI invokes `col_ro %tbl price` to obtain 64B cache-line-aligned contiguous columns at zero cost, boosting scan throughput **3x–10x** |
 | **Algebraic Sum Types (Tagged Unions)** | `enum Outcome<T, E> { ok(T) err(E) }` + `soa_enum<T>` (separate tag-byte column and payload columns) | Enables SIMD parallel tag filtering for batch state machines and eliminates padding bloat from traditional aligned enums |
-| **Zero-Cost Statically Contracted Generics** | `fn sort<T:Ord> ...` (100% compile-time monomorphization; explicit `dyn<Interface>` for dynamic dispatch) | Preserves Rust's zero-cost abstraction without implicit trait-inference ambiguities or macro black magic |
+| **Zero-Cost Statically Contracted Generics & First-Class Functions** | `fn sort<T:Ord> ...` (100% monomorphization), `interface`/`impl` + explicit `dyn<Interface>`, nested value structs, `[T; N]` fixed arrays, `.rodata` constants, `cfg(...)`, and explicit-capture closures / `fn(...)` pointers | Preserves Rust's full abstraction power (generics, traits, dynamic dispatch, callbacks) without implicit trait-inference or capture-mode ambiguities |
 | **Generational Index Handles** | `id<Schema>` (32/64-bit Arena index) replacing raw-pointer linked lists, trees, and graphs | Eliminates Rust borrow-checker friction and `Arc<Mutex>` overhead for graphs/ASTs/doubly-linked lists; halves handle size and enables zero-cost `memcpy` serialization |
 | **Inline Quantized Reflex Tensors** | `~id` supporting `@Q8`, `@Q4`, `@F16`, `@SparseLUT` | Preserves the code-and-weights isomorphism pioneered in [`src/ir.rs`](../src/ir.rs) for microsecond-level hot-patching |
 
@@ -88,17 +88,18 @@ Inherits Rust's deterministic ownership semantics while eliminating the implicit
    - 90% of dynamic allocations (parse trees, request contexts, scratch buffers, graph nodes) live in explicit scoped or passed arenas (`%a:arena`).
    - Allocation compiles to a **single pointer-bump instruction (~0.3 ns)**; releasing an entire million-node object graph is an **$O(1)$ stack-pointer reset**—orders of magnitude faster than recursive `Drop` traversal in Rust.
 2. **Explicit Ownership & Borrow Capabilities (`own<T>` / `mut<T>` / `ro<T>`)**:
-   - Long-lived heap resources use unique linear move tokens `own<T>` (single-ownership move semantics verified to be consumed exactly once, preventing leaks and double-frees).
+   - Long-lived heap resources use unique linear move tokens `own<T>` (single-ownership move semantics verified to be consumed exactly once with deterministic release, preventing leaks and double-frees).
    - Borrowing is unified into explicit linear slices `ro<T>` and exclusive `mut<T>`, equipped with a built-in **safe divide-and-conquer partition primitive `split_mut %buf %mid -> (%left, %right)`**—the compiler directly proves that the left and right subslices are physically disjoint (`!noalias`), enabling zero-`unsafe` in-place Quicksort, Mergesort, and parallel tree construction.
 
 ---
 
-### Subsystem 3: Formal Zero-`unsafe` Verification Engine (Presburger Arithmetic Solver)
+### Subsystem 3: Formal Zero-`unsafe` Verification Engine, Memory Model & Isolated `trusted` Hardware Boundary
 
-Upgrades the five foundational algebraic theorems in [`src/sys/prover.rs`](../src/sys/prover.rs) into a complete **compile-time linear integer programming & relational abstract interpreter (Presburger / Octagon Domain Solver)**:
+Upgrades the foundational algebraic theorems in [`src/sys/prover.rs`](../src/sys/prover.rs) into a complete **compile-time linear integer programming & relational abstract interpreter (Presburger / Octagon Domain Solver)** backed by a normative formal memory model:
 
-- **Language-Level Iron Law**: User-space `.noe` code has **no `unsafe` keyword**; any `ld` or `st` whose `0 <= index < len` proof cannot be discharged at compile time is rejected with a **concrete Counterexample Witness**.
-- **Proof Coverage**: Automatically proves multi-dimensional matrix tiling, convolution sliding windows (`i - 1`, `i + k`), state-machine cursor advancement (`guard <= %cur_plus_8 %end` enabling 8 consecutive unchecked byte reads), and power-of-two bitmask hash-table addressing (`hash & (cap - 1) < cap`).
+- **Application-Layer Iron Law (`0 unsafe`)**: User-space `.noe` application and library code has **no `unsafe` keyword**; any `ld` or `st` whose `0 <= index < len` proof cannot be discharged at compile time is rejected with a **concrete Counterexample Witness**.
+- **Isolated `trusted` Hardware & FFI Boundary**: For OS kernels, device drivers, custom allocators, and C/GPU library bindings (`libc`/`CUDA`), low-level primitives (`extern "C"`, `repr(C)`, `volatile`/MMIO, inline `asm`) are forbidden in normal packages and permitted **only** inside explicitly capability-gated `trusted` PAL modules audited by `noesis lens`.
+- **Cross-Function Contracts & Soundness Oracle**: `requires`/`ensures` contracts preserve zero-bounds-check proofs across function boundaries, while a normative `MEMORY_MODEL.md` + Miri-grade UB-checking `NIR` interpreter + differential Z3/AFL fuzzer guarantee prover and backend soundness.
 - **Zero Runtime Tax**: Once proven, the backend emits **100% bounds-check-free** native machine code.
 
 ---
@@ -110,37 +111,36 @@ Upgrades the five foundational algebraic theorems in [`src/sys/prover.rs`](../sr
 
 ---
 
-### Subsystem 5: Concurrency, Data Parallelism & Million-IOPS Async Runtime
+### Subsystem 5: Concurrency, Data Parallelism & Cross-Platform Million-IOPS Async Runtime
 
-1. **Compile-Time Data-Race-Free Structured Parallelism (`par_for` / `par_reduce` / `par_join`)**:
-   - Only read-only slices `ro<T>`, scalar values, and `split_mut`-proven disjoint `mut<T>` partitions may be captured across parallel branches—eliminating data races 100% at compile time atop a lock-free work-stealing thread pool.
-2. **Arena Coroutine Frames & Completion-Ring Zero-Copy Async I/O (`io_uring` / `kqueue` / `IOCP`)**:
-   - Sidesteps Rust's `Pin<Box<dyn Future + Send>>` type labyrinth in favor of explicit bounded state-machine coroutines and native completion rings submitting zero-copy `own<u8>` buffers—engineered for ultra-high-throughput gateways, proxies, RPC servers, and storage engines.
+1. **Compile-Time Data-Race-Free Structured Parallelism (`par_for` / `par_reduce` / `par_join`) & `std::sync`**:
+   - Only read-only slices `ro<T>`, scalar values, `atomic<T>` (with explicit memory orderings), and `split_mut`-proven disjoint `mut<T>` partitions may cross parallel scopes atop a lock-free Chase-Lev work-stealing thread pool, complemented by `Mutex<T>`, `RwLock<T>`, lock-free MPMC `Channel<T>`, and TLS.
+2. **Arena Coroutine Frames & Cross-Platform Completion-Ring Async I/O (`io_uring` / `kqueue` / `IOCP`)**:
+   - Sidesteps Rust's `Pin<Box<dyn Future + Send>>` type labyrinth in favor of explicit bounded state-machine coroutines and native completion rings submitting zero-copy `own<u8>` buffers across Linux (`io_uring`), macOS (`kqueue`), and Windows (`IOCP`), paired with complete OS utilities (`process`, `env`, `path`, `signal`, timers).
 
 ---
 
-### Subsystem 6: Standalone Native Compiler Stack (`noesisc` — Cranelift + Direct LLVM/MLIR + Self-Hosting)
+### Subsystem 6: Standalone Native Compiler Stack (`noesisc` — Cranelift + Direct LLVM + Observability + Self-Hosting)
 
-In `v0.2`, [`src/sys/codegen.rs`](../src/sys/codegen.rs) proved the native machine-code loop by emitting controlled C11 into host Clang. Toward `v1.0`, `noesisc` evolves into a standalone industrial compiler with **zero external C compiler dependency**:
+In `v0.2`–`v0.3`, [`src/sys/codegen.rs`](../src/sys/codegen.rs) proved the native machine-code loop by emitting controlled C11 into host Clang. Toward `v1.0`, `noesisc` evolves into a standalone industrial compiler with **zero external C compiler dependency**:
 
 1. **Unified Intermediate Representation (`NIR` — Noesis IR)**: Textual `.noe` and compact binary `.noeb` maintain a strict lossless bijective isomorphism.
-2. **Mid-End Superoptimizer**:
-   - E-Graph Equality Saturation for algebraic simplification;
-   - Automatic `AoS -> SoA` vectorization layout rewrites and polyhedral loop tiling;
-   - Optional **hardware performance-counter closed-loop autotuning (`noesisc --autotune`)** to measure microkernel throughput on target CPUs/GPUs and lock optimal unroll and tiling factors.
-3. **Dual Native Code Generation Backends**:
-   - **Ultra-Fast Backend (Cranelift JIT / AOT)**: Sub-millisecond compilation tailored for AI agents evaluating tens of thousands of code mutations per second in heuristic-learning loops.
-   - **Peak-Performance Backend (Direct LLVM / MLIR)**: Directly attaches scoped `!noalias` metadata, `nuw`/`nsw` proven non-overflow flags, and scoped `reassoc`/`contract` vectorization attributes—targeting `x86_64`, `aarch64`, `riscv64`, `wasm32-simd128`, and GPU kernels.
-4. **Stage-2 Compiler Self-Hosting**: AI Coding Agents rewrite `noesisc`'s parser, formal prover, and mid-end optimization passes in Noesis itself, passing full `Stage-2` bootstrap verification.
+2. **Mid-End Superoptimizer & Query-Based Incremental Engine**:
+   - E-Graph Equality Saturation for algebraic simplification, automatic `AoS -> SoA` layout lowering, and portable `vec<T, Lanes>` SIMD lowering;
+   - Demand-driven BLAKE3 query compilation caching AST, Presburger proofs, monomorphized `NIR`, and object artifacts for sub-second warm rebuilds.
+3. **Dual Native Code Generation Backends, Tier-1 Multi-Arch & Debug Observability**:
+   - **Ultra-Fast Backend (Cranelift JIT / AOT)**: Sub-millisecond compilation (`< 2 ms`) tailored for AI agents evaluating thousands of mutations per second.
+   - **Peak-Performance Backend (Direct LLVM IR + Linker + LTO/PGO)**: Directly attaches scoped `!noalias`, `nuw`/`nsw`, and `reassoc`/`contract` metadata—shipping Tier-1 targets (`x86_64`/`aarch64` Linux, Apple Silicon macOS, Windows MSVC, `wasm32-simd128`, and bare-metal `riscv64`/`ARM Cortex-M` `no_std`) plus full **DWARF/PDB debug & `perf`/Flamegraph profiling symbols**.
+4. **Stage-2 Compiler Self-Hosting**: AI Coding Agents rewrite `noesisc`'s parser, formal prover, and mid-end optimization passes in Noesis itself, passing deterministic `Stage-2` bootstrap verification (`sha256(Stage-1) == sha256(Stage-2)`).
 
 ---
 
-### Subsystem 7: Content-Addressed Module System (Merkle Package Graph) & Dual-Tier Standard Library
+### Subsystem 7: Content-Addressed Module System, CLI Suite & Production Standard Library
 
-- **End of Naming Collisions & Dependency Hell**: Functions, schemas, and modules are uniquely addressed by the **BLAKE3 semantic hash** of their canonical AST (human-readable aliases exist only in project entry manifests). Transitive dependencies never collide on symbol names, global incremental build caches achieve 100% exact reuse, and LLMs can retrieve globally verified skill capsules directly by type signature and contract.
-- **Dual-Tier Standard Library**:
-  - `noesis::core` (zero OS dependency, `no_std`): linear arenas, containers (`SoA` dynamic tables, SwissTable hash tables, B-Trees, RingBuffers), SIMD algorithms, zero-copy UTF-8/JSON/binary codecs, cryptographic hashes, and quantized tensor kernels.
-  - `noesis::std` (OS layer): threads and work-stealing parallel scheduler, completion-driven async network/file I/O, high-resolution clocks, processes, and FFI bridges.
+- **End of Naming Collisions & Dependency Hell**: Functions, schemas, and modules are uniquely addressed by the **BLAKE3 semantic hash** of their canonical AST, backed by a signed content-addressed registry protocol, offline `noesis vendor`, and built-in `noesis test`, `noesis bench`, and `noesis fmt`.
+- **Dual-Tier Production Standard Library**:
+  - `noesis::core` (zero OS dependency, `no_std`): linear arenas, containers (`arena_vec`, `SoA` tables, SwissTable, B-Tree, RingBuffer), SIMD sort, zero-copy UTF-8/JSON/LZ4/Zstd/regex codecs, constant-time cryptography (`BLAKE3`, `SHA-256`, `Ed25519`, `X25519`, `ChaCha20-Poly1305`), and quantized `@Q8` tensor kernels.
+  - `noesis::std` (OS layer): work-stealing scheduler, `std::sync`, completion-driven async TCP/UDP/HTTP/TLS 1.3/HTTPS, buffered FS, CSPRNG, processes, env/path/signals, and clocks.
 
 ---
 
@@ -157,7 +157,7 @@ Humans need `rust-analyzer`; AI agents need **zero-hallucination generation cons
 
 ### Subsystem 9: Human Trust & Formal Verification Boundary (`noesis lens`)
 
-- **`noesis lens` Endgame**: Projects any `.noe`/`.noeb` artifact into a **Formal Safety Audit Certificate** (peak memory upper bound, 100% bounds-check elimination proof tree, zero-UB guarantee) alongside **interactive dataflow graphs and high-level Rust-style pseudocode views**—removing black-box concerns for enterprise production review and compliance.
+- **`noesis lens` Endgame**: Projects any `.noe`/`.noeb` artifact into a **Formal Safety Audit Certificate** (peak memory upper bound, 100% bounds-check elimination proof tree, isolated `trusted` FFI audit summary, zero-UB guarantee) alongside **interactive dataflow graphs and high-level Rust-style pseudocode views**—removing black-box concerns for enterprise production review and compliance.
 
 ---
 
@@ -167,31 +167,32 @@ Humans need `rust-analyzer`; AI agents need **zero-hallucination generation cons
 
 ---
 
-## 3. Phased Evolution Roadmap (`v0.1` → `v1.0`)
+## 3. Phased Evolution Roadmap (`v0.1` → `v1.0` — 100% Rust-Peer 40-PR Master Plan)
 
-Execution progresses milestone by milestone, with each milestone delivering a self-contained, releasable, and formally verifiable checkpoint. See the [Live Project Board](PROJECT_BOARD.md) for active Swarm waves and issue tracking.
+Execution progresses milestone by milestone, with each milestone delivering a self-contained, releasable, and formally verifiable checkpoint. See the [Live Project Board](PROJECT_BOARD.md) for all 45 tracked GitHub Issues (`5` Epics + `40` granular multi-worktree PRs).
 
 ```mermaid
 flowchart LR
-    M1["M1: v0.1 (Done)"] --> M2["M2: v0.2 (Done)"]
-    M2 --> M3["M3: v0.3 ✅ Data & Memory"]
-    M3 --> M4["M4: v0.4 🎯 Native LLVM/JIT Backend"]
-    M4 --> M5["M5: v0.5 AI Toolchain & 5-LLM Bench"]
-    M5 --> M6["M6: v0.7 Concurrency, Async & Stdlib"]
-    M6 --> M7["M7: v0.9 Merkle Packages & Polyglot FFI"]
-    M7 --> M8["M8: v1.0 Self-Hosting & Global Launch"]
+    M1["M1: v0.1 ✅"] --> M2["M2: v0.2 ✅"]
+    M2 --> M3["M3: v0.3 ✅ (7 PRs)"]
+    M3 --> M4["M4: v0.4 🎯 Core Lang & LLVM/JIT (8 PRs)"]
+    M4 --> M5["M5: v0.5 AI Toolchain & 5-LLM Bench (5 PRs)"]
+    M4 --> M6["M6: v0.7 Concurrency, Trusted FFI & Stdlib (8 PRs)"]
+    M5 --> M7["M7: v0.9 Tooling, Packages & Polyglot FFI (6 PRs)"]
+    M6 --> M7
+    M7 --> M8["M8: v1.0 Memory Model, Self-Hosting & Launch (6 PRs)"]
 ```
 
 | Milestone | Version | Core Deliverables | Definition of Done (Acceptance Gate) |
 | :--- | :---: | :--- | :--- |
 | [**M1**](https://github.com/nightwhite/noesis/milestone/1) ✅ | **`v0.1`**<br>*Reflex Capsule* | Bracket-free prefix SSA (`!N1`) + inline `@Q8` reflex cells + `.noeb` binary capsule + deterministic fuel-metered VM | Jiayi Weng's 365B pen-spinning policy compressed to **227B** (-37.8%) and 27 tokens, with 100% numerical parity across 256 rollouts |
 | [**M2**](https://github.com/nightwhite/noesis/milestone/2) ✅ | **`v0.2`**<br>*Systems Core* | `!N2` general systems dialect + linear `ro`/`mut` alias verifier + 5 symbolic bounds theorems + Clang native AVX-512/NEON backend | **0 `unsafe`**, **22 inner-loop bounds checks statically eliminated** across 4 systems domains, beating `rustc -O3 -C target-cpu=native` by **1.14x–9.84x** |
-| [**M3**](https://github.com/nightwhite/noesis/milestone/3) ✅ | **`v0.3`**<br>*Data & Memory* | 1. `schema` structs & native `soa<Schema>` columnar tables<br>2. `enum` tagged unions & zero-unwind `res<T, E>` error handling<br>3. Linear `arena` regions, `own<T>` move semantics & `split_mut` disjoint partitioning<br>4. Presburger linear-inequality bounds solver + GBNF mask & JSON counterexample diagnostics | Zero-`unsafe` Noesis implementations of **in-place Quicksort (`1.06x–1.11x`), open-addressing SwissTable (`1.22x–3.12x`), and zero-copy JSON structural parser (`3.31x–3.61x`)** outperforming safe Rust (`7/7` Swarm PRs merged, `275` bounds checks eliminated) |
-| [**M4**](https://github.com/nightwhite/noesis/milestone/4) 🎯 | **`v0.4`**<br>*True Native Backend* | 1. Unified `NIR` (absorbing `!N1`) & E-Graph superoptimizer passes<br>2. **Cranelift JIT** (sub-millisecond compilation) & **Direct LLVM IR backend** (eliminating external Clang dependency)<br>3. Direct emission of native executables, `.a`/`.so`, `wasm32-simd128`, and `no_std` bare-metal targets | Remove C codegen intermediate layer; single-module JIT compilation **< 2 ms**; standalone LLVM binaries preserve or surpass all `v0.2`/`v0.3` benchmark leads |
-| [**M5**](https://github.com/nightwhite/noesis/milestone/5) | **`v0.5`**<br>*AI-Native Toolchain* | 1. Full token-level `noesis-mask` constrained decoder<br>2. Counterexample-driven JSON diagnostics (1-turn self-healing)<br>3. `noesis tune` (AutoDiff + CMA-ES hybrid weight/constant tuning)<br>4. `noesis-mcp` Server + **`Noesis-Bench` 5-LLM Zero-Shot Leaderboard** | Across GPT / Claude / Gemini / DeepSeek / Qwen with zero fine-tuning, achieve **> 95% first-compile pass rate** (significantly above Rust on identical tasks) with a reproducible technical report |
-| [**M6**](https://github.com/nightwhite/noesis/milestone/6) | **`v0.7`**<br>*Concurrency & Stdlib* | 1. Data-race-free `par_for` / `par_reduce` work-stealing parallel runtime<br>2. Arena coroutines + `io_uring`/`kqueue`/`IOCP` zero-copy async network & file I/O<br>3. Core `noesis::core` and `noesis::std` standard libraries | Full multi-threaded high-concurrency **HTTP/RPC data-plane gateway & vector search microservice** written in Noesis, surpassing Rust `tokio`/`axum` in QPS and P99 tail latency |
-| [**M7**](https://github.com/nightwhite/noesis/milestone/7) | **`v0.9`**<br>*Ecosystem & FFI* | 1. BLAKE3 semantic-hash content-addressed module graph<br>2. `noesis bind` one-command packager (Safe Rust Crate, Python Wheel, Node N-API, C static library, WASM)<br>3. Interactive `noesis lens` formal audit certificate & pseudocode decompiler | External production Rust / Python projects (gateways, proxies, renderers, agent runtimes) embed Noesis-compiled hot kernels in one command and run in production |
-| [**M8**](https://github.com/nightwhite/noesis/milestone/8) | **`v1.0`**<br>*Self-Hosting & Launch* | 1. **Noesis Stage-2 Self-Hosting** of compiler frontend, prover, and mid-end optimizer<br>2. Frozen `Noesis v1.0` language specification & `.noeb` binary capsule ABI stability guarantee<br>3. Complete benchmark suite, official specification portal, and open-source governance | `noesisc` bootstraps itself through Stage-2 verification passing all regression and formal bounds proofs; industrial maturity ready for global systems community launch |
+| [**M3**](https://github.com/nightwhite/noesis/milestone/3) ✅ | **`v0.3`**<br>*Data & Memory* | `schema`/`soa<Schema>`, zero-unwind `res<T, E>`, linear `arena` & `split_mut`, extended bounds prover, GBNF mask & JSON diagnostics | Zero-`unsafe` Noesis implementations of **Quicksort (`1.06x–1.11x`), SwissTable (`1.22x–3.12x`), and JSON parser (`3.31x–3.61x`)** outperforming safe Rust (`7/7` Swarm PRs merged, `275` bounds checks eliminated) |
+| [**M4**](https://github.com/nightwhite/noesis/milestone/4) 🎯 | **`v0.4`**<br>*Full Core & Native Backends* | 1. Unified `NIR` & `.noeb` v2 + modules/generics/enums/UTF-8 `str`<br>2. Nested structs, `[T; N]`, interfaces, `fn` pointers/closures/`dyn<I>`, `.rodata`, `cfg`, `i128`/`f16`/`vec<T, Lanes>`<br>3. Presburger/Octagon solver, `own<T>`, `requires`/`ensures` contracts<br>4. E-Graph superoptimizer, `< 2 ms` Cranelift JIT & direct LLVM IR backend (`8 PRs`) | Zero external Clang dependency; full general-purpose expressiveness; single-module JIT `< 2 ms`; standalone LLVM binaries preserve or surpass all `v0.2`/`v0.3` benchmark leads |
+| [**M5**](https://github.com/nightwhite/noesis/milestone/5) | **`v0.5`**<br>*AI-Native Toolchain* | 1. Stateful type/register-aware `noesis-mask v2` & solver counterexample witnesses<br>2. `noesis tune` (AutoDiff + CMA-ES)<br>3. Official `noesis-mcp` + universal `SKILL.md` + **`Noesis-Bench` 5-LLM Leaderboard** (`5 PRs`) | Across GPT / Claude / Gemini / DeepSeek / Qwen with zero fine-tuning, achieve **> 95% first-compile pass rate** (well above Rust on identical tasks) with a reproducible technical report |
+| [**M6**](https://github.com/nightwhite/noesis/milestone/6) | **`v0.7`**<br>*Concurrency, FFI & Stdlib* | 1. Work-stealing `par_for`/`par_reduce`/`par_join`, `atomic<T>`, `std::sync` (`Mutex`/`RwLock`/Channel/TLS)<br>2. Isolated `trusted` hardware/FFI boundary (`extern "C"`, `repr(C)`, `volatile`/MMIO, `asm`)<br>3. Cross-platform `io_uring`/`kqueue`/`IOCP` + Arena coroutines + process/env/path/signals<br>4. `noesis::core` (`no_std`) & `noesis::std` (net/fs/HTTP/TLS 1.3/crypto/Zstd/fmt/regex) + server showcase (`8 PRs`) | Full multi-core HTTP + JSON + Vector-KV service written in Noesis outperforms Rust `tokio`/`axum` in QPS & P99 latency; Linux/macOS/Windows OS parity |
+| [**M7**](https://github.com/nightwhite/noesis/milestone/7) | **`v0.9`**<br>*Tooling, Packages & FFI* | 1. BLAKE3 content-addressed packages, query-based incremental compiler, signed registry & offline `noesis vendor`<br>2. DWARF/PDB debug & `perf`/Flamegraph symbols + `noesis test`/`bench`/`fmt`<br>3. `noesis bind` (Safe Rust Crate / Python Wheel / Node N-API / C / WASM) + enterprise `noesis lens v2` + production dogfooding (`6 PRs`) | External production Rust / Python projects embed Noesis-compiled hot kernels in one command with full profiler/debugger visibility and formal audit certificates |
+| [**M8**](https://github.com/nightwhite/noesis/milestone/8) | **`v1.0`**<br>*Memory Model, Self-Hosting & Launch* | 1. Normative `MEMORY_MODEL.md` & Miri-grade UB-checking `NIR` interpreter<br>2. Differential fuzzer + Z3 SMT soundness oracle<br>3. Stage-1 & Stage-2 compiler self-hosting (`sha256` identity)<br>4. Frozen `v1.0` Spec/ABI, Tier-1 multi-arch/LTO/PGO/bare-metal `no_std` matrix & global launch kit (`6 PRs`) | `noesisc` bootstraps deterministically through Stage-2 with 0 soundness failures across differential fuzzing & Tier-1 targets; industrial maturity ready for global systems launch |
 
 ---
 

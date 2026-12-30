@@ -1,50 +1,52 @@
-# Noesis (`Νόησις`) Master Project Board, Gap Analysis & `v1.0` Execution Plan
+# Noesis (`Νόησις`) 100% Rust-Peer Master Project Board & `v1.0` Execution Plan
 
 > [README](../README.md) | [简体中文](../README.zh-CN.md) | [Language Spec](SPEC.md) | [Roadmap (v0.1 → v1.0)](ROADMAP.md)
 >
 > **Live GitHub Control Plane**:
 > [GitHub Project v2 Board (#5)](https://github.com/users/nightwhite/projects/5) ·
 > [All Milestones (#1–#8)](https://github.com/nightwhite/noesis/milestones) ·
-> [All 36 Tracked Issues](https://github.com/nightwhite/noesis/issues?q=is%3Aissue) ·
+> [All 45 Tracked Issues](https://github.com/nightwhite/noesis/issues?q=is%3Aissue) ·
 > [Pull Requests](https://github.com/nightwhite/noesis/pulls) ·
 > [Done](https://github.com/nightwhite/noesis/issues?q=is%3Aissue+label%3A%22status%3Adone%22) ·
 > [P0 Blockers](https://github.com/nightwhite/noesis/issues?q=is%3Aissue+is%3Aopen+label%3A%22priority%3Ap0%22)
 
-This document mirrors the live [GitHub Project v2 Board (#5)](https://github.com/users/nightwhite/projects/5) for [`nightwhite/noesis`](https://github.com/nightwhite/noesis), tracking **8 Milestones (`#1`–`#8`)**, **5 Roadmap Epics (`#8`–`#12`)**, and **31 granular multi-worktree PR issues (`#1`–`#7` Done, `#20`–`#43` Planned)**—a total of **36 live GitHub Issues** organized with custom Project fields (`Status`, `Phase`, `Wave`, `Track`, `Priority`, `Size`).
+This board is the 100% complete, zero-blind-spot engineering plan for bringing **Noesis** to **full Rust-peer industrial systems maturity** (deliberately discarding ~35% human-cognitive-tax complexity such as lifetime-elision puzzles, proc-macros, panic unwinding, and human IDE lint bloat under our Three Constitutional Premises). It mirrors **[GitHub Project v2 Board (#5)](https://github.com/users/nightwhite/projects/5)** tracking **8 Milestones (`#1`–`#8`)**, **5 Milestone Epics (`#8`–`#12`)**, and **40 granular multi-worktree PR issues (`#1`–`#7` Done, `#20`–`#52` Planned)**—a total of **45 live GitHub Issues** organized across 6 structured Project fields (`Status`, `Phase`, `Wave`, `Track`, `Priority`, `Size`).
 
 ---
 
-## 1. Quantitative Gap Analysis: Current `v0.3.0` vs. Rust-Grade `v1.0`
+## 1. Quantitative 10-Pillar Gap Analysis: `v0.3.0` vs. 100% Rust-Peer `v1.0`
 
-**Bottom Line**: At `v0.3.0` (`16,175` total LOC across compiler, tests, and flagship `.noe` kernels; `48/48` tests passing; `0` external Cargo dependencies), Noesis is **~24% (`23.8%` weighted)** of the way to a Rust-grade, globally competitive `v1.0` systems language—and **`7 / 31` (`22.6%`)** of granular PR deliverables are merged. Crucially, the hardest **existential risk** has already been retired: we have proved experimentally that zero-`unsafe`, AI-native syntax can statically eliminate **275** inner-loop bounds checks and outperform `rustc -O3 -C target-cpu=native` across **7 distinct systems domains (`1.06x–9.84x`)**.
+**Honest Baseline**: At `v0.3.0` (`16,175` total LOC, `48/48` tests green, `0` external Cargo dependencies), Noesis has retired its #1 existential hypothesis—proving zero-`unsafe` AI-native code eliminates **275** inner-loop bounds checks and beats `rustc -O3 -C target-cpu=native` across **7/7 domains (`1.06x–9.84x`)**. Against the **100% Rust-peer 40-PR industrial plan**, overall engineering readiness is **`16.4%` weighted (`7 / 40` PRs = `17.5%`)**; **33 granular PRs (`27 P0` + `6 P1`)** remain across `M4`–`M8`.
 
-| # | Engineering Pillar | Weight | Current (`v0.3.0`) | Weighted Score | Already Proven in `main` | Still Missing for `v1.0` | Target Issues |
+| # | Industrial Systems Pillar | Weight | Current (`v0.3.0`) | Weighted Score | Proven in `main` | Required for 100% Rust-Peer `v1.0` | Target Issues |
 | :---: | :--- | :---: | :---: | :---: | :--- | :--- | :--- |
-| **1** | **Core Language & Type System** | 15% | **45%** | 6.75% | `!N1`/`!N2` dialects, scalars, `ro`/`mut` slices, `schema`, `soa_ro`/`soa_mut`, `col_ro`/`col_mut`, zero-unwind `res<T, E>`, `arena`, `split_mut`, `break_loop`/`continue_loop` | Single unified `NIR` (absorbing `!N1`), multi-file modules, monomorphized generics `<T>`, general payload `enum`/`match`, validated UTF-8 `str`, move-only `own<T>`, explicit `vec<T, Lanes>` | [#20](https://github.com/nightwhite/noesis/issues/20), [#21](https://github.com/nightwhite/noesis/issues/21), [#22](https://github.com/nightwhite/noesis/issues/22) |
-| **2** | **Formal Prover & Soundness** | 15% | **40%** | 6.00% | 3,074 LOC prover (`src/sys/prover.rs`), `0` `unsafe`, linear alias exclusion, 275 eliminated bounds checks (`guard_pow2`, backward step, lookahead, conservation of span) | General Octagon/Presburger solver (replacing pattern-specific rules), cross-function `requires`/`ensures` contracts, `own<T>` exact-once consumption, differential soundness fuzzer + SMT (Z3) oracle | [#22](https://github.com/nightwhite/noesis/issues/22), [#27](https://github.com/nightwhite/noesis/issues/27), [#40](https://github.com/nightwhite/noesis/issues/40) |
-| **3** | **Mid-End & Native Backends** | 20% | **20%** | 4.00% | C11-to-Clang `-O3 -march=native` backend with `__restrict__`, `cmov`, narrow-SIMD strip-mining beating `rustc -O3` on 7/7 workloads | Unified `NIR` + `.noeb` v2 codec, E-Graph equality-saturation superoptimizer, Tier-1 sub-ms Cranelift JIT (`< 2 ms`), Tier-2 direct LLVM IR backend + native linker (`x86_64`/`aarch64`/`wasm32`/`no_std`) removing Clang | [#20](https://github.com/nightwhite/noesis/issues/20), [#23](https://github.com/nightwhite/noesis/issues/23), [#24](https://github.com/nightwhite/noesis/issues/24), [#25](https://github.com/nightwhite/noesis/issues/25) |
-| **4** | **Concurrency, Async & Runtime** | 15% | **5%** | 0.75% | Single-threaded library kernels (`par_for`/`par_reduce` emit SIMD hints only) | Work-stealing multi-core scheduler (Chase-Lev), compile-time data-race-free capture verifier, `atomic<T>`, OS PAL, zero-copy `io_uring`/`kqueue` async I/O + Arena coroutines | [#31](https://github.com/nightwhite/noesis/issues/31), [#32](https://github.com/nightwhite/noesis/issues/32), [#35](https://github.com/nightwhite/noesis/issues/35) |
-| **5** | **Standard Library (`core` & `std`)** | 10% | **10%** | 1.00% | Prototype zero-`unsafe` kernels in `examples/sys/` (JSON, SwissTable, Quicksort, Binary Search, `@Q8` Rerank, Telemetry) | Generic `no_std` `noesis::core` (`arena_vec`, `swisstable`, `btree`, `sort`, `json_tape`, `lz4`, `blake3`, `utf8`, `q8_tensor`) & `noesis::std` (`net`, `fs`, `http`, `time`, `log`) | [#33](https://github.com/nightwhite/noesis/issues/33), [#34](https://github.com/nightwhite/noesis/issues/34), [#35](https://github.com/nightwhite/noesis/issues/35) |
-| **6** | **AI-Native Toolchain & 5-LLM Proof** | 10% | **30%** | 3.00% | Static GBNF grammar (`noesis mask`), LLM prompt card, structured JSON diagnostics (`--diag json`) | Stateful register+type-aware `noesis-mask v2`, solver counterexample witnesses, AutoDiff + CMA-ES `noesis tune`, official `noesis-mcp` + agent `SKILL.md`, public 10-task × 5-LLM `Noesis-Bench` leaderboard | [#26](https://github.com/nightwhite/noesis/issues/26)–[#30](https://github.com/nightwhite/noesis/issues/30) |
-| **7** | **Ecosystem, Packages & Polyglot FFI** | 10% | **15%** | 1.50% | `noesis ffi` (C header + Safe Rust wrapper), basic `noesis lens` text summary | BLAKE3 content-addressed module graph (`noesis.lock`), 1-command `noesis bind` (Rust Crate / Python Wheel / Node N-API / WASM), enterprise `noesis lens v2` audit certificates + pseudocode decompiler, production dogfooding | [#36](https://github.com/nightwhite/noesis/issues/36)–[#39](https://github.com/nightwhite/noesis/issues/39) |
-| **8** | **Self-Hosting, Spec Freeze & Launch** | 5% | **15%** | 0.75% | Clean zero-dep Rust bootstrap compiler (`48/48` tests, 0 warnings), `SPEC.md`/`ROADMAP.md` | Stage-1 & Stage-2 self-hosting (`sha256(Stage-1) == sha256(Stage-2)`), frozen `v1.0` Spec + `.noeb` ABI conformance suite, signed cross-platform releases, docs/benchmark site & RFC governance | [#40](https://github.com/nightwhite/noesis/issues/40)–[#43](https://github.com/nightwhite/noesis/issues/43) |
-| — | **Total Weighted Readiness** | **100%** | — | **23.8%** | **Existential performance & safety thesis proven** | **24 granular PRs remaining across `M4`–`M8` (`19 P0` + `5 P1`)** | **#20–#43** |
+| **1** | **Core Language & Expressiveness** | 12% | **28%** | 3.36% | `!N1`/`!N2`, scalars, `ro`/`mut` slices, `schema`/`soa`, `res<T, E>`, `arena`, `split_mut` | Unified `NIR`, modules `use`, generics `<T>`, nested structs, `[T; N]`, interfaces, `fn` pointers/closures/`dyn<I>`, payload `enum`/`match`, UTF-8 `str`, `.rodata`, `cfg`, `i128`/`f16`/`vec<T, Lanes>` | [#20](https://github.com/nightwhite/noesis/issues/20), [#21](https://github.com/nightwhite/noesis/issues/21), [#44](https://github.com/nightwhite/noesis/issues/44), [#45](https://github.com/nightwhite/noesis/issues/45) |
+| **2** | **Formal Prover, Memory Model & Soundness** | 12% | **30%** | 3.60% | 3,074 LOC prover (`src/sys/prover.rs`), linear alias exclusion, 275 eliminated BCs, `0 unsafe` | General Octagon/Presburger solver, `own<T>` + deterministic release, cross-fn `requires`/`ensures` contracts, normative `MEMORY_MODEL.md`, Miri-grade UB oracle, differential fuzzer + Z3 SMT | [#22](https://github.com/nightwhite/noesis/issues/22), [#27](https://github.com/nightwhite/noesis/issues/27), [#40](https://github.com/nightwhite/noesis/issues/40), [#51](https://github.com/nightwhite/noesis/issues/51) |
+| **3** | **Standalone Compiler, Backends & Multi-Arch** | 15% | **15%** | 2.25% | C11-to-Clang `-O3 -march=native` beating `rustc -O3` on 7/7 workloads | Unified `NIR` + `.noeb` v2, E-Graph superoptimizer, `< 2 ms` Cranelift JIT, direct LLVM IR + linker (`lld`), LTO/PGO, Tier-1 multi-arch & bare-metal `no_std` matrix | [#20](https://github.com/nightwhite/noesis/issues/20), [#23](https://github.com/nightwhite/noesis/issues/23)–[#25](https://github.com/nightwhite/noesis/issues/25), [#52](https://github.com/nightwhite/noesis/issues/52) |
+| **4** | **Isolated Hardware & FFI Boundary (`trusted`)** | 6% | **10%** | 0.60% | Outbound `noesis ffi` (C header + Safe Rust wrapper) | Capability-gated `trusted` PAL boundary (`extern "C"`, `repr(C)`, `volatile`/MMIO, inline `asm`) for kernels/drivers/C-libs while enforcing `0 trusted` in application code | [#46](https://github.com/nightwhite/noesis/issues/46) |
+| **5** | **Multi-Core Concurrency, Sync & Async I/O** | 13% | **4%** | 0.52% | Single-threaded library kernels (`par_for` emits SIMD hints only) | Chase-Lev work-stealing scheduler, `atomic<T>`, `std::sync` (`Mutex`/`RwLock`/Channel/TLS), Linux `io_uring` / macOS `kqueue` / Windows `IOCP` + Arena coroutines + full OS PAL | [#31](https://github.com/nightwhite/noesis/issues/31), [#32](https://github.com/nightwhite/noesis/issues/32), [#47](https://github.com/nightwhite/noesis/issues/47), [#35](https://github.com/nightwhite/noesis/issues/35) |
+| **6** | **Production Standard Library (`core` & `std`)** | 12% | **8%** | 0.96% | Prototype kernels in `examples/sys/` (JSON, SwissTable, Quicksort, Binary Search, `@Q8`, Telemetry) | Generic `no_std` `noesis::core`, `noesis::std` (net/fs/HTTP/process/env/path/signals), TLS 1.3/HTTPS, CSPRNG, Ed25519/SHA-256, Zstd/Gzip, UTF-8 formatting & Regex | [#33](https://github.com/nightwhite/noesis/issues/33), [#34](https://github.com/nightwhite/noesis/issues/34), [#48](https://github.com/nightwhite/noesis/issues/48), [#35](https://github.com/nightwhite/noesis/issues/35) |
+| **7** | **AI-Native Toolchain & Cross-LLM Proof** | 10% | **28%** | 2.80% | Static GBNF `noesis mask`, prompt card, structured `--diag json` | Stateful register+type-aware `noesis-mask v2`, solver witness diagnostics, AutoDiff+CMA-ES `noesis tune`, official `noesis-mcp` + `SKILL.md`, 10-task × 5-LLM `Noesis-Bench` | [#26](https://github.com/nightwhite/noesis/issues/26)–[#30](https://github.com/nightwhite/noesis/issues/30) |
+| **8** | **Observability, CLI & Incremental Tooling** | 8% | **10%** | 0.80% | Basic `noesis` CLI (`check`, `build`, `ffi`, `lens`, `mask`) | DWARF/PDB debug & `perf`/Flamegraph symbols, `noesis test`/`bench`/`fmt`, BLAKE3 `noesis.lock`, query-based incremental compiler, signed registry & offline `noesis vendor` | [#36](https://github.com/nightwhite/noesis/issues/36), [#49](https://github.com/nightwhite/noesis/issues/49), [#50](https://github.com/nightwhite/noesis/issues/50) |
+| **9** | **Polyglot Adoption & Enterprise Trust** | 6% | **15%** | 0.90% | Basic `noesis ffi` & text `noesis lens` | 1-command `noesis bind` (Safe Rust Crate / Python Wheel / Node N-API / C / WASM), enterprise `noesis lens v2` audit certificate + pseudocode decompiler, production dogfooding | [#37](https://github.com/nightwhite/noesis/issues/37)–[#39](https://github.com/nightwhite/noesis/issues/39) |
+| **10** | **Self-Hosting, ABI Freeze & Global Launch** | 6% | **10%** | 0.60% | Clean zero-dep Rust bootstrap compiler (`48/48` tests, 0 warnings) | Stage-1 & Stage-2 self-hosting (`sha256` identity), frozen `v1.0` Spec & `.noeb` ABI + Edition stability policy, conformance suite, docs/benchmark site & RFC governance | [#41](https://github.com/nightwhite/noesis/issues/41)–[#43](https://github.com/nightwhite/noesis/issues/43) |
+| — | **Total Weighted Readiness** | **100%** | — | **16.4%** | **Existential performance & `0 unsafe` thesis proven** | **33 granular PRs remaining across `M4`–`M8` (`27 P0` + `6 P1`)** | **#20–#52** |
 
 ---
 
-## 2. Milestone Overview (`M1` → `M8`) & Critical Path
+## 2. Milestone Overview (`M1` → `M8`) & Zero-Conflict Wave Graph
 
 ```mermaid
 flowchart LR
-    M1["M1: v0.1 ✅<br/>Reflex Capsule"] --> M2["M2: v0.2 ✅<br/>Systems Core"]
-    M2 --> M3["M3: v0.3 ✅<br/>Data & Memory (7/7 PRs)"]
+    M1["M1: v0.1 ✅"] --> M2["M2: v0.2 ✅"] --> M3["M3: v0.3 ✅ (7 PRs)"]
     M3 --> M4W1["M4 Wave 1 🎯<br/>#20 NIR · #21 Generics · #22 Prover"]
-    M4W1 --> M4W2["M4 Wave 2<br/>#23 E-Graph · #24 JIT · #25 LLVM"]
-    M4W2 --> M5["M5: v0.5<br/>#26-#30 AI Toolchain & 5-LLM Bench"]
-    M4W2 --> M6["M6: v0.7<br/>#31-#35 Parallel, io_uring & Stdlib"]
-    M5 --> M7["M7: v0.9<br/>#36-#39 Packages & Polyglot Bind"]
+    M4W1 --> M4W2["M4 Wave 2<br/>#44 Structs/Closures · #45 SIMD · #23 E-Graph"]
+    M4W2 --> M4W3["M4 Wave 3<br/>#24 Cranelift JIT · #25 Direct LLVM"]
+    M4W3 --> M5["M5: v0.5 (5 PRs)<br/>AI Toolchain & 5-LLM Bench"]
+    M4W3 --> M6["M6: v0.7 (8 PRs)<br/>Parallel, Trusted FFI, IOCP & Stdlib"]
+    M5 --> M7["M7: v0.9 (6 PRs)<br/>DWARF, Incremental, Registry & Bind"]
     M6 --> M7
-    M7 --> M8["M8: v1.0<br/>#40-#43 Fuzz, Self-Host & Launch"]
+    M7 --> M8["M8: v1.0 (6 PRs)<br/>Memory Model, Fuzz, Self-Host & Launch"]
 ```
 
 | # | Milestone | Target | Status | PR Progress | Core Exit Gate |
@@ -52,28 +54,27 @@ flowchart LR
 | **#1** | [M1: v0.1 — Reflex Capsule Prototype](https://github.com/nightwhite/noesis/milestone/1) | `v0.1` | ✅ **Closed** | Shipped (`564ccf0`) | 227B `.noeb` pen-spinning capsule (-37.8% vs Python), 100% 256-drop numerical parity |
 | **#2** | [M2: v0.2 — Post-Human Systems Core](https://github.com/nightwhite/noesis/milestone/2) | `v0.2` | ✅ **Closed** | Shipped (`c112199`) | `!N2` dialect beating `rustc -O3` across 4 systems domains (`1.14x–9.84x`), 0 `unsafe` |
 | **#3** | [M3: v0.3 — Data, Memory & Zero-Unsafe Systems](https://github.com/nightwhite/noesis/milestone/3) | `v0.3` | ✅ **Closed** | **7 / 7** (`32f1947`) | `schema`/`soa`/`res`/`arena`/`split_mut` + JSON (`3.61x`), SwissTable (`1.22x–3.12x`), Quicksort (`1.06x–1.11x`) |
-| **#4** | [M4: v0.4 — True Native LLVM/Cranelift Backend](https://github.com/nightwhite/noesis/milestone/4) | `v0.4` | 🎯 **Next Up** | **0 / 6** (+ Epic `#8`) | Unified `NIR`, modules/generics/enums, Presburger contracts, `< 2 ms` Cranelift JIT, Clang-free direct LLVM IR backend |
+| **#4** | [M4: v0.4 — True Native LLVM/Cranelift Backend](https://github.com/nightwhite/noesis/milestone/4) | `v0.4` | 🎯 **Next Up** | **0 / 8** (+ Epic `#8`) | Unified `NIR`, full type/abstraction core (modules/generics/nested structs/closures/SIMD), Presburger contracts, `< 2 ms` JIT & Clang-free direct LLVM backend |
 | **#5** | [M5: v0.5 — AI-Native Toolchain & 5-LLM Benchmark](https://github.com/nightwhite/noesis/milestone/5) | `v0.5` | 📋 **Open** | **0 / 5** (+ Epic `#9`) | Type-aware `noesis-mask v2`, witness diagnostics, `noesis tune`, `noesis-mcp`, public 5-LLM `Noesis-Bench` (`> 95%` pass@1) |
-| **#6** | [M6: v0.7 — Concurrency, Async I/O & Stdlib](https://github.com/nightwhite/noesis/milestone/6) | `v0.7` | 📋 **Open** | **0 / 5** (+ Epic `#10`) | Work-stealing `par_for`, zero-copy `io_uring`/`kqueue` coroutines, `noesis::core`/`std`, HTTP+Vector-KV server beating `tokio`/`axum` |
-| **#7** | [M7: v0.9 — Content-Addressed Packages & Polyglot FFI](https://github.com/nightwhite/noesis/milestone/7) | `v0.9` | 📋 **Open** | **0 / 4** (+ Epic `#11`) | BLAKE3 `noesis.lock`, 1-command `noesis bind` (Rust/Python/Node/C/WASM), enterprise `noesis lens v2`, live prod dogfooding |
-| **#8** | [M8: v1.0 — Compiler Self-Hosting & Global Launch](https://github.com/nightwhite/noesis/milestone/8) | `v1.0` | 📋 **Open** | **0 / 4** (+ Epic `#12`) | Differential fuzzer + Z3 check, deterministic Stage-2 self-hosting (`noesisc`), frozen `v1.0` ABI & global launch |
+| **#6** | [M6: v0.7 — Concurrency, Async I/O & Stdlib](https://github.com/nightwhite/noesis/milestone/6) | `v0.7` | 📋 **Open** | **0 / 8** (+ Epic `#10`) | Work-stealing `par_for`, isolated `trusted` FFI/MMIO, Linux/macOS/Windows completion-ring I/O + `std::sync`, `core`+`std`+TLS 1.3, server beating `tokio`/`axum` |
+| **#7** | [M7: v0.9 — Content-Addressed Packages & Polyglot FFI](https://github.com/nightwhite/noesis/milestone/7) | `v0.9` | 📋 **Open** | **0 / 6** (+ Epic `#11`) | BLAKE3 `noesis.lock`, query-based incremental builds + signed registry, DWARF/PDB + `noesis test`/`bench`/`fmt`, 1-command `noesis bind`, `lens v2`, live prod dogfooding |
+| **#8** | [M8: v1.0 — Compiler Self-Hosting & Global Launch](https://github.com/nightwhite/noesis/milestone/8) | `v1.0` | 📋 **Open** | **0 / 6** (+ Epic `#12`) | Formal `MEMORY_MODEL.md` + Miri-grade UB oracle, differential fuzzer + Z3, Stage-2 self-hosting (`sha256` identity), Tier-1 multi-arch/LTO/PGO/bare-metal CI & global launch |
 
 ---
 
-## 3. GitHub Project `#5` Taxonomy (Custom Fields)
+## 3. GitHub Project `#5` Taxonomy (6 Custom Fields)
 
-Every issue on [Project #5](https://github.com/users/nightwhite/projects/5) is tagged across 6 structured fields to support Kanban, Milestone, Track, and Swarm Wave views:
-
+Every issue on **[Project #5](https://github.com/users/nightwhite/projects/5)** is tagged across 6 structured fields:
 - **`Status`**: `Todo` · `In Progress` · `Done`
 - **`Phase`**: `M3: v0.3` · `M4: v0.4` · `M5: v0.5` · `M6: v0.7` · `M7: v0.9` · `M8: v1.0`
-- **`Wave`**: `Wave 1` · `Wave 2` · `Epic`
+- **`Wave`**: `Wave 1` · `Wave 2` · `Wave 3` · `Epic`
 - **`Track`**: `Frontend` · `Prover` · `Compiler` · `Runtime` · `Stdlib` · `AI-Toolchain` · `Benchmark` · `Ecosystem`
 - **`Priority`**: `P0 - Blocker` · `P1 - High` · `P2 - Polish`
 - **`Size`**: `S (1-2d)` · `M (3-5d)` · `L (1-2w)` · `XL (2-4w)`
 
 ---
 
-## 4. Complete 36-Issue Execution Plan (Synced with [Project #5](https://github.com/users/nightwhite/projects/5))
+## 4. Complete 45-Issue Execution Plan (40 Granular PRs + 5 Epics, Synced 1:1 with [Project #5](https://github.com/users/nightwhite/projects/5))
 
 ### ✅ M3 (`v0.3`) — Completed via 2-Wave Multi-Worktree Swarm (7/7 PRs Merged, 0 Merge Conflicts)
 
@@ -87,59 +88,68 @@ Every issue on [Project #5](https://github.com/users/nightwhite/projects/5) is t
 | [#6](https://github.com/nightwhite/noesis/issues/6) | [#18](https://github.com/nightwhite/noesis/pull/18) | Wave 2 | `Benchmark` | `M` | ✅ `Done` | Zero-`unsafe` SWAR8 SwissTable (`101` BCs eliminated; **3.12x** vs Rust SipHash `HashMap`, **1.22x** vs Fair `hashbrown`) |
 | [#7](https://github.com/nightwhite/noesis/issues/7) | [#19](https://github.com/nightwhite/noesis/pull/19) | Wave 2 | `Benchmark` | `M` | ✅ `Done` | Zero-`unsafe` Hybrid Quicksort (`146` BCs eliminated; **1.06x–1.11x** vs Rust `slice::sort_unstable` across all distributions) |
 
-### 🎯 M4 (`v0.4`) — Unified NIR, Generics, Presburger Contracts & True Native Backends (Epic [#8](https://github.com/nightwhite/noesis/issues/8))
+### 🎯 M4 (`v0.4`) — Full Language Core, Presburger Contracts & Dual Native Backends (Epic [#8](https://github.com/nightwhite/noesis/issues/8) · 8 PRs · 3 Waves)
 
 | Issue | Wave | Track | Priority | Size | Dependencies | Title & Concrete Deliverable |
 | :---: | :---: | :--- | :---: | :---: | :---: | :--- |
 | [#20](https://github.com/nightwhite/noesis/issues/20) | **Wave 1** | `Compiler` | `P0` | `L` | M3 | `[M4/PR-1]` Unified `NIR` (`src/nir/`) & `.noeb` v2 Binary Isomorphism (Absorbing `!N1` + inline `@Q8` cells) |
 | [#21](https://github.com/nightwhite/noesis/issues/21) | **Wave 1** | `Frontend` | `P0` | `L` | M3 | `[M4/PR-2]` Multi-File Modules (`use`), Monomorphized Generics (`<T>`), Tagged `enum`/`match` & UTF-8 `str` |
-| [#22](https://github.com/nightwhite/noesis/issues/22) | **Wave 1** | `Prover` | `P0` | `XL` | M3 | `[M4/PR-3]` Presburger/Octagon Linear Bounds Solver, `own<T>` Linear Ownership & Cross-Function `requires`/`ensures` Contracts |
+| [#22](https://github.com/nightwhite/noesis/issues/22) | **Wave 1** | `Prover` | `P0` | `XL` | M3 | `[M4/PR-3]` Presburger/Octagon Linear Bounds Solver, `own<T>` Linear Ownership & Cross-Fn `requires`/`ensures` Contracts |
+| [#44](https://github.com/nightwhite/noesis/issues/44) | **Wave 2** | `Frontend` | `P0` | `XL` | `#21` | `[M4/PR-7]` Nested Value Structs, Fixed Arrays `[T; N]`, Interfaces, `fn` Pointers / Closures / `dyn<I>`, `.rodata` & `cfg` |
+| [#45](https://github.com/nightwhite/noesis/issues/45) | **Wave 2** | `Compiler` | `P0` | `L` | `#20`, `#21` | `[M4/PR-8]` Extended Machine Types (`i128`/`u128`/`f16`/`bf16`), Bit Intrinsics, `align(N)` & Explicit Portable SIMD `vec<T, Lanes>` |
 | [#23](https://github.com/nightwhite/noesis/issues/23) | **Wave 2** | `Compiler` | `P1` | `L` | `#20` | `[M4/PR-4]` E-Graph Equality-Saturation Mid-End Superoptimizer & Auto-SoA Lowering over `NIR` |
-| [#24](https://github.com/nightwhite/noesis/issues/24) | **Wave 2** | `Compiler` | `P0` | `XL` | `#20`–`#22` | `[M4/PR-5]` Tier-1 Sub-Millisecond Cranelift JIT Backend (`noesis run --jit`, `< 2 ms` compile latency) |
-| [#25](https://github.com/nightwhite/noesis/issues/25) | **Wave 2** | `Compiler` | `P0` | `XL` | `#20`–`#23` | `[M4/PR-6]` Tier-2 Direct LLVM IR Backend & Multi-Target Native Linker (`x86_64`, `aarch64`, `wasm32-simd128`, `no_std`) |
+| [#24](https://github.com/nightwhite/noesis/issues/24) | **Wave 3** | `Compiler` | `P0` | `XL` | `#20`–`#22`, `#44`, `#45` | `[M4/PR-5]` Tier-1 Sub-Millisecond Cranelift JIT Backend (`noesis run --jit`, `< 2 ms` compile latency) |
+| [#25](https://github.com/nightwhite/noesis/issues/25) | **Wave 3** | `Compiler` | `P0` | `XL` | `#20`–`#23`, `#44`, `#45` | `[M4/PR-6]` Tier-2 Direct LLVM IR Backend & Multi-Target Native Linker (`x86_64`, `aarch64`, `wasm32-simd128`, `no_std`) |
 
-### 📋 M5 (`v0.5`) — AI-Native Toolchain, Differentiable Tuning & 5-LLM Public Proof (Epic [#9](https://github.com/nightwhite/noesis/issues/9))
+### 📋 M5 (`v0.5`) — AI-Native Toolchain, Differentiable Tuning & 5-LLM Proof (Epic [#9](https://github.com/nightwhite/noesis/issues/9) · 5 PRs · 2 Waves)
 
 | Issue | Wave | Track | Priority | Size | Dependencies | Title & Concrete Deliverable |
 | :---: | :---: | :--- | :---: | :---: | :---: | :--- |
-| [#26](https://github.com/nightwhite/noesis/issues/26) | **Wave 1** | `AI-Toolchain` | `P0` | `L` | `#21` | `[M5/PR-1]` Type- & Register-Aware Stateful Token Constrained Decoder (`noesis-mask v2`) |
+| [#26](https://github.com/nightwhite/noesis/issues/26) | **Wave 1** | `AI-Toolchain` | `P0` | `L` | `#21`, `#44` | `[M5/PR-1]` Type- & Register-Aware Stateful Token Constrained Decoder (`noesis-mask v2`) |
 | [#27](https://github.com/nightwhite/noesis/issues/27) | **Wave 1** | `Prover` | `P0` | `M` | `#22` | `[M5/PR-2]` Counterexample-Witness Diagnostics (`--diag json v2`) for 1-Turn LLM Self-Healing |
 | [#28](https://github.com/nightwhite/noesis/issues/28) | **Wave 1** | `AI-Toolchain` | `P1` | `L` | `#20`, `#24` | `[M5/PR-3]` Hybrid Differentiable Optimizer (`noesis tune`: Forward-Mode AutoDiff + CMA-ES) |
 | [#29](https://github.com/nightwhite/noesis/issues/29) | **Wave 2** | `AI-Toolchain` | `P0` | `M` | `#24`, `#26`–`#28` | `[M5/PR-4]` Official `noesis-mcp` Server & Universal Coding Agent `SKILL.md` |
 | [#30](https://github.com/nightwhite/noesis/issues/30) | **Wave 2** | `Benchmark` | `P0` | `L` | `#25`, `#27`, `#29` | `[M5/PR-5]` Public `Noesis-Bench` 10-Task × 5-LLM Zero-Shot Blind Evaluation Suite vs. Rust |
 
-### 📋 M6 (`v0.7`) — Multi-Core Parallelism, Completion-Ring Async I/O & Core/Stdlib (Epic [#10](https://github.com/nightwhite/noesis/issues/10))
+### 📋 M6 (`v0.7`) — Multi-Core Parallelism, Isolated `trusted` FFI, Cross-Platform Async & Full Stdlib (Epic [#10](https://github.com/nightwhite/noesis/issues/10) · 8 PRs · 3 Waves)
 
 | Issue | Wave | Track | Priority | Size | Dependencies | Title & Concrete Deliverable |
 | :---: | :---: | :--- | :---: | :---: | :---: | :--- |
 | [#31](https://github.com/nightwhite/noesis/issues/31) | **Wave 1** | `Runtime` | `P0` | `XL` | `#22`, `#25` | `[M6/PR-1]` Data-Race-Free Work-Stealing Parallel Runtime (`par_for`, `par_reduce`, `par_join`) & `atomic<T>` |
 | [#32](https://github.com/nightwhite/noesis/issues/32) | **Wave 1** | `Runtime` | `P0` | `XL` | `#22`, `#25` | `[M6/PR-2]` OS Platform Layer & Zero-Copy Completion-Ring Async I/O (`io_uring` / `kqueue`) + Arena Coroutines |
-| [#33](https://github.com/nightwhite/noesis/issues/33) | **Wave 2** | `Stdlib` | `P0` | `L` | `#21`, `#25`, `#31` | `[M6/PR-3]` `noesis::core` (`no_std`: `arena_vec`, `swisstable`, `btree`, `sort`, `json_tape`, `lz4`, `blake3`, `utf8`, `q8_tensor`) |
-| [#34](https://github.com/nightwhite/noesis/issues/34) | **Wave 2** | `Stdlib` | `P0` | `L` | `#32`, `#33` | `[M6/PR-4]` `noesis::std` Network, File & Protocol Standard Library (TCP/UDP, HTTP/1.1, Buffered FS, Clocks) |
-| [#35](https://github.com/nightwhite/noesis/issues/35) | **Wave 2** | `Benchmark` | `P1` | `L` | `#31`–`#34` | `[M6/PR-5]` Flagship Server Showcase: Multi-Core Noesis HTTP/Vector-KV Service vs. Rust `tokio` + `axum` |
+| [#46](https://github.com/nightwhite/noesis/issues/46) | **Wave 1** | `Runtime` | `P0` | `L` | `#25`, `#44` | `[M6/PR-6]` Isolated `trusted` Hardware & FFI Boundary (`extern "C"`, `repr(C)`, `volatile`/MMIO, Inline `asm`) |
+| [#33](https://github.com/nightwhite/noesis/issues/33) | **Wave 2** | `Stdlib` | `P0` | `L` | `#21`, `#44`, `#45`, `#31` | `[M6/PR-3]` `noesis::core` (`no_std`: `arena_vec`, `swisstable`, `btree`, `sort`, `json_tape`, `lz4`, `blake3`, `utf8`, `q8_tensor`) |
+| [#47](https://github.com/nightwhite/noesis/issues/47) | **Wave 2** | `Runtime` | `P0` | `XL` | `#31`, `#32`, `#46` | `[M6/PR-7]` Cross-Platform OS Completeness: Windows `IOCP`/MSVC ABI, `std::sync` (`Mutex`/`RwLock`/Channel/TLS) & Process/Env/Signals/Path |
+| [#34](https://github.com/nightwhite/noesis/issues/34) | **Wave 2** | `Stdlib` | `P0` | `L` | `#32`, `#33`, `#46` | `[M6/PR-4]` `noesis::std` Network, File & Protocol Standard Library (TCP/UDP, HTTP/1.1, Buffered FS, Clocks) |
+| [#48](https://github.com/nightwhite/noesis/issues/48) | **Wave 3** | `Stdlib` | `P1` | `XL` | `#33`, `#34`, `#47` | `[M6/PR-8]` Production Security & Data Stdlib: TLS 1.3/HTTPS, CSPRNG, Crypto (`SHA-256`/`Ed25519`), Compression (`Zstd`/`Gzip`), Formatting & Regex |
+| [#35](https://github.com/nightwhite/noesis/issues/35) | **Wave 3** | `Benchmark` | `P1` | `L` | `#31`–`#34`, `#47` | `[M6/PR-5]` Flagship Server Showcase: Multi-Core Noesis HTTP/Vector-KV Service vs. Rust `tokio` + `axum` |
 
-### 📋 M7 (`v0.9`) — Content-Addressed Packages, Polyglot `noesis bind` & Enterprise Trust (Epic [#11](https://github.com/nightwhite/noesis/issues/11))
+### 📋 M7 (`v0.9`) — Debug Observability, Incremental Registry, Polyglot `noesis bind` & Enterprise Trust (Epic [#11](https://github.com/nightwhite/noesis/issues/11) · 6 PRs · 2 Waves)
 
 | Issue | Wave | Track | Priority | Size | Dependencies | Title & Concrete Deliverable |
 | :---: | :---: | :--- | :---: | :---: | :---: | :--- |
 | [#36](https://github.com/nightwhite/noesis/issues/36) | **Wave 1** | `Ecosystem` | `P0` | `L` | `#20`, `#33` | `[M7/PR-1]` BLAKE3 Content-Addressed Module Graph & Deterministic Package Manager (`noesis.lock`) |
-| [#37](https://github.com/nightwhite/noesis/issues/37) | **Wave 1** | `Ecosystem` | `P0` | `L` | `#25`, `#33` | `[M7/PR-2]` `noesis bind` Polyglot Zero-Copy Packager (Safe Rust Crate, Python Wheel, Node N-API, C, WASM) |
-| [#38](https://github.com/nightwhite/noesis/issues/38) | **Wave 1** | `AI-Toolchain` | `P0` | `M` | `#22`, `#27` | `[M7/PR-3]` Enterprise `noesis lens v2`: Formal Audit Certificate & Human Pseudocode Decompiler |
-| [#39](https://github.com/nightwhite/noesis/issues/39) | **Wave 1** | `Ecosystem` | `P1` | `M` | `#37`, `#38` | `[M7/PR-4]` Production Dogfooding: Embed Noesis Hot-Path Kernel in Live Rust/Python Project |
+| [#37](https://github.com/nightwhite/noesis/issues/37) | **Wave 1** | `Ecosystem` | `P0` | `L` | `#25`, `#33`, `#46` | `[M7/PR-2]` `noesis bind` Polyglot Zero-Copy Packager (Safe Rust Crate, Python Wheel, Node N-API, C, WASM) |
+| [#38](https://github.com/nightwhite/noesis/issues/38) | **Wave 1** | `AI-Toolchain` | `P0` | `M` | `#22`, `#27`, `#46` | `[M7/PR-3]` Enterprise `noesis lens v2`: Formal Audit Certificate & Human Pseudocode Decompiler |
+| [#49](https://github.com/nightwhite/noesis/issues/49) | **Wave 1** | `Compiler` | `P0` | `L` | `#25`, `#34` | `[M7/PR-5]` DWARF/PDB Debug & `perf`/Flamegraph Symbols + Native `noesis test`, `noesis bench` & `noesis fmt` CLI Suite |
+| [#50](https://github.com/nightwhite/noesis/issues/50) | **Wave 2** | `Ecosystem` | `P0` | `XL` | `#36`, `#48`, `#49` | `[M7/PR-6]` Query-Based Incremental Compilation Engine, Signed Content-Addressed Registry & Offline `noesis vendor` |
+| [#39](https://github.com/nightwhite/noesis/issues/39) | **Wave 2** | `Ecosystem` | `P1` | `M` | `#37`, `#38`, `#49` | `[M7/PR-4]` Production Dogfooding: Embed Noesis Hot-Path Kernel in Live Rust/Python Project |
 
-### 📋 M8 (`v1.0`) — Soundness Fuzzing, Stage-2 Self-Hosting, ABI Freeze & Global Launch (Epic [#12](https://github.com/nightwhite/noesis/issues/12))
+### 📋 M8 (`v1.0`) — Formal Memory Model, Soundness Fuzzing, Stage-2 Self-Hosting & Tier-1 Launch (Epic [#12](https://github.com/nightwhite/noesis/issues/12) · 6 PRs · 2 Waves)
 
 | Issue | Wave | Track | Priority | Size | Dependencies | Title & Concrete Deliverable |
 | :---: | :---: | :--- | :---: | :---: | :---: | :--- |
-| [#40](https://github.com/nightwhite/noesis/issues/40) | **Wave 1** | `Prover` | `P0` | `L` | `#22`, `#24`, `#25` | `[M8/PR-1]` Differential Soundness Fuzzer & SMT (Z3) Equivalence Checker for Prover & Backends |
-| [#41](https://github.com/nightwhite/noesis/issues/41) | **Wave 1** | `Compiler` | `P0` | `XL` | `#25`, `#33`, `#36` | `[M8/PR-2]` Stage-1 & Stage-2 Compiler Self-Hosting Bootstrap (`noesisc` in Noesis; `sha256` identity) |
-| [#42](https://github.com/nightwhite/noesis/issues/42) | **Wave 2** | `Ecosystem` | `P0` | `M` | `#40`, `#41` | `[M8/PR-3]` `Noesis v1.0` Specification, `.noeb` Binary ABI Freeze & Conformance Test Suite |
-| [#43](https://github.com/nightwhite/noesis/issues/43) | **Wave 2** | `Ecosystem` | `P1` | `M` | `#30`, `#35`, `#42` | `[M8/PR-4]` Global `v1.0` Launch Kit: Interactive Docs/Benchmark Site, Signed Release Binaries & RFC Governance |
+| [#51](https://github.com/nightwhite/noesis/issues/51) | **Wave 1** | `Prover` | `P0` | `L` | `#22`, `#31`, `#46` | `[M8/PR-5]` Formal Noesis Memory Model, Atomic/UB Specification & Miri-Grade Interpreter UB-Sanitizer Oracle |
+| [#40](https://github.com/nightwhite/noesis/issues/40) | **Wave 1** | `Prover` | `P0` | `L` | `#22`, `#24`, `#25`, `#51` | `[M8/PR-1]` Differential Soundness Fuzzer & SMT (Z3) Equivalence Checker for Prover & Backends |
+| [#41](https://github.com/nightwhite/noesis/issues/41) | **Wave 1** | `Compiler` | `P0` | `XL` | `#25`, `#33`, `#36`, `#44` | `[M8/PR-2]` Stage-1 & Stage-2 Compiler Self-Hosting Bootstrap (`noesisc` in Noesis; `sha256` identity) |
+| [#42](https://github.com/nightwhite/noesis/issues/42) | **Wave 2** | `Ecosystem` | `P0` | `M` | `#40`, `#41`, `#51` | `[M8/PR-3]` `Noesis v1.0` Specification, `.noeb` Binary ABI Freeze, Edition Stability Policy & Conformance Suite |
+| [#52](https://github.com/nightwhite/noesis/issues/52) | **Wave 2** | `Compiler` | `P0` | `L` | `#25`, `#46`, `#47`, `#49` | `[M8/PR-6]` Tier-1 Multi-Arch Cross-Compilation, LTO/PGO Release Pipeline & Embedded `no_std` Verification Matrix |
+| [#43](https://github.com/nightwhite/noesis/issues/43) | **Wave 2** | `Ecosystem` | `P1` | `M` | `#30`, `#35`, `#42`, `#52` | `[M8/PR-4]` Global `v1.0` Launch Kit: Interactive Docs/Benchmark Site, Signed Release Binaries & RFC Governance |
 
 ---
 
 ## 5. Multi-Worktree Swarm Execution Protocol
 
-1. **Wave-Gated Parallel Worktrees**: Every Wave launches 2–4 non-overlapping `git worktree` checkouts (`feat/m<X>-pr<Y>`) with strict file-ownership boundaries and isolated `CARGO_TARGET_DIR=$PWD/target` directories—preventing merge conflicts and build lock contention.
+1. **Zero-Conflict Wave Scheduling**: Every Wave spawns 2–4 isolated `git worktree` checkouts (`feat/m<X>-pr<Y>`) with disjoint file-ownership boundaries and isolated `CARGO_TARGET_DIR=$PWD/target` directories—ensuring zero merge conflicts across parallel PR waves.
 2. **Pre-PR Verification Gate**: Every PR must pass `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and relevant native performance/soundness gates before merging.
-3. **Live GitHub Project `#5` State Machine**: When a PR is opened, its Issue transitions to `In Progress`; when squash-merged (`Closes #<N>`), its Issue closes automatically, labels transition to `status:done`, Project `#5` status updates to `Done`, the worktree is pruned, and the Milestone closes once all constituent PRs ship.
+3. **Live GitHub Project `#5` State Machine**: When a PR opens, its Issue transitions to `In Progress`; on squash-merge (`Closes #<N>`), its Issue closes automatically, labels transition to `status:done`, Project `#5` updates to `Done`, the worktree is pruned, and the Milestone closes once all constituent PRs ship.
