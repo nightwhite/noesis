@@ -5,7 +5,9 @@
 
 pub mod ast;
 pub mod codegen;
+pub mod diag;
 pub mod lens;
+pub mod mask;
 pub mod parser;
 pub mod prover;
 
@@ -14,6 +16,8 @@ pub use ast::{
     SysType, UnaryAluOp,
 };
 pub use codegen::{compile_shared_lib, emit_native_sources, NativeBuildArtifacts};
+pub use diag::{check_source_report, escape_json_str, CheckReport, Diagnostic};
 pub use lens::render_sys_lens_report;
+pub use mask::{emit_llm_prompt_card, emit_n2_gbnf};
 pub use parser::{parse_sys_noe, SysParseError};
 pub use prover::{verify_sys_module, FnProofSummary, ProofCertificate, ProofError};
