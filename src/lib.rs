@@ -17,6 +17,7 @@ pub mod jit;
 pub mod lens;
 pub mod mcp;
 pub mod nir;
+pub mod parallel;
 pub mod parser;
 pub mod sys;
 pub mod tune;
