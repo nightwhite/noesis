@@ -18,6 +18,7 @@ pub mod lens;
 pub mod nir;
 pub mod parser;
 pub mod sys;
+pub mod tune;
 pub mod vm;
 
 pub use binary::{decode_binary, encode_binary, BinaryError};
