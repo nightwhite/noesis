@@ -14,6 +14,7 @@ pub mod base85;
 pub mod binary;
 pub mod ir;
 pub mod lens;
+pub mod nir;
 pub mod parser;
 pub mod sys;
 pub mod vm;
@@ -21,6 +22,10 @@ pub mod vm;
 pub use binary::{decode_binary, encode_binary, BinaryError};
 pub use ir::{BinaryOp, Expr, Module, ReflexCell, UnaryOp, Value};
 pub use lens::render_lens_report;
+pub use nir::{
+    blake3_256, decode_noeb_v2, encode_noeb_v2, load_nir_bytes, lower_n1_module, lower_n2_module,
+    lower_source_to_nir, render_nir_lens_report, NirInterp, NirModule, NoebV2Error, NOEB_V2_MAGIC,
+};
 pub use parser::{emit_noe, emit_topology_only, parse_noe, ParseError};
 pub use vm::{CellTelemetry, ExecTrace, NoesisVm, RegTelemetry, VmError};
 

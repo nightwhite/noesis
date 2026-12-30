@@ -5,12 +5,13 @@ use std::process;
 
 use noesis::sys::{
     check_source_report, compile_shared_lib, emit_llm_prompt_card, emit_n2_gbnf,
-    emit_native_sources, parse_sys_noe, render_sys_lens_report, verify_sys_module, CheckReport,
-    Diagnostic,
+    emit_native_sources, escape_json_str, parse_sys_noe, render_sys_lens_report, verify_sys_module,
+    CheckReport, Diagnostic,
 };
 use noesis::{
-    decode_binary, emit_noe, encode_binary, is_sys_dialect, load_module_bytes, parse_noe,
-    render_lens_report, NoesisVm, Value,
+    decode_binary, decode_noeb_v2, emit_noe, encode_binary, encode_noeb_v2, is_sys_dialect,
+    load_module_bytes, load_nir_bytes, lower_source_to_nir, parse_noe, render_lens_report,
+    render_nir_lens_report, NirInterp, NoesisVm, Value, NOEB_V2_MAGIC,
 };
 
 enum CliError {
@@ -29,13 +30,14 @@ fn print_usage() {
         "Noesis (Νόησις) v0.3.0 — Post-Human General Systems Compiler & Runtime\n\
          \n\
          USAGE:\n\
-         \x20 noesis check <module.noe> [--diag human|json]   Verify types, linear alias & static bounds proofs\n\
-         \x20 noesis mask  [--format gbnf|prompt]             Emit !N2 GBNF decoding grammar or LLM spec card\n\
-         \x20 noesis build <module.noe> -o <libout.so>        Compile !N2 systems module to native AVX-512/NEON code\n\
-         \x20              [--prefix noesis] [--emit-c f.c] [--emit-h f.h] [--emit-rs f_ffi.rs]\n\
-         \x20 noesis lens  <module.noe|module.noeb>           Project formal safety, bounds & math audit certificate\n\
-         \x20 noesis run   <capsule.noe|capsule.noeb> [--input f0,f1,...] [--trace] [--fuel N]\n\
-         \x20 noesis pack  <input.noe> -o <output.noeb>\n\
+         \x20 noesis check  <module.noe|module.noeb> [--diag human|json]  Verify types, bounds proofs, or .noeb v2 integrity\n\
+         \x20 noesis nir    <module.noe|module.noeb> [--hash]             Inspect canonical unified NIR CFG/SSA or BLAKE3 hash\n\
+         \x20 noesis mask   [--format gbnf|prompt]                        Emit !N2 GBNF decoding grammar or LLM spec card\n\
+         \x20 noesis build  <module.noe> -o <libout.so>                   Compile !N2 systems module to native AVX-512/NEON code\n\
+         \x20               [--prefix noesis] [--emit-c f.c] [--emit-h f.h] [--emit-rs f_ffi.rs]\n\
+         \x20 noesis lens   <module.noe|module.noeb>                      Project formal safety, bounds & math audit certificate\n\
+         \x20 noesis run    <capsule.noe|capsule.noeb> [--input f0,f1,...] [--trace] [--fuel N]\n\
+         \x20 noesis pack   <input.noe> -o <output.noeb> [--v2|--v1]\n\
          \x20 noesis unpack <input.noeb> [-o <output.noe>]\n"
     );
 }
@@ -61,6 +63,7 @@ fn main() {
 fn dispatch(args: &[String]) -> Result<(), CliError> {
     match args[0].as_str() {
         "check" => cmd_check(&args[1..]),
+        "nir" => cmd_nir(&args[1..]).map_err(CliError::from),
         "mask" => cmd_mask(&args[1..]).map_err(CliError::from),
         "build" => cmd_build(&args[1..]).map_err(CliError::from),
         "lens" => cmd_lens(&args[1..]).map_err(CliError::from),
@@ -92,7 +95,7 @@ fn parse_diag_format(val: &str) -> Result<DiagFormat, String> {
 fn cmd_check(args: &[String]) -> Result<(), CliError> {
     if args.is_empty() {
         return Err(CliError::Message(
-            "usage: noesis check <module.noe> [--diag human|json]".to_string(),
+            "usage: noesis check <module.noe|module.noeb> [--diag human|json]".to_string(),
         ));
     }
 
@@ -126,24 +129,87 @@ fn cmd_check(args: &[String]) -> Result<(), CliError> {
     }
 
     let path = path.ok_or_else(|| {
-        CliError::Message("usage: noesis check <module.noe> [--diag human|json]".to_string())
+        CliError::Message(
+            "usage: noesis check <module.noe|module.noeb> [--diag human|json]".to_string(),
+        )
     })?;
 
     if diag == DiagFormat::Json {
-        let report = match fs::read_to_string(path) {
-            Ok(src) => check_source_report(path, &src),
-            Err(io_err) => {
-                CheckReport::err("unknown", path, Diagnostic::from_io_error(path, &io_err))
+        match fs::read(path) {
+            Ok(raw) if raw.starts_with(NOEB_V2_MAGIC) => match decode_noeb_v2(&raw) {
+                Ok(nir) => {
+                    println!(
+                        "{{\"ok\":true,\"dialect\":\"{}\",\"path\":\"{}\",\"functions_verified\":{},\"blocks\":{},\"insts\":{},\"blake3\":\"{}\",\"diagnostics\":[]}}",
+                        nir.dialect.name(),
+                        escape_json_str(path),
+                        nir.functions.len(),
+                        nir.total_blocks(),
+                        nir.total_insts(),
+                        nir.structural_hash_hex()
+                    );
+                    return Ok(());
+                }
+                Err(e) => {
+                    println!(
+                        "{{\"ok\":false,\"dialect\":\"nir-v2\",\"path\":\"{}\",\"diagnostics\":[{{\"code\":\"E4001\",\"phase\":\"decode\",\"message\":\"{}\"}}]}}",
+                        escape_json_str(path),
+                        escape_json_str(&e.to_string())
+                    );
+                    return Err(CliError::SilentExit(1));
+                }
+            },
+            Ok(raw) => {
+                let report = match String::from_utf8(raw) {
+                    Ok(src) => check_source_report(path, &src),
+                    Err(utf8_err) => CheckReport::err(
+                        "unknown",
+                        path,
+                        Diagnostic::from_io_error(
+                            path,
+                            &std::io::Error::new(std::io::ErrorKind::InvalidData, utf8_err),
+                        ),
+                    ),
+                };
+                println!("{}", report.to_json());
+                if report.ok {
+                    return Ok(());
+                }
+                return Err(CliError::SilentExit(1));
             }
-        };
-        println!("{}", report.to_json());
-        if report.ok {
-            return Ok(());
+            Err(io_err) => {
+                let report =
+                    CheckReport::err("unknown", path, Diagnostic::from_io_error(path, &io_err));
+                println!("{}", report.to_json());
+                return Err(CliError::SilentExit(1));
+            }
         }
-        return Err(CliError::SilentExit(1));
     }
 
-    let src = fs::read_to_string(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    let raw = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    if raw.starts_with(NOEB_V2_MAGIC) {
+        let nir = decode_noeb_v2(&raw).map_err(|e| e.to_string())?;
+        println!(
+            "OK (`.noeb` v2 NIR capsule `{path}`): dialect={}, functions={}, blocks={}, insts={}, blake3={}",
+            nir.dialect.name(),
+            nir.functions.len(),
+            nir.total_blocks(),
+            nir.total_insts(),
+            nir.structural_hash_hex()
+        );
+        return Ok(());
+    }
+    if raw.starts_with(b"NOE\x01") {
+        let m = decode_binary(&raw).map_err(|e| e.to_string())?;
+        println!(
+            "OK (`!N1` reflex capsule `{path}`): arity={}, static_fuel_bound={}, topology=0x{:016x}",
+            m.in_arity,
+            m.static_fuel_bound(),
+            m.topology_digest()
+        );
+        return Ok(());
+    }
+
+    let src = String::from_utf8(raw).map_err(|e| format!("invalid UTF-8 in `{path}`: {e}"))?;
     if is_sys_dialect(&src) {
         let sys_mod = parse_sys_noe(&src).map_err(|e| e.to_string())?;
         let cert = verify_sys_module(&sys_mod).map_err(|e| e.to_string())?;
@@ -160,6 +226,38 @@ fn cmd_check(args: &[String]) -> Result<(), CliError> {
             m.static_fuel_bound(),
             m.topology_digest()
         );
+    }
+    Ok(())
+}
+
+fn cmd_nir(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("usage: noesis nir <module.noe|module.noeb> [--hash]".to_string());
+    }
+    let mut path: Option<&str> = None;
+    let mut hash_only = false;
+    for arg in args {
+        match arg.as_str() {
+            "--hash" => hash_only = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unrecognized flag `{flag}`"));
+            }
+            pos => {
+                if path.is_some() {
+                    return Err(format!("unexpected argument `{pos}`"));
+                }
+                path = Some(pos);
+            }
+        }
+    }
+    let path =
+        path.ok_or_else(|| "usage: noesis nir <module.noe|module.noeb> [--hash]".to_string())?;
+    let raw = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    let nir = load_nir_bytes(&raw)?;
+    if hash_only {
+        println!("{}", nir.structural_hash_hex());
+    } else {
+        print!("{}", nir.format_text());
     }
     Ok(())
 }
@@ -340,6 +438,27 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     }
 
     let raw = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    if raw.starts_with(NOEB_V2_MAGIC) {
+        let nir = decode_noeb_v2(&raw).map_err(|e| e.to_string())?;
+        let interp = NirInterp::with_fuel(fuel_limit);
+        let (val, stats) = interp
+            .eval_reflex_traced(&nir, &inputs)
+            .map_err(|e| e.to_string())?;
+        println!("{}", format_value_json(&val));
+        if emit_trace {
+            eprintln!(
+                "{{\"steps_executed\":{},\"fuel_limit\":{},\"blocks_visited\":{},\"branch_hits\":[{},{}],\"blake3\":\"{}\"}}",
+                stats.steps_executed,
+                stats.fuel_limit,
+                stats.blocks_visited,
+                stats.branch_true_hits,
+                stats.branch_false_hits,
+                nir.structural_hash_hex()
+            );
+        }
+        return Ok(());
+    }
+
     let module = load_module_bytes(&raw)?;
     let vm = NoesisVm::with_fuel(fuel_limit);
     let (val, trace) = vm
@@ -355,39 +474,79 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
 fn cmd_pack(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        return Err("usage: noesis pack <input.noe> -o <output.noeb>".to_string());
+        return Err("usage: noesis pack <input.noe> -o <output.noeb> [--v2|--v1]".to_string());
     }
-    let in_path = &args[0];
+    let mut in_path: Option<&str> = None;
     let mut out_path: Option<&str> = None;
-    let mut i = 1usize;
+    let mut use_v1 = false;
+    let mut i = 0usize;
     while i < args.len() {
-        if args[i] == "-o" || args[i] == "--output" {
-            i += 1;
-            out_path = Some(
-                args.get(i)
-                    .ok_or_else(|| "missing path after -o".to_string())?,
-            );
-        } else {
-            return Err(format!("unexpected argument `{}`", args[i]));
+        match args[i].as_str() {
+            "-o" | "--output" => {
+                i += 1;
+                out_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing path after -o".to_string())?,
+                );
+            }
+            "--v1" => {
+                use_v1 = true;
+            }
+            "--v2" => {
+                use_v1 = false;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unrecognized flag `{flag}`"));
+            }
+            pos => {
+                if in_path.is_some() {
+                    return Err(format!("unexpected argument `{pos}`"));
+                }
+                in_path = Some(pos);
+            }
         }
         i += 1;
     }
+    let in_path = in_path
+        .ok_or_else(|| "usage: noesis pack <input.noe> -o <output.noeb> [--v2|--v1]".to_string())?;
     let out_path = out_path.ok_or_else(|| "missing `-o <output.noeb>`".to_string())?;
 
     let src =
         fs::read_to_string(in_path).map_err(|e| format!("failed to read `{in_path}`: {e}"))?;
-    let module = parse_noe(&src).map_err(|e| e.to_string())?;
-    let canonical = emit_noe(&module);
-    let packed = encode_binary(&module);
 
+    if use_v1 {
+        if is_sys_dialect(&src) {
+            return Err(
+                "`--v1` (NOE\\x01) only supports `!N1` capsules; omit `--v1` or pass `--v2` for `!N2` modules"
+                    .to_string(),
+            );
+        }
+        let module = parse_noe(&src).map_err(|e| e.to_string())?;
+        let canonical = emit_noe(&module);
+        let packed = encode_binary(&module);
+
+        fs::write(out_path, &packed).map_err(|e| format!("failed to write `{out_path}`: {e}"))?;
+
+        println!(
+            "packed `{in_path}` -> `{out_path}`: {} B (.noe canonical) -> {} B (.noeb v1 capsule, {:.1}% reduction, {} logic tokens)",
+            canonical.len(),
+            packed.len(),
+            (1.0 - (packed.len() as f64 / canonical.len().max(1) as f64)) * 100.0,
+            module.logic_token_count()
+        );
+        return Ok(());
+    }
+
+    let nir = lower_source_to_nir(&src)?;
+    let packed = encode_noeb_v2(&nir);
     fs::write(out_path, &packed).map_err(|e| format!("failed to write `{out_path}`: {e}"))?;
 
     println!(
-        "packed `{in_path}` -> `{out_path}`: {} B (.noe canonical) -> {} B (.noeb capsule, {:.1}% reduction, {} logic tokens)",
-        canonical.len(),
+        "packed `{in_path}` -> `{out_path}`: {} B (.noe) -> {} B (.noeb v2 NIR, dialect={}, blake3={})",
+        src.len(),
         packed.len(),
-        (1.0 - (packed.len() as f64 / canonical.len().max(1) as f64)) * 100.0,
-        module.logic_token_count()
+        nir.dialect.name(),
+        nir.structural_hash_hex()
     );
     Ok(())
 }
@@ -413,6 +572,17 @@ fn cmd_unpack(args: &[String]) -> Result<(), String> {
     }
 
     let raw = fs::read(in_path).map_err(|e| format!("failed to read `{in_path}`: {e}"))?;
+    if raw.starts_with(NOEB_V2_MAGIC) {
+        let nir = decode_noeb_v2(&raw).map_err(|e| e.to_string())?;
+        let text = nir.format_text();
+        if let Some(dest) = out_path {
+            fs::write(dest, &text).map_err(|e| format!("failed to write `{dest}`: {e}"))?;
+        } else {
+            print!("{text}");
+        }
+        return Ok(());
+    }
+
     let module = decode_binary(&raw).map_err(|e| e.to_string())?;
     let text = emit_noe(&module);
 
@@ -431,6 +601,11 @@ fn cmd_lens(args: &[String]) -> Result<(), String> {
     }
     let path = &args[0];
     let raw = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    if raw.starts_with(NOEB_V2_MAGIC) {
+        let nir = decode_noeb_v2(&raw).map_err(|e| e.to_string())?;
+        print!("{}", render_nir_lens_report(&nir));
+        return Ok(());
+    }
     if !raw.starts_with(b"NOE\x01") {
         if let Ok(text) = std::str::from_utf8(&raw) {
             if is_sys_dialect(text) {
