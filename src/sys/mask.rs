@@ -162,3 +162,11 @@ pub fn emit_n2_gbnf() -> String {
 pub fn emit_llm_prompt_card() -> String {
     N2_LLM_PROMPT_CARD.to_string()
 }
+
+#[path = "mask_engine.rs"]
+pub mod engine;
+
+pub use engine::{
+    AdvanceStatus, AllowedContinuations, CellSig, FnSigInfo, MaskEngine, MaskError, MaskErrorKind,
+    MaskPhase, MaskState, RegInfo, SchemaInfo,
+};
