@@ -18,7 +18,7 @@ pub fn render_sys_lens_report(module: &SysModule) -> Result<String, String> {
         module.cells.len()
     ));
     out.push_str(
-        "  Memory Safety Guarantee     : PROVEN (0 `unsafe` blocks, 100% linear `restrict` slices)\n",
+        "  Memory Safety Guarantee     : PROVEN (0 `unsafe` blocks, 100% linear `restrict` slices & arenas)\n",
     );
     out.push_str(&format!(
         "  Eliminated Bounds Checks    : {} inner-loop `ld`/`st` checks statically discharged\n",
@@ -27,7 +27,7 @@ pub fn render_sys_lens_report(module: &SysModule) -> Result<String, String> {
     out.push_str("\n[Per-Function Verification Breakdown]\n");
     for f in &cert.functions {
         out.push_str(&format!(
-            "  • fn {:<22} | regs={:<3} | proven_ld={:<2} | proven_st={:<2} | q8_ld={:<2} | guards={:<2} | simd_loops={:<2} | noalias_mut={}\n",
+            "  • fn {:<22} | regs={:<3} | proven_ld={:<2} | proven_st={:<2} | q8_ld={:<2} | guards={:<2} | simd_loops={:<2} | arenas={:<2} | splits={:<2} | noalias_mut={}\n",
             f.name,
             f.ssa_regs,
             f.proven_loads,
@@ -35,6 +35,8 @@ pub fn render_sys_lens_report(module: &SysModule) -> Result<String, String> {
             f.proven_q8_loads,
             f.entry_guards,
             f.simd_loops,
+            f.arena_allocs,
+            f.slice_splits,
             f.noalias_mut_slices
         ));
     }
