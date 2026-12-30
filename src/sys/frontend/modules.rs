@@ -13,8 +13,11 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::sys::ast::is_valid_ident;
+use crate::sys::frontend::cfg_const::{strip_cfg_blocks, CfgEnv};
 use crate::sys::frontend::{
-    lex_frontend_lines, parse_fn_header, split_generic_angle, FrontendError, FrontendErrorKind,
+    is_closure_opener, lex_frontend_lines, parse_fn_header, parse_fn_ptr_type, split_array_type,
+    split_generic_angle, split_top_level_commas, tokenize_frontend_line, FrontendError,
+    FrontendErrorKind,
 };
 
 /// Abstraction for loading `.noe` module source files by canonical module path
@@ -124,6 +127,10 @@ enum SymbolKind {
     Fn,
     Schema,
     Enum,
+    Struct,
+    Interface,
+    Const,
+    ConstTable,
 }
 
 #[derive(Debug, Clone)]
@@ -146,10 +153,19 @@ struct TopItem {
 }
 
 #[derive(Debug, Clone)]
+struct ImplItem {
+    interface_name: String,
+    target_type: String,
+    /// Each method is stored as its full `fn ... end` lines.
+    methods: Vec<Vec<(usize, Vec<String>)>>,
+}
+
+#[derive(Debug, Clone)]
 struct ParsedModule {
     uses: Vec<UseDecl>,
     cells: Vec<(usize, String)>,
     items: Vec<TopItem>,
+    impls: Vec<ImplItem>,
 }
 
 #[derive(Debug, Clone)]
@@ -168,13 +184,24 @@ struct ResolvedModule {
     exports: BTreeMap<String, ExportEntry>,
 }
 
-/// Resolves all transitive `use` imports starting from `(entry_module, entry_src)`,
-/// checks visibility & acyclicity, deduplicates diamond imports, and emits a single
-/// flattened extended-`!N2` source with scoped canonical symbol names.
+/// Resolves all transitive `use` imports starting from `(entry_module, entry_src)` under
+/// [`CfgEnv::host`], checks visibility & acyclicity, deduplicates diamond imports, and emits
+/// a single flattened extended-`!N2` source with scoped canonical symbol names.
 pub fn resolve_modules(
     entry_module: &str,
     entry_src: &str,
     loader: &dyn ModuleLoader,
+) -> Result<String, FrontendError> {
+    resolve_modules_with_cfg(entry_module, entry_src, loader, &CfgEnv::host())
+}
+
+/// Resolves all transitive `use` imports starting from `(entry_module, entry_src)` under an
+/// explicit [`CfgEnv`], stripping inactive `cfg` blocks per module BEFORE parsing `use`/items.
+pub fn resolve_modules_with_cfg(
+    entry_module: &str,
+    entry_src: &str,
+    loader: &dyn ModuleLoader,
+    cfg: &CfgEnv,
 ) -> Result<String, FrontendError> {
     let mut visiting: Vec<String> = Vec::new();
     let mut resolved: BTreeMap<String, ResolvedModule> = BTreeMap::new();
@@ -185,6 +212,7 @@ pub fn resolve_modules(
         Some(entry_src),
         true,
         loader,
+        cfg,
         &mut visiting,
         &mut resolved,
         &mut topo_order,
@@ -194,8 +222,12 @@ pub fn resolve_modules(
     let mut global_cells: HashSet<String> = HashSet::new();
     let mut emitted_cells: Vec<String> = Vec::new();
     let mut global_names: HashSet<String> = HashSet::new();
+    let mut emitted_consts: Vec<String> = Vec::new();
     let mut emitted_schemas: Vec<String> = Vec::new();
     let mut emitted_enums: Vec<String> = Vec::new();
+    let mut emitted_structs: Vec<String> = Vec::new();
+    let mut emitted_interfaces: Vec<String> = Vec::new();
+    let mut emitted_impls: Vec<String> = Vec::new();
     let mut emitted_fns: Vec<String> = Vec::new();
 
     for mod_name in &topo_order {
@@ -229,10 +261,18 @@ pub fn resolve_modules(
             }
             let rewritten = rewrite_item(mod_name, item, canonical, &rmod.local_scope)?;
             match item.kind {
+                SymbolKind::Const | SymbolKind::ConstTable => emitted_consts.push(rewritten),
                 SymbolKind::Schema => emitted_schemas.push(rewritten),
                 SymbolKind::Enum => emitted_enums.push(rewritten),
+                SymbolKind::Struct => emitted_structs.push(rewritten),
+                SymbolKind::Interface => emitted_interfaces.push(rewritten),
                 SymbolKind::Fn => emitted_fns.push(rewritten),
             }
+        }
+
+        for impl_item in &rmod.parsed.impls {
+            let rewritten = rewrite_impl_item(mod_name, impl_item, &rmod.local_scope)?;
+            emitted_impls.push(rewritten);
         }
     }
 
@@ -240,6 +280,10 @@ pub fn resolve_modules(
     out.push_str("!N2\n");
     for c in emitted_cells {
         out.push_str(&c);
+        out.push('\n');
+    }
+    for k in emitted_consts {
+        out.push_str(&k);
         out.push('\n');
     }
     for s in emitted_schemas {
@@ -250,6 +294,18 @@ pub fn resolve_modules(
         out.push_str(&e);
         out.push('\n');
     }
+    for st in emitted_structs {
+        out.push_str(&st);
+        out.push('\n');
+    }
+    for iface in emitted_interfaces {
+        out.push_str(&iface);
+        out.push('\n');
+    }
+    for imp in emitted_impls {
+        out.push_str(&imp);
+        out.push('\n');
+    }
     for f in emitted_fns {
         out.push_str(&f);
         out.push('\n');
@@ -257,11 +313,13 @@ pub fn resolve_modules(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_dfs(
     mod_path: &str,
     inline_src: Option<&str>,
     is_root: bool,
     loader: &dyn ModuleLoader,
+    cfg: &CfgEnv,
     visiting: &mut Vec<String>,
     resolved: &mut BTreeMap<String, ResolvedModule>,
     topo_order: &mut Vec<String>,
@@ -280,10 +338,16 @@ fn resolve_dfs(
         ));
     }
 
-    let src = match inline_src {
+    let raw_src = match inline_src {
         Some(s) => s.to_string(),
         None => loader.load_module(mod_path)?,
     };
+    let src = strip_cfg_blocks(&raw_src, cfg).map_err(|mut e| {
+        if e.module.is_none() {
+            e.module = Some(mod_path.to_string());
+        }
+        e
+    })?;
     let parsed = parse_module(mod_path, &src)?;
 
     visiting.push(mod_path.to_string());
@@ -322,6 +386,7 @@ fn resolve_dfs(
             None,
             false,
             loader,
+            cfg,
             visiting,
             resolved,
             topo_order,
@@ -435,6 +500,7 @@ fn parse_module(mod_path: &str, src: &str) -> Result<ParsedModule, FrontendError
     let mut uses = Vec::new();
     let mut cells = Vec::new();
     let mut items = Vec::new();
+    let mut impls = Vec::new();
 
     let mut pos = 1usize;
     while pos < lines.len() {
@@ -460,7 +526,7 @@ fn parse_module(mod_path: &str, src: &str) -> Result<ParsedModule, FrontendError
                     FrontendErrorKind::ParseError,
                     mod_path,
                     Some(line_no),
-                    "`pub` must be followed by `fn`, `schema`, `enum`, or `use`",
+                    "`pub` must be followed by `fn`, `schema`, `enum`, `struct`, `interface`, `const`, `const_table`, `const_bytes`, or `use`",
                 ));
             }
             (true, &toks[1..])
@@ -473,6 +539,22 @@ fn parse_module(mod_path: &str, src: &str) -> Result<ParsedModule, FrontendError
                 uses.push(parse_use_decl(mod_path, line_no, is_pub, rest)?);
                 pos += 1;
             }
+            "const" => {
+                let item =
+                    parse_const_item(mod_path, &lines, &mut pos, is_pub, rest, SymbolKind::Const)?;
+                items.push(item);
+            }
+            "const_table" | "const_bytes" => {
+                let item = parse_const_item(
+                    mod_path,
+                    &lines,
+                    &mut pos,
+                    is_pub,
+                    rest,
+                    SymbolKind::ConstTable,
+                )?;
+                items.push(item);
+            }
             "schema" => {
                 let item = parse_schema_item(mod_path, &lines, &mut pos, is_pub, rest)?;
                 items.push(item);
@@ -480,6 +562,26 @@ fn parse_module(mod_path: &str, src: &str) -> Result<ParsedModule, FrontendError
             "enum" => {
                 let item = parse_enum_item(mod_path, &lines, &mut pos, is_pub, rest)?;
                 items.push(item);
+            }
+            "struct" => {
+                let item = parse_struct_item(mod_path, &lines, &mut pos, is_pub, rest)?;
+                items.push(item);
+            }
+            "interface" => {
+                let item = parse_interface_item(mod_path, &lines, &mut pos, is_pub, rest)?;
+                items.push(item);
+            }
+            "impl" => {
+                if is_pub {
+                    return Err(FrontendError::in_module(
+                        FrontendErrorKind::ParseError,
+                        mod_path,
+                        Some(line_no),
+                        "`impl` blocks do not take `pub`",
+                    ));
+                }
+                let imp = parse_impl_item(mod_path, &lines, &mut pos, rest)?;
+                impls.push(imp);
             }
             "fn" => {
                 let item = parse_fn_item(mod_path, &lines, &mut pos, is_pub, rest)?;
@@ -491,14 +593,19 @@ fn parse_module(mod_path: &str, src: &str) -> Result<ParsedModule, FrontendError
                     mod_path,
                     Some(line_no),
                     format!(
-                        "unexpected top-level token `{other}` (expected `use`, `[pub] fn`, `[pub] schema`, `[pub] enum`, or `~...`)"
+                        "unexpected top-level token `{other}` (expected `use`, `[pub] fn`, `[pub] schema`, `[pub] enum`, `[pub] struct`, `[pub] interface`, `impl`, `[pub] const*`, or `~...`)"
                     ),
                 ));
             }
         }
     }
 
-    Ok(ParsedModule { uses, cells, items })
+    Ok(ParsedModule {
+        uses,
+        cells,
+        items,
+        impls,
+    })
 }
 
 fn parse_use_decl(
@@ -722,6 +829,255 @@ fn parse_enum_item(
     ))
 }
 
+fn parse_const_item(
+    mod_path: &str,
+    lines: &[(usize, Vec<&str>)],
+    pos: &mut usize,
+    is_pub: bool,
+    rest: &[&str],
+    kind: SymbolKind,
+) -> Result<TopItem, FrontendError> {
+    let line_no = lines[*pos].0;
+    if rest.len() < 4 || rest[2] != "=" {
+        return Err(FrontendError::in_module(
+            FrontendErrorKind::ConstError,
+            mod_path,
+            Some(line_no),
+            format!("invalid `{}` declaration syntax", rest[0]),
+        ));
+    }
+    let name = rest[1].split_once(':').map_or(rest[1], |(n, _)| n);
+    if !is_valid_ident(name) {
+        return Err(FrontendError::in_module(
+            FrontendErrorKind::ConstError,
+            mod_path,
+            Some(line_no),
+            format!("invalid constant identifier `{name}`"),
+        ));
+    }
+
+    *pos += 1;
+    let mut joined_toks: Vec<String> = rest.iter().map(|s| (*s).to_string()).collect();
+
+    // Support multi-line `const_table NAME:T = [\n  ...\n]` by normalizing to a single `[...]` token.
+    if rest[0] == "const_table" && rest[3].starts_with('[') && !rest.last().unwrap().ends_with(']')
+    {
+        let mut buf = rest[3..].join(" ");
+        let mut closed = false;
+        while *pos < lines.len() {
+            let (_, ref next_toks) = lines[*pos];
+            *pos += 1;
+            buf.push(' ');
+            buf.push_str(&next_toks.join(" "));
+            if next_toks.last().is_some_and(|t| t.ends_with(']')) {
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            return Err(FrontendError::in_module(
+                FrontendErrorKind::ConstError,
+                mod_path,
+                Some(line_no),
+                format!("unclosed `const_table {name}` initializer (missing `]`)"),
+            ));
+        }
+        joined_toks.truncate(3);
+        joined_toks.push(buf);
+    }
+
+    Ok(TopItem {
+        kind,
+        name: name.to_string(),
+        is_pub,
+        line: line_no,
+        lines: vec![(line_no, joined_toks)],
+    })
+}
+
+fn parse_struct_item(
+    mod_path: &str,
+    lines: &[(usize, Vec<&str>)],
+    pos: &mut usize,
+    is_pub: bool,
+    header_rest: &[&str],
+) -> Result<TopItem, FrontendError> {
+    let line_no = lines[*pos].0;
+    if header_rest.len() < 2 {
+        return Err(FrontendError::in_module(
+            FrontendErrorKind::StructDefinitionError,
+            mod_path,
+            Some(line_no),
+            "expected `struct <Name>`",
+        ));
+    }
+    let name = header_rest[1];
+    if !is_valid_ident(name) {
+        return Err(FrontendError::in_module(
+            FrontendErrorKind::StructDefinitionError,
+            mod_path,
+            Some(line_no),
+            format!("invalid struct identifier `{name}`"),
+        ));
+    }
+
+    if header_rest.len() > 2 && header_rest.last() == Some(&"end") {
+        let mut item_lines = vec![(line_no, vec!["struct".to_string(), name.to_string()])];
+        for &fld in &header_rest[2..header_rest.len() - 1] {
+            item_lines.push((line_no, vec![fld.to_string()]));
+        }
+        item_lines.push((line_no, vec!["end".to_string()]));
+        *pos += 1;
+        return Ok(TopItem {
+            kind: SymbolKind::Struct,
+            name: name.to_string(),
+            is_pub,
+            line: line_no,
+            lines: item_lines,
+        });
+    }
+
+    if header_rest.len() != 2 {
+        return Err(FrontendError::in_module(
+            FrontendErrorKind::StructDefinitionError,
+            mod_path,
+            Some(line_no),
+            format!("invalid `struct` header for `{name}`"),
+        ));
+    }
+
+    let mut item_lines = vec![(
+        line_no,
+        header_rest.iter().map(|s| (*s).to_string()).collect(),
+    )];
+    *pos += 1;
+    while *pos < lines.len() {
+        let (fl, ref ft) = lines[*pos];
+        item_lines.push((fl, ft.iter().map(|s| (*s).to_string()).collect()));
+        *pos += 1;
+        if ft[0] == "end" {
+            return Ok(TopItem {
+                kind: SymbolKind::Struct,
+                name: name.to_string(),
+                is_pub,
+                line: line_no,
+                lines: item_lines,
+            });
+        }
+    }
+    Err(FrontendError::in_module(
+        FrontendErrorKind::StructDefinitionError,
+        mod_path,
+        Some(line_no),
+        format!("unclosed struct `{name}` (missing `end`)"),
+    ))
+}
+
+fn parse_interface_item(
+    mod_path: &str,
+    lines: &[(usize, Vec<&str>)],
+    pos: &mut usize,
+    is_pub: bool,
+    header_rest: &[&str],
+) -> Result<TopItem, FrontendError> {
+    let line_no = lines[*pos].0;
+    if header_rest.len() != 2 {
+        return Err(FrontendError::in_module(
+            FrontendErrorKind::InterfaceViolation,
+            mod_path,
+            Some(line_no),
+            "syntax: `interface <Name>` ... `end`",
+        ));
+    }
+    let name = header_rest[1];
+    if !is_valid_ident(name) {
+        return Err(FrontendError::in_module(
+            FrontendErrorKind::InterfaceViolation,
+            mod_path,
+            Some(line_no),
+            format!("invalid interface identifier `{name}`"),
+        ));
+    }
+
+    let mut item_lines = vec![(
+        line_no,
+        header_rest.iter().map(|s| (*s).to_string()).collect(),
+    )];
+    *pos += 1;
+    while *pos < lines.len() {
+        let (ml, ref mt) = lines[*pos];
+        item_lines.push((ml, mt.iter().map(|s| (*s).to_string()).collect()));
+        *pos += 1;
+        if mt[0] == "end" {
+            return Ok(TopItem {
+                kind: SymbolKind::Interface,
+                name: name.to_string(),
+                is_pub,
+                line: line_no,
+                lines: item_lines,
+            });
+        }
+    }
+    Err(FrontendError::in_module(
+        FrontendErrorKind::InterfaceViolation,
+        mod_path,
+        Some(line_no),
+        format!("unclosed interface `{name}` (missing `end`)"),
+    ))
+}
+
+fn parse_impl_item(
+    mod_path: &str,
+    lines: &[(usize, Vec<&str>)],
+    pos: &mut usize,
+    header_rest: &[&str],
+) -> Result<ImplItem, FrontendError> {
+    let line_no = lines[*pos].0;
+    if header_rest.len() != 4 || header_rest[2] != "for" {
+        return Err(FrontendError::in_module(
+            FrontendErrorKind::InterfaceViolation,
+            mod_path,
+            Some(line_no),
+            "syntax: `impl <Interface> for <ConcreteType>` ... `end`",
+        ));
+    }
+    let interface_name = header_rest[1].to_string();
+    let target_type = header_rest[3].to_string();
+    *pos += 1;
+
+    let mut methods = Vec::new();
+    while *pos < lines.len() {
+        let (ml, ref mt) = lines[*pos];
+        if mt[0] == "end" {
+            *pos += 1;
+            return Ok(ImplItem {
+                interface_name,
+                target_type,
+                methods,
+            });
+        }
+        if mt[0] != "fn" {
+            return Err(FrontendError::in_module(
+                FrontendErrorKind::InterfaceViolation,
+                mod_path,
+                Some(ml),
+                format!(
+                    "expected `fn` method or `end` inside `impl {interface_name} for {target_type}`, found `{}`",
+                    mt[0]
+                ),
+            ));
+        }
+        let m_item = parse_fn_item(mod_path, lines, pos, false, mt)?;
+        methods.push(m_item.lines);
+    }
+    Err(FrontendError::in_module(
+        FrontendErrorKind::InterfaceViolation,
+        mod_path,
+        Some(line_no),
+        format!("unclosed `impl {interface_name} for {target_type}` (missing `end`)"),
+    ))
+}
+
 fn parse_fn_item(
     mod_path: &str,
     lines: &[(usize, Vec<&str>)],
@@ -755,21 +1111,23 @@ fn parse_fn_item(
         let (bl, ref bt) = lines[*pos];
         item_lines.push((bl, bt.iter().map(|s| (*s).to_string()).collect()));
         *pos += 1;
-        match bt[0] {
-            "for_range" | "par_for" | "while_lt" | "if_cond" | "match" => depth += 1,
-            "end" => {
-                if depth == 0 {
-                    return Ok(TopItem {
-                        kind: SymbolKind::Fn,
-                        name: base_name.to_string(),
-                        is_pub,
-                        line: line_no,
-                        lines: item_lines,
-                    });
-                }
-                depth -= 1;
+        if bt[0] == "end" {
+            if depth == 0 {
+                return Ok(TopItem {
+                    kind: SymbolKind::Fn,
+                    name: base_name.to_string(),
+                    is_pub,
+                    line: line_no,
+                    lines: item_lines,
+                });
             }
-            _ => {}
+            depth -= 1;
+        } else if matches!(
+            bt[0],
+            "for_range" | "par_for" | "while_lt" | "if_cond" | "match"
+        ) || is_closure_opener(bt)
+        {
+            depth += 1;
         }
     }
     Err(FrontendError::in_module(
@@ -781,21 +1139,45 @@ fn parse_fn_item(
 }
 
 fn rewrite_type_with_scope(ty: &str, scope: &BTreeMap<String, (SymbolKind, String)>) -> String {
-    if let Some(inner) = ty.strip_prefix("soa_ro<").and_then(|s| s.strip_suffix('>')) {
+    let t = ty.trim();
+    if let Some(inner) = t.strip_prefix("soa_ro<").and_then(|s| s.strip_suffix('>')) {
         let rewritten_inner = rewrite_schema_ref(inner.trim(), scope);
         return format!("soa_ro<{rewritten_inner}>");
     }
-    if let Some(inner) = ty
-        .strip_prefix("soa_mut<")
-        .and_then(|s| s.strip_suffix('>'))
-    {
+    if let Some(inner) = t.strip_prefix("soa_mut<").and_then(|s| s.strip_suffix('>')) {
         let rewritten_inner = rewrite_schema_ref(inner.trim(), scope);
         return format!("soa_mut<{rewritten_inner}>");
     }
-    if let Some((SymbolKind::Enum, canonical)) = scope.get(ty) {
+    if let Some(inner) = t.strip_prefix("dyn<").and_then(|s| s.strip_suffix('>')) {
+        let iname = inner.trim();
+        let rewritten = match scope.get(iname) {
+            Some((SymbolKind::Interface, canonical)) => canonical.as_str(),
+            _ => iname,
+        };
+        return format!("dyn<{rewritten}>");
+    }
+    if let Some((elem, len)) = split_array_type(t) {
+        let new_elem = rewrite_type_with_scope(elem, scope);
+        let new_len = match scope.get(len.trim()) {
+            Some((SymbolKind::Const, canonical)) => canonical.as_str(),
+            _ => len.trim(),
+        };
+        return format!("[{new_elem}; {new_len}]");
+    }
+    if let Some((params, ret)) = parse_fn_ptr_type(t) {
+        let new_params: Vec<String> = params
+            .iter()
+            .map(|p| rewrite_type_with_scope(p, scope))
+            .collect();
+        let new_ret = rewrite_type_with_scope(&ret, scope);
+        return format!("fn({}) -> {new_ret}", new_params.join(", "));
+    }
+    if let Some((SymbolKind::Enum | SymbolKind::Struct | SymbolKind::Interface, canonical)) =
+        scope.get(t)
+    {
         return canonical.clone();
     }
-    ty.to_string()
+    t.to_string()
 }
 
 fn rewrite_schema_ref(schema_ref: &str, scope: &BTreeMap<String, (SymbolKind, String)>) -> String {
@@ -809,6 +1191,40 @@ fn rewrite_schema_ref(schema_ref: &str, scope: &BTreeMap<String, (SymbolKind, St
     schema_ref.to_string()
 }
 
+fn rewrite_generic_params_with_scope(
+    raw_params: &str,
+    scope: &BTreeMap<String, (SymbolKind, String)>,
+) -> String {
+    let parts = split_top_level_commas(raw_params);
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        if let Some((tp, bounds)) = part.split_once(':') {
+            let new_bounds: Vec<String> = bounds
+                .split('+')
+                .map(|b| {
+                    let bt = b.trim();
+                    match scope.get(bt) {
+                        Some((SymbolKind::Interface, canonical)) => canonical.clone(),
+                        _ => bt.to_string(),
+                    }
+                })
+                .collect();
+            out.push(format!("{}:{}", tp.trim(), new_bounds.join("+")));
+        } else {
+            out.push(part.trim().to_string());
+        }
+    }
+    out.join(", ")
+}
+
+fn rewrite_const_operand(tok: &str, scope: &BTreeMap<String, (SymbolKind, String)>) -> String {
+    if let Some((SymbolKind::Const, canonical)) = scope.get(tok) {
+        canonical.clone()
+    } else {
+        tok.to_string()
+    }
+}
+
 fn rewrite_item(
     mod_path: &str,
     item: &TopItem,
@@ -817,6 +1233,41 @@ fn rewrite_item(
 ) -> Result<String, FrontendError> {
     let mut out = String::new();
     match item.kind {
+        SymbolKind::Const => {
+            let toks = &item.lines[0].1;
+            let ty_suffix = toks[1]
+                .split_once(':')
+                .map(|(_, ty)| format!(":{ty}"))
+                .unwrap_or_default();
+            let rhs = rewrite_const_operand(&toks[3], scope);
+            out.push_str(&format!("const {canonical}{ty_suffix} = {rhs}\n"));
+        }
+        SymbolKind::ConstTable => {
+            let toks = &item.lines[0].1;
+            let kw = &toks[0];
+            let ty_suffix = toks[1]
+                .split_once(':')
+                .map(|(_, ty)| format!(":{ty}"))
+                .unwrap_or_default();
+            let rhs = if kw == "const_table" {
+                if let Some(inner) = toks[3].strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    let elems: Vec<String> = if inner.trim().is_empty() {
+                        Vec::new()
+                    } else {
+                        split_top_level_commas(inner)
+                            .into_iter()
+                            .map(|e| rewrite_const_operand(e.trim(), scope))
+                            .collect()
+                    };
+                    format!("[{}]", elems.join(", "))
+                } else {
+                    toks[3].clone()
+                }
+            } else {
+                toks[3].clone()
+            };
+            out.push_str(&format!("{kw} {canonical}{ty_suffix} = {rhs}\n"));
+        }
         SymbolKind::Schema => {
             let hdr = &item.lines[0].1;
             let new_name = match split_generic_angle(&hdr[1]) {
@@ -834,57 +1285,193 @@ fn rewrite_item(
         SymbolKind::Enum => {
             out.push_str(&format!("enum {canonical}\n"));
             for (_, lt) in &item.lines[1..item.lines.len() - 1] {
+                let rewritten_toks: Vec<String> = lt
+                    .iter()
+                    .map(|v| rewrite_enum_variant_spec(v, scope))
+                    .collect();
                 out.push_str("  ");
-                out.push_str(&lt.join(" "));
+                out.push_str(&rewritten_toks.join(" "));
                 out.push('\n');
             }
             out.push_str("end\n");
         }
-        SymbolKind::Fn => {
-            let (hdr_line, ref hdr_toks_owned) = item.lines[0];
-            let hdr_refs: Vec<&str> = hdr_toks_owned.iter().map(String::as_str).collect();
-            let parsed_hdr = parse_fn_header(hdr_line, &hdr_refs)?;
-            let new_name = match split_generic_angle(&parsed_hdr.name_spec) {
-                Some((_, args)) => format!("{canonical}<{args}>"),
-                None => canonical.to_string(),
-            };
-            let params_rewritten: Vec<String> = parsed_hdr
-                .params
-                .iter()
-                .map(|(r, t)| format!("{r}:{}", rewrite_type_with_scope(t, scope)))
-                .collect();
-            let ret_rewritten = rewrite_type_with_scope(&parsed_hdr.ret_type, scope);
-            let p_str = params_rewritten.join(" ");
-            let p_sp = if p_str.is_empty() { "" } else { " " };
-            out.push_str(&format!("fn {new_name}{p_sp}{p_str} -> {ret_rewritten}\n"));
-
-            // Track local fn names for crisp `call` resolution.
-            let fn_scope: HashMap<&str, &str> = scope
-                .iter()
-                .filter_map(|(k, (kind, can))| {
-                    (*kind == SymbolKind::Fn).then_some((k.as_str(), can.as_str()))
-                })
-                .collect();
-            let enum_scope: HashMap<&str, &str> = scope
-                .iter()
-                .filter_map(|(k, (kind, can))| {
-                    (*kind == SymbolKind::Enum).then_some((k.as_str(), can.as_str()))
-                })
-                .collect();
-
-            for (bl, bt) in &item.lines[1..item.lines.len() - 1] {
-                let rewritten_line =
-                    rewrite_body_line(mod_path, *bl, bt, scope, &fn_scope, &enum_scope)?;
+        SymbolKind::Struct => {
+            out.push_str(&format!("struct {canonical}\n"));
+            for (_, lt) in &item.lines[1..item.lines.len() - 1] {
+                let rewritten: Vec<String> = lt
+                    .iter()
+                    .map(|tok| match tok.split_once(':') {
+                        Some((fname, fty)) => {
+                            format!("{fname}:{}", rewrite_type_with_scope(fty, scope))
+                        }
+                        None => tok.clone(),
+                    })
+                    .collect();
                 out.push_str("  ");
-                out.push_str(&rewritten_line);
+                out.push_str(&rewritten.join(" "));
                 out.push('\n');
             }
             out.push_str("end\n");
+        }
+        SymbolKind::Interface => {
+            out.push_str(&format!("interface {canonical}\n"));
+            for (ml, mt) in &item.lines[1..item.lines.len() - 1] {
+                let refs: Vec<&str> = mt.iter().map(String::as_str).collect();
+                let parsed = parse_fn_header(*ml, &refs)?;
+                let params_rewritten: Vec<String> = parsed
+                    .params
+                    .iter()
+                    .map(|(r, t)| {
+                        let new_t = if t.trim() == "Self" {
+                            "Self".to_string()
+                        } else {
+                            rewrite_type_with_scope(t, scope)
+                        };
+                        format!("{r}:{new_t}")
+                    })
+                    .collect();
+                let ret_rewritten = if parsed.ret_type.trim() == "Self" {
+                    "Self".to_string()
+                } else {
+                    rewrite_type_with_scope(&parsed.ret_type, scope)
+                };
+                let p_str = params_rewritten.join(" ");
+                let p_sp = if p_str.is_empty() { "" } else { " " };
+                out.push_str(&format!(
+                    "  fn {}{p_sp}{p_str} -> {ret_rewritten}\n",
+                    parsed.name_spec
+                ));
+            }
+            out.push_str("end\n");
+        }
+        SymbolKind::Fn => {
+            let fn_str = rewrite_fn_lines(mod_path, &item.lines, Some(canonical), scope, "")?;
+            out.push_str(&fn_str);
         }
     }
     Ok(out)
 }
 
+fn rewrite_enum_variant_spec(spec: &str, scope: &BTreeMap<String, (SymbolKind, String)>) -> String {
+    let trimmed = spec.trim_end_matches(',');
+    let has_comma = spec.ends_with(',');
+    let rewritten = if let Some(open) = trimmed.find('(') {
+        if trimmed.ends_with(')') {
+            let vname = &trimmed[..open];
+            let inner = &trimmed[open + 1..trimmed.len() - 1];
+            let fields: Vec<String> = if inner.trim().is_empty() {
+                Vec::new()
+            } else {
+                split_top_level_commas(inner)
+                    .into_iter()
+                    .map(|p| rewrite_type_with_scope(p.trim(), scope))
+                    .collect()
+            };
+            format!("{vname}({})", fields.join(", "))
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        trimmed.to_string()
+    };
+    if has_comma {
+        format!("{rewritten},")
+    } else {
+        rewritten
+    }
+}
+
+fn rewrite_impl_item(
+    mod_path: &str,
+    imp: &ImplItem,
+    scope: &BTreeMap<String, (SymbolKind, String)>,
+) -> Result<String, FrontendError> {
+    let iface_can = match scope.get(&imp.interface_name) {
+        Some((SymbolKind::Interface, canonical)) => canonical.clone(),
+        _ => imp.interface_name.clone(),
+    };
+    let target_can = rewrite_type_with_scope(&imp.target_type, scope);
+    let mut out = String::new();
+    out.push_str(&format!("impl {iface_can} for {target_can}\n"));
+    for m_lines in &imp.methods {
+        let m_str = rewrite_fn_lines(mod_path, m_lines, None, scope, "  ")?;
+        out.push_str(&m_str);
+    }
+    out.push_str("end\n");
+    Ok(out)
+}
+
+fn rewrite_fn_lines(
+    mod_path: &str,
+    fn_lines: &[(usize, Vec<String>)],
+    canonical_name: Option<&str>,
+    scope: &BTreeMap<String, (SymbolKind, String)>,
+    indent: &str,
+) -> Result<String, FrontendError> {
+    let (hdr_line, ref hdr_toks_owned) = fn_lines[0];
+    let hdr_refs: Vec<&str> = hdr_toks_owned.iter().map(String::as_str).collect();
+    let parsed_hdr = parse_fn_header(hdr_line, &hdr_refs)?;
+    let (has_generics, new_name) = match split_generic_angle(&parsed_hdr.name_spec) {
+        Some((base, args)) => {
+            let can = canonical_name.unwrap_or(base);
+            let rewritten_args = rewrite_generic_params_with_scope(args, scope);
+            (true, format!("{can}<{rewritten_args}>"))
+        }
+        None => (
+            false,
+            canonical_name
+                .map(str::to_string)
+                .unwrap_or_else(|| parsed_hdr.name_spec.clone()),
+        ),
+    };
+    let params_rewritten: Vec<String> = parsed_hdr
+        .params
+        .iter()
+        .map(|(r, t)| format!("{r}:{}", rewrite_type_with_scope(t, scope)))
+        .collect();
+    let ret_rewritten = rewrite_type_with_scope(&parsed_hdr.ret_type, scope);
+    let p_str = params_rewritten.join(" ");
+    let p_sp = if p_str.is_empty() { "" } else { " " };
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{indent}fn {new_name}{p_sp}{p_str} -> {ret_rewritten}\n"
+    ));
+
+    let fn_scope: HashMap<&str, &str> = scope
+        .iter()
+        .filter_map(|(k, (kind, can))| {
+            (*kind == SymbolKind::Fn).then_some((k.as_str(), can.as_str()))
+        })
+        .collect();
+    let enum_scope: HashMap<&str, &str> = scope
+        .iter()
+        .filter_map(|(k, (kind, can))| {
+            (*kind == SymbolKind::Enum).then_some((k.as_str(), can.as_str()))
+        })
+        .collect();
+
+    for (bl, bt) in &fn_lines[1..fn_lines.len() - 1] {
+        let rewritten_line = rewrite_body_line(
+            mod_path,
+            *bl,
+            bt,
+            scope,
+            &fn_scope,
+            &enum_scope,
+            has_generics,
+        )?;
+        out.push_str(indent);
+        out.push_str("  ");
+        out.push_str(&rewritten_line);
+        out.push('\n');
+    }
+    out.push_str(indent);
+    out.push_str("end\n");
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rewrite_body_line(
     mod_path: &str,
     line_no: usize,
@@ -892,10 +1479,43 @@ fn rewrite_body_line(
     scope: &BTreeMap<String, (SymbolKind, String)>,
     fn_scope: &HashMap<&str, &str>,
     enum_scope: &HashMap<&str, &str>,
+    has_generics: bool,
 ) -> Result<String, FrontendError> {
     if toks.is_empty() {
         return Ok(String::new());
     }
+    let refs: Vec<&str> = toks.iter().map(String::as_str).collect();
+    if is_closure_opener(&refs) {
+        let mut out = toks.to_vec();
+        for t in out.iter_mut().skip(3) {
+            if t.starts_with('(') && t.ends_with(')') {
+                let inner = &t[1..t.len() - 1];
+                let parts: Vec<String> = tokenize_frontend_line(inner)
+                    .into_iter()
+                    .map(|p| {
+                        let has_comma = p.ends_with(',');
+                        let clean = p.trim_end_matches(',');
+                        let sub = match clean.split_once(':') {
+                            Some((r, ty)) => {
+                                format!("{r}:{}", rewrite_type_with_scope(ty, scope))
+                            }
+                            None => clean.to_string(),
+                        };
+                        if has_comma {
+                            format!("{sub},")
+                        } else {
+                            sub
+                        }
+                    })
+                    .collect();
+                *t = format!("({})", parts.join(" "));
+            } else if t != "->" {
+                *t = rewrite_type_with_scope(t, scope);
+            }
+        }
+        return Ok(out.join(" "));
+    }
+
     let mut out = toks.to_vec();
 
     // Rewrite enum name in `match %reg <EnumName>`.
@@ -915,7 +1535,24 @@ fn rewrite_body_line(
 
     // Rewrite standalone `call <callee>[<args>] ...`
     if out[0] == "call" && out.len() >= 2 {
-        out[1] = rewrite_callee_token(mod_path, line_no, &out[1], fn_scope)?;
+        out[1] =
+            rewrite_call_target_token(mod_path, line_no, &out[1], scope, fn_scope, has_generics)?;
+        for t in out.iter_mut().skip(2) {
+            *t = rewrite_const_operand(t, scope);
+        }
+        return Ok(out.join(" "));
+    }
+
+    if matches!(out[0].as_str(), "call_fn" | "call_closure") && out.len() >= 2 {
+        for t in out.iter_mut().skip(2) {
+            *t = rewrite_const_operand(t, scope);
+        }
+        return Ok(out.join(" "));
+    }
+    if matches!(out[0].as_str(), "call_dyn" | "call_method") && out.len() >= 3 {
+        for t in out.iter_mut().skip(3) {
+            *t = rewrite_const_operand(t, scope);
+        }
         return Ok(out.join(" "));
     }
 
@@ -924,16 +1561,34 @@ fn rewrite_body_line(
         if let Some((r, ty)) = out[1].split_once(':') {
             out[1] = format!("{r}:{}", rewrite_type_with_scope(ty, scope));
         }
-        if out[3] == "enum_make" && out.len() >= 5 {
-            out[4] = rewrite_enum_make_target(mod_path, line_no, &out[4], enum_scope)?;
-        }
-        return Ok(out.join(" "));
+        let rewritten_rhs = rewrite_rhs_tokens(
+            mod_path,
+            line_no,
+            &out[3..],
+            scope,
+            fn_scope,
+            enum_scope,
+            has_generics,
+        )?;
+        let mut line = vec![out[0].clone(), out[1].clone(), "=".to_string()];
+        line.extend(rewritten_rhs);
+        return Ok(line.join(" "));
     }
 
-    // Rewrite `set %r = enum_make <Enum>::<Variant> ...`
-    if out[0] == "set" && out.len() >= 5 && out[2] == "=" && out[3] == "enum_make" {
-        out[4] = rewrite_enum_make_target(mod_path, line_no, &out[4], enum_scope)?;
-        return Ok(out.join(" "));
+    // Rewrite `set %r = <rhs...>`
+    if out[0] == "set" && out.len() >= 4 && out[2] == "=" {
+        let rewritten_rhs = rewrite_rhs_tokens(
+            mod_path,
+            line_no,
+            &out[3..],
+            scope,
+            fn_scope,
+            enum_scope,
+            has_generics,
+        )?;
+        let mut line = vec![out[0].clone(), out[1].clone(), "=".to_string()];
+        line.extend(rewritten_rhs);
+        return Ok(line.join(" "));
     }
 
     // Rewrite `%r:<ty> = <rhs...>`
@@ -941,21 +1596,238 @@ fn rewrite_body_line(
         if let Some((r, ty)) = out[0].split_once(':') {
             out[0] = format!("{r}:{}", rewrite_type_with_scope(ty, scope));
         }
-        if out[2] == "call" && out.len() >= 4 {
-            out[3] = rewrite_callee_token(mod_path, line_no, &out[3], fn_scope)?;
-        } else if out[2] == "enum_make" && out.len() >= 4 {
-            out[3] = rewrite_enum_make_target(mod_path, line_no, &out[3], enum_scope)?;
+        let rewritten_rhs = rewrite_rhs_tokens(
+            mod_path,
+            line_no,
+            &out[2..],
+            scope,
+            fn_scope,
+            enum_scope,
+            has_generics,
+        )?;
+        let mut line = vec![out[0].clone(), "=".to_string()];
+        line.extend(rewritten_rhs);
+        return Ok(line.join(" "));
+    }
+
+    // Other statements with type annotations or scalar const operands.
+    match out[0].as_str() {
+        "for_range" | "par_for" if out.len() == 4 => {
+            out[2] = rewrite_const_operand(&out[2], scope);
+            out[3] = rewrite_const_operand(&out[3], scope);
         }
-        return Ok(out.join(" "));
+        "while_lt" if out.len() == 3 => {
+            out[1] = rewrite_const_operand(&out[1], scope);
+            out[2] = rewrite_const_operand(&out[2], scope);
+        }
+        "guard" if out.len() == 4 => {
+            out[2] = rewrite_const_operand(&out[2], scope);
+            out[3] = rewrite_const_operand(&out[3], scope);
+        }
+        "guard_pow2" | "if_cond" | "ret" | "yield" if out.len() == 2 => {
+            out[1] = rewrite_const_operand(&out[1], scope);
+        }
+        "st" if out.len() == 4 => {
+            out[2] = rewrite_const_operand(&out[2], scope);
+            out[3] = rewrite_const_operand(&out[3], scope);
+        }
+        "prefetch" if out.len() == 3 => {
+            out[2] = rewrite_const_operand(&out[2], scope);
+        }
+        "split_mut" if out.len() == 6 => {
+            out[2] = rewrite_const_operand(&out[2], scope);
+        }
+        "arena_alloc" if out.len() == 4 => {
+            if let Some((r, ty)) = out[1].split_once(':') {
+                out[1] = format!("{r}:{}", rewrite_type_with_scope(ty, scope));
+            }
+            out[3] = rewrite_const_operand(&out[3], scope);
+        }
+        "own_alloc" if out.len() == 3 => {
+            if let Some((r, ty)) = out[1].split_once(':') {
+                out[1] = format!("{r}:{}", rewrite_type_with_scope(ty, scope));
+            }
+            out[2] = rewrite_const_operand(&out[2], scope);
+        }
+        "col_ro" | "col_mut" | "own_ro" | "own_mut" | "own_move" | "try_ret" if out.len() >= 2 => {
+            if let Some((r, ty)) = out[1].split_once(':') {
+                out[1] = format!("{r}:{}", rewrite_type_with_scope(ty, scope));
+            }
+        }
+        _ => {}
     }
 
     Ok(out.join(" "))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_rhs_tokens(
+    mod_path: &str,
+    line_no: usize,
+    rhs: &[String],
+    scope: &BTreeMap<String, (SymbolKind, String)>,
+    fn_scope: &HashMap<&str, &str>,
+    enum_scope: &HashMap<&str, &str>,
+    has_generics: bool,
+) -> Result<Vec<String>, FrontendError> {
+    if rhs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = rhs.to_vec();
+    match out[0].as_str() {
+        "call" if out.len() >= 2 => {
+            out[1] = rewrite_call_target_token(
+                mod_path,
+                line_no,
+                &out[1],
+                scope,
+                fn_scope,
+                has_generics,
+            )?;
+            for t in out.iter_mut().skip(2) {
+                *t = rewrite_const_operand(t, scope);
+            }
+        }
+        "fn_ref" if out.len() == 2 => {
+            out[1] = rewrite_callee_token(mod_path, line_no, &out[1], scope, fn_scope)?;
+        }
+        "enum_make" if out.len() >= 2 => {
+            out[1] = rewrite_enum_make_target(mod_path, line_no, &out[1], enum_scope, scope)?;
+            for t in out.iter_mut().skip(2) {
+                *t = rewrite_const_operand(t, scope);
+            }
+        }
+        "struct_make" if out.len() >= 2 => {
+            let sname = out[1].as_str();
+            if let Some((SymbolKind::Struct, can)) = scope.get(sname) {
+                out[1] = can.clone();
+            } else {
+                return Err(FrontendError::in_module(
+                    FrontendErrorKind::UnknownSymbol,
+                    mod_path,
+                    Some(line_no),
+                    format!(
+                        "unknown struct `{sname}` in `struct_make` (import explicitly with `use` if defined in another module)"
+                    ),
+                ));
+            }
+            for t in out.iter_mut().skip(2) {
+                *t = rewrite_const_operand(t, scope);
+            }
+        }
+        "arr_make" if out.len() >= 2 => {
+            out[1] = rewrite_type_with_scope(&out[1], scope);
+            for t in out.iter_mut().skip(2) {
+                *t = rewrite_const_operand(t, scope);
+            }
+        }
+        "zero_val" if out.len() == 2 => {
+            out[1] = rewrite_type_with_scope(&out[1], scope);
+        }
+        "make_dyn" if out.len() == 4 => {
+            let iname = out[1].as_str();
+            if let Some((SymbolKind::Interface, can)) = scope.get(iname) {
+                out[1] = can.clone();
+            } else {
+                return Err(FrontendError::in_module(
+                    FrontendErrorKind::UnknownSymbol,
+                    mod_path,
+                    Some(line_no),
+                    format!(
+                        "unknown interface `{iname}` in `make_dyn` (import explicitly with `use` if defined in another module)"
+                    ),
+                ));
+            }
+            out[2] = rewrite_type_with_scope(&out[2], scope);
+            out[3] = rewrite_const_operand(&out[3], scope);
+        }
+        "const_len" if out.len() == 2 => {
+            let cname = out[1].as_str();
+            if let Some((SymbolKind::ConstTable, can)) = scope.get(cname) {
+                out[1] = can.clone();
+            }
+        }
+        "const_ld" if out.len() == 3 => {
+            let cname = out[1].as_str();
+            if let Some((SymbolKind::ConstTable, can)) = scope.get(cname) {
+                out[1] = can.clone();
+            }
+            out[2] = rewrite_const_operand(&out[2], scope);
+        }
+        "field_get" => {}
+        "field_set" if out.len() == 4 => {
+            out[3] = rewrite_const_operand(&out[3], scope);
+        }
+        "arr_get" if out.len() == 3 => {
+            out[2] = rewrite_const_operand(&out[2], scope);
+        }
+        "arr_set" if out.len() == 4 => {
+            out[2] = rewrite_const_operand(&out[2], scope);
+            out[3] = rewrite_const_operand(&out[3], scope);
+        }
+        "call_fn" | "call_closure" if out.len() >= 2 => {
+            for t in out.iter_mut().skip(2) {
+                *t = rewrite_const_operand(t, scope);
+            }
+        }
+        "call_dyn" | "call_method" if out.len() >= 3 => {
+            for t in out.iter_mut().skip(3) {
+                *t = rewrite_const_operand(t, scope);
+            }
+        }
+        "cast" if out.len() == 3 => {
+            out[2] = rewrite_const_operand(&out[2], scope);
+        }
+        "reduce_add" | "reduce_max" | "reduce_min" | "reduce_xor" if out.len() == 4 => {
+            out[1] = rewrite_const_operand(&out[1], scope);
+            out[2] = rewrite_const_operand(&out[2], scope);
+        }
+        "q8_ld" if out.len() == 4 => {
+            out[2] = rewrite_const_operand(&out[2], scope);
+            out[3] = rewrite_const_operand(&out[3], scope);
+        }
+        _ => {
+            if out.len() == 1 {
+                out[0] = rewrite_const_operand(&out[0], scope);
+            } else {
+                for t in out.iter_mut().skip(1) {
+                    *t = rewrite_const_operand(t, scope);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn rewrite_call_target_token(
+    mod_path: &str,
+    line_no: usize,
+    tok: &str,
+    scope: &BTreeMap<String, (SymbolKind, String)>,
+    fn_scope: &HashMap<&str, &str>,
+    has_generics: bool,
+) -> Result<String, FrontendError> {
+    if let Some((qual, method)) = tok.split_once("::") {
+        let new_qual = match scope.get(qual) {
+            Some((SymbolKind::Interface | SymbolKind::Struct | SymbolKind::Enum, can)) => {
+                can.as_str()
+            }
+            _ => qual,
+        };
+        return Ok(format!("{new_qual}::{method}"));
+    }
+    if has_generics && !fn_scope.contains_key(split_generic_angle(tok).map_or(tok, |(b, _)| b)) {
+        // Allow unqualified interface method calls inside generic functions (resolved by `generics.rs`).
+        return Ok(tok.to_string());
+    }
+    rewrite_callee_token(mod_path, line_no, tok, scope, fn_scope)
 }
 
 fn rewrite_callee_token(
     mod_path: &str,
     line_no: usize,
     tok: &str,
+    scope: &BTreeMap<String, (SymbolKind, String)>,
     fn_scope: &HashMap<&str, &str>,
 ) -> Result<String, FrontendError> {
     let (base, type_args) = match split_generic_angle(tok) {
@@ -973,7 +1845,13 @@ fn rewrite_callee_token(
         ));
     };
     Ok(match type_args {
-        Some(a) => format!("{can}<{a}>"),
+        Some(a) => {
+            let rewritten_args: Vec<String> = split_top_level_commas(a)
+                .into_iter()
+                .map(|arg| rewrite_type_with_scope(arg.trim(), scope))
+                .collect();
+            format!("{can}<{}>", rewritten_args.join(", "))
+        }
         None => can.to_string(),
     })
 }
@@ -983,6 +1861,7 @@ fn rewrite_enum_make_target(
     line_no: usize,
     tok: &str,
     enum_scope: &HashMap<&str, &str>,
+    scope: &BTreeMap<String, (SymbolKind, String)>,
 ) -> Result<String, FrontendError> {
     let Some((ename, rest)) = tok.split_once("::") else {
         return Err(FrontendError::in_module(
@@ -1002,5 +1881,24 @@ fn rewrite_enum_make_target(
             ),
         ));
     };
-    Ok(format!("{can}::{rest}"))
+    let new_rest = if let Some(open) = rest.find('(') {
+        if rest.ends_with(')') {
+            let vn = &rest[..open];
+            let inner = &rest[open + 1..rest.len() - 1];
+            let args: Vec<String> = if inner.trim().is_empty() {
+                Vec::new()
+            } else {
+                split_top_level_commas(inner)
+                    .into_iter()
+                    .map(|p| rewrite_const_operand(p.trim(), scope))
+                    .collect()
+            };
+            format!("{vn}({})", args.join(", "))
+        } else {
+            rest.to_string()
+        }
+    } else {
+        rest.to_string()
+    };
+    Ok(format!("{can}::{new_rest}"))
 }

@@ -25,11 +25,15 @@ use crate::sys::ast::{is_valid_ident, ScalarType, SysModule};
 use crate::sys::parser::parse_sys_noe;
 use crate::sys::prover::{verify_sys_module, ProofCertificate};
 
+pub mod cfg_const;
+pub mod closures;
 pub mod enums;
 pub mod generics;
 pub mod modules;
+pub mod structs;
 pub mod utf8;
 
+pub use cfg_const::CfgEnv;
 pub use generics::{mangle_generic_name, TypeConstraint};
 pub use modules::{FsModuleLoader, MemoryModuleLoader, ModuleLoader};
 pub use utf8::{
@@ -56,6 +60,14 @@ pub enum FrontendErrorKind {
     UnknownEnumVariant,
     EnumPayloadMismatch,
     Utf8TypeError,
+    CfgError,
+    ConstError,
+    StructDefinitionError,
+    StructFieldError,
+    ArrayBoundsError,
+    InterfaceViolation,
+    FnPtrMismatch,
+    ClosureError,
     SysParseError,
     ProofError,
 }
@@ -118,25 +130,50 @@ impl std::fmt::Display for FrontendError {
 
 impl std::error::Error for FrontendError {}
 
-/// Lowers a single-file extended `!N2` source string into canonical `!N2` IR.
+/// Lowers a single-file extended `!N2` source string into canonical `!N2` IR using [`CfgEnv::host`].
 ///
 /// Any `use` imports encountered without a loader will fail with [`FrontendErrorKind::ModuleNotFound`]
 /// (or [`FrontendErrorKind::WildcardImportForbidden`] for wildcard imports).
 pub fn lower_frontend_source(src: &str) -> Result<String, FrontendError> {
     let empty = MemoryModuleLoader::new();
-    lower_frontend_source_with_loader("main", src, &empty)
+    lower_frontend_source_with_cfg(src, &empty, &CfgEnv::host())
 }
 
-/// Lowers a multi-file extended `!N2` source using the provided [`ModuleLoader`] into
-/// canonical `!N2` IR ready for `parse_sys_noe`, `verify_sys_module`, and `compile_shared_lib`.
+/// Lowers an extended `!N2` source using the provided [`ModuleLoader`] and [`CfgEnv`]
+/// into canonical `!N2` IR ready for `parse_sys_noe`, `verify_sys_module`, and `compile_shared_lib`.
+pub fn lower_frontend_source_with_cfg(
+    src: &str,
+    loader: &dyn ModuleLoader,
+    cfg: &CfgEnv,
+) -> Result<String, FrontendError> {
+    lower_frontend_source_with_loader_and_cfg("main", src, loader, cfg)
+}
+
+/// Lowers a multi-file extended `!N2` source using the provided [`ModuleLoader`] (and
+/// [`CfgEnv::host`]) into canonical `!N2` IR ready for `parse_sys_noe`, `verify_sys_module`,
+/// and `compile_shared_lib`.
 pub fn lower_frontend_source_with_loader(
     entry_module: &str,
     src: &str,
     loader: &dyn ModuleLoader,
 ) -> Result<String, FrontendError> {
-    let resolved = modules::resolve_modules(entry_module, src, loader)?;
-    let monomorphized = generics::monomorphize_source(&resolved)?;
-    let enums_lowered = enums::lower_enums(&monomorphized)?;
+    lower_frontend_source_with_loader_and_cfg(entry_module, src, loader, &CfgEnv::host())
+}
+
+/// Lowers a multi-file extended `!N2` source with explicit entry module name, [`ModuleLoader`],
+/// and [`CfgEnv`] into canonical `!N2` IR.
+pub fn lower_frontend_source_with_loader_and_cfg(
+    entry_module: &str,
+    src: &str,
+    loader: &dyn ModuleLoader,
+    cfg: &CfgEnv,
+) -> Result<String, FrontendError> {
+    let resolved = modules::resolve_modules_with_cfg(entry_module, src, loader, cfg)?;
+    let consts_lowered = cfg_const::lower_consts(&resolved)?;
+    let monomorphized = generics::monomorphize_source(&consts_lowered)?;
+    let closures_lowered = closures::lower_closures_and_interfaces(&monomorphized)?;
+    let structs_lowered = structs::lower_structs_and_arrays(&closures_lowered)?;
+    let enums_lowered = enums::lower_enums(&structs_lowered)?;
     let utf8_lowered = utf8::lower_utf8(&enums_lowered)?;
     let void_lowered = lower_void_calls(&utf8_lowered)?;
     normalize_named_regs(&void_lowered)
@@ -165,7 +202,27 @@ pub fn lower_frontend_file(path: &Path) -> Result<String, FrontendError> {
 /// verified [`SysModule`] and [`ProofCertificate`].
 pub fn compile_frontend_to_sys(src: &str) -> Result<(SysModule, ProofCertificate), FrontendError> {
     let empty = MemoryModuleLoader::new();
-    compile_frontend_with_loader("main", src, &empty)
+    compile_frontend_with_cfg(src, &empty, &CfgEnv::host())
+}
+
+/// Lowers, parses, and formally verifies a single-file extended `!N2` source under an explicit
+/// [`CfgEnv`].
+pub fn compile_frontend_to_sys_with_cfg(
+    src: &str,
+    cfg: &CfgEnv,
+) -> Result<(SysModule, ProofCertificate), FrontendError> {
+    let empty = MemoryModuleLoader::new();
+    compile_frontend_with_cfg(src, &empty, cfg)
+}
+
+/// Lowers, parses, and formally verifies a multi-file extended `!N2` program using the
+/// provided [`ModuleLoader`] and [`CfgEnv`].
+pub fn compile_frontend_with_cfg(
+    src: &str,
+    loader: &dyn ModuleLoader,
+    cfg: &CfgEnv,
+) -> Result<(SysModule, ProofCertificate), FrontendError> {
+    compile_frontend_with_loader_and_cfg("main", src, loader, cfg)
 }
 
 /// Lowers, parses, and formally verifies a multi-file extended `!N2` program using the
@@ -175,7 +232,18 @@ pub fn compile_frontend_with_loader(
     src: &str,
     loader: &dyn ModuleLoader,
 ) -> Result<(SysModule, ProofCertificate), FrontendError> {
-    let canonical = lower_frontend_source_with_loader(entry_module, src, loader)?;
+    compile_frontend_with_loader_and_cfg(entry_module, src, loader, &CfgEnv::host())
+}
+
+/// Lowers, parses, and formally verifies a multi-file extended `!N2` program using an explicit
+/// entry module name, [`ModuleLoader`], and [`CfgEnv`].
+pub fn compile_frontend_with_loader_and_cfg(
+    entry_module: &str,
+    src: &str,
+    loader: &dyn ModuleLoader,
+    cfg: &CfgEnv,
+) -> Result<(SysModule, ProofCertificate), FrontendError> {
+    let canonical = lower_frontend_source_with_loader_and_cfg(entry_module, src, loader, cfg)?;
     let sys_mod = parse_sys_noe(&canonical)
         .map_err(|e| FrontendError::at_line(FrontendErrorKind::SysParseError, e.line, e.message))?;
     let cert = verify_sys_module(&sys_mod)
@@ -198,6 +266,38 @@ pub fn compile_frontend_file(path: &Path) -> Result<(SysModule, ProofCertificate
 // Shared internal lexing / header-parsing / canonicalization utilities
 // ---------------------------------------------------------------------------
 
+/// Strips a trailing `// ...` comment outside double-quoted string literals.
+pub(crate) fn strip_inline_comment_outside_strings(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
 /// Strips comments and empty lines, returning `(1-based line_no, tokens)` for each active line.
 pub(crate) fn lex_frontend_lines(src: &str) -> Vec<(usize, Vec<&str>)> {
     let mut lines = Vec::new();
@@ -209,10 +309,7 @@ pub(crate) fn lex_frontend_lines(src: &str) -> Vec<(usize, Vec<&str>)> {
         let clean = if trimmed.starts_with('~') {
             trimmed
         } else {
-            match trimmed.split_once("//") {
-                Some((before, _)) => before.trim(),
-                None => trimmed,
-            }
+            strip_inline_comment_outside_strings(trimmed).trim()
         };
         if clean.is_empty() {
             continue;
@@ -222,8 +319,95 @@ pub(crate) fn lex_frontend_lines(src: &str) -> Vec<(usize, Vec<&str>)> {
     lines
 }
 
+fn is_fn_type_prefix(tok: &str) -> bool {
+    let ty_part = match tok.split_once(':') {
+        Some((_, rhs)) => rhs,
+        None => tok,
+    };
+    ty_part.starts_with("fn(") && ty_part.ends_with(')')
+}
+
+/// Scans a single type atom starting at `pos` inside `line` (used when extending `fn(...) -> <Ret>`).
+fn scan_type_atom_end(line: &str, mut i: usize) -> usize {
+    let bytes = line.as_bytes();
+    let start = i;
+    let mut angle_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if angle_depth == 0
+            && paren_depth == 0
+            && bracket_depth == 0
+            && (b.is_ascii_whitespace() || b == b'{' || b == b'}' || b == b',')
+        {
+            break;
+        }
+        if b == b'"' {
+            in_str = true;
+        } else if b == b'[' {
+            bracket_depth += 1;
+        } else if b == b']' && bracket_depth > 0 {
+            bracket_depth -= 1;
+        } else if b == b'<'
+            && paren_depth == 0
+            && bracket_depth == 0
+            && i > start
+            && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+        {
+            angle_depth += 1;
+        } else if b == b'>' && angle_depth > 0 && paren_depth == 0 && bracket_depth == 0 {
+            angle_depth -= 1;
+        } else if b == b'(' {
+            paren_depth += 1;
+        } else if b == b')' && paren_depth > 0 {
+            paren_depth -= 1;
+        }
+        i += 1;
+    }
+
+    // Recursively extend higher-order `fn(...) -> fn(...) -> ...` return types.
+    if is_fn_type_prefix(&line[start..i]) {
+        i = extend_fn_arrow_return(line, i);
+    }
+    i
+}
+
+fn extend_fn_arrow_return(line: &str, mut i: usize) -> usize {
+    let bytes = line.as_bytes();
+    let mut j = i;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if j + 2 <= bytes.len() && &line[j..j + 2] == "->" {
+        let mut k = j + 2;
+        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        if k < bytes.len() {
+            i = scan_type_atom_end(line, k);
+        }
+    }
+    i
+}
+
 /// Tokenizes one extended `!N2` line on ASCII whitespace while keeping balanced `<...>`
-/// (when attached to an identifier) and balanced `(...)` grouped into single tokens, and
+/// (when attached to an identifier), balanced `(...)`, balanced `[...]`, double-quoted strings
+/// `"..."`, and `fn(...) -> <Ret>` function pointer types grouped into single tokens, and
 /// isolating `{` / `}` braces.
 pub(crate) fn tokenize_frontend_line(line: &str) -> Vec<&str> {
     let bytes = line.as_bytes();
@@ -244,9 +428,23 @@ pub(crate) fn tokenize_frontend_line(line: &str) -> Vec<&str> {
         let start = i;
         let mut angle_depth = 0usize;
         let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut in_str = false;
+        let mut escaped = false;
         while i < bytes.len() {
             let b = bytes[i];
-            if angle_depth == 0 && paren_depth == 0 {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if angle_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
                 if b.is_ascii_whitespace() || b == b'{' || b == b'}' {
                     break;
                 }
@@ -255,13 +453,20 @@ pub(crate) fn tokenize_frontend_line(line: &str) -> Vec<&str> {
                     break;
                 }
             }
-            if b == b'<'
+            if b == b'"' {
+                in_str = true;
+            } else if b == b'[' {
+                bracket_depth += 1;
+            } else if b == b']' && bracket_depth > 0 {
+                bracket_depth -= 1;
+            } else if b == b'<'
                 && paren_depth == 0
+                && bracket_depth == 0
                 && i > start
                 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
             {
                 angle_depth += 1;
-            } else if b == b'>' && angle_depth > 0 && paren_depth == 0 {
+            } else if b == b'>' && angle_depth > 0 && paren_depth == 0 && bracket_depth == 0 {
                 angle_depth -= 1;
             } else if b == b'(' {
                 paren_depth += 1;
@@ -270,9 +475,23 @@ pub(crate) fn tokenize_frontend_line(line: &str) -> Vec<&str> {
             }
             i += 1;
         }
+
+        // Group `fn(Args...) -> Ret` (and `%f:fn(Args...) -> Ret`) into a single token.
+        if is_fn_type_prefix(&line[start..i]) {
+            i = extend_fn_arrow_return(line, i);
+        }
+
         out.push(&line[start..i]);
     }
     out
+}
+
+/// Returns `true` if `toks` opens an explicit-capture closure block (`%c = closure(...) ...`).
+pub(crate) fn is_closure_opener(toks: &[&str]) -> bool {
+    toks.len() >= 3
+        && toks[0].starts_with('%')
+        && toks[1] == "="
+        && (toks[2] == "closure" || toks[2].starts_with("closure("))
 }
 
 /// Splits `Foo<A, B>` into `Some(("Foo", "A, B"))` if `s` has balanced trailing `<...>`.
@@ -306,20 +525,37 @@ pub(crate) fn split_generic_angle(s: &str) -> Option<(&str, &str)> {
     Some((&s[..idx], &s[idx + 1..s.len() - 1]))
 }
 
-/// Splits a comma-separated list while ignoring commas nested inside `<...>` or `(...)`.
+/// Splits a comma-separated list while ignoring commas nested inside `<...>`, `(...)`, `[...]`,
+/// or double-quoted strings.
 pub(crate) fn split_top_level_commas(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let bytes = s.as_bytes();
     let mut start = 0usize;
     let mut angle = 0usize;
     let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
     for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
         match b {
+            b'"' => in_str = true,
             b'<' => angle += 1,
             b'>' => angle = angle.saturating_sub(1),
             b'(' => paren += 1,
             b')' => paren = paren.saturating_sub(1),
-            b',' if angle == 0 && paren == 0 => {
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b',' if angle == 0 && paren == 0 && bracket == 0 => {
                 out.push(s[start..i].trim());
                 start = i + 1;
             }
@@ -331,6 +567,117 @@ pub(crate) fn split_top_level_commas(s: &str) -> Vec<&str> {
         out.push(tail);
     }
     out
+}
+
+/// Splits a fixed array type `[T; N]` into `Some((elem_str, len_str))` respecting nested `[...]`.
+pub(crate) fn split_array_type(ty: &str) -> Option<(&str, &str)> {
+    let t = ty.trim();
+    let inner = t.strip_prefix('[')?.strip_suffix(']')?;
+    let bytes = inner.as_bytes();
+    let mut bracket = 0usize;
+    let mut paren = 0usize;
+    let mut angle = 0usize;
+    let mut semi_idx = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            b';' if bracket == 0 && paren == 0 && angle == 0 => {
+                if semi_idx.is_some() {
+                    return None;
+                }
+                semi_idx = Some(i);
+            }
+            _ => {}
+        }
+    }
+    let idx = semi_idx?;
+    let elem = inner[..idx].trim();
+    let len = inner[idx + 1..].trim();
+    if elem.is_empty() || len.is_empty() {
+        return None;
+    }
+    Some((elem, len))
+}
+
+/// Parses a function pointer type `fn(T1, T2) -> Ret` into `Some((param_types, ret_type))`
+/// with canonicalized component types.
+pub(crate) fn parse_fn_ptr_type(ty: &str) -> Option<(Vec<String>, String)> {
+    let t = ty.trim();
+    let rest = t.strip_prefix("fn(")?;
+    let bytes = rest.as_bytes();
+    let mut depth = 1usize;
+    let mut close_idx = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                close_idx = Some(i);
+                break;
+            }
+        }
+    }
+    let idx = close_idx?;
+    let params_raw = rest[..idx].trim();
+    let after = rest[idx + 1..].trim();
+    let ret_raw = after.strip_prefix("->")?.trim();
+    if ret_raw.is_empty() {
+        return None;
+    }
+    let params = if params_raw.is_empty() {
+        Vec::new()
+    } else {
+        split_top_level_commas(params_raw)
+            .into_iter()
+            .map(|p| canonicalize_type_str(p.trim()))
+            .collect()
+    };
+    Some((params, canonicalize_type_str(ret_raw)))
+}
+
+/// Canonicalizes spacing inside composite type expressions (`[f32; 4]`, `fn(f32, f32) -> f32`,
+/// `res<usize, u32>`, `dyn<Scorer>`).
+pub(crate) fn canonicalize_type_str(ty: &str) -> String {
+    let t = ty.trim();
+    if let Some((elem, len)) = split_array_type(t) {
+        return format!("[{}; {}]", canonicalize_type_str(elem), len.trim());
+    }
+    if let Some((params, ret)) = parse_fn_ptr_type(t) {
+        return format!("fn({}) -> {ret}", params.join(", "));
+    }
+    if let Some(inner) = t.strip_prefix("dyn<").and_then(|s| s.strip_suffix('>')) {
+        return format!("dyn<{}>", inner.trim());
+    }
+    if let Some(inner) = t.strip_prefix("res<").and_then(|s| s.strip_suffix('>')) {
+        let parts = split_top_level_commas(inner);
+        if parts.len() == 2 {
+            return format!("res<{}, {}>", parts[0].trim(), parts[1].trim());
+        }
+    }
+    t.to_string()
+}
+
+/// Produces a valid `!N2` identifier suffix for any concrete type (including `[T; N]`).
+pub(crate) fn mangle_type_ident(ty: &str) -> String {
+    let t = canonicalize_type_str(ty);
+    if let Some((elem, len)) = split_array_type(&t) {
+        return format!("arr_{}_{}", mangle_type_ident(elem), len.trim());
+    }
+    t.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// Parsed function signature header (works for both generic and concrete, paren and paren-free).
@@ -546,15 +893,20 @@ pub(crate) fn next_fresh_reg_id(lines: &[(usize, Vec<&str>)]) -> u32 {
             if let Some(id) = parse_numeric_reg(candidate) {
                 max_id = Some(max_id.map_or(id, |m| m.max(id)));
             }
-            // Also scan inside parenthesized tokens like `(%0:i32 %1:i32)` or `span(%2, %3)`.
+            // Also scan inside parenthesized tokens like `(%0:i32 %1:i32)`, `span(%2, %3)`, or `closure(k:%0)`.
             if let Some(open) = tok.find('(') {
                 if let Some(close) = tok.rfind(')') {
                     if open < close {
                         for sub in tokenize_frontend_line(&tok[open + 1..close]) {
                             let sub_clean = sub.trim_end_matches(',');
-                            let reg_part =
-                                sub_clean.split_once(':').map_or(sub_clean, |(lhs, _)| lhs);
-                            if let Some(id) = parse_numeric_reg(reg_part) {
+                            if let Some((lhs, rhs)) = sub_clean.split_once(':') {
+                                if let Some(id) = parse_numeric_reg(lhs) {
+                                    max_id = Some(max_id.map_or(id, |m| m.max(id)));
+                                }
+                                if let Some(id) = parse_numeric_reg(rhs) {
+                                    max_id = Some(max_id.map_or(id, |m| m.max(id)));
+                                }
+                            } else if let Some(id) = parse_numeric_reg(sub_clean) {
                                 max_id = Some(max_id.map_or(id, |m| m.max(id)));
                             }
                         }
