@@ -4,23 +4,36 @@ use std::path::Path;
 use std::process;
 
 use noesis::sys::{
-    compile_shared_lib, emit_native_sources, parse_sys_noe, render_sys_lens_report,
-    verify_sys_module,
+    check_source_report, compile_shared_lib, emit_llm_prompt_card, emit_n2_gbnf,
+    emit_native_sources, parse_sys_noe, render_sys_lens_report, verify_sys_module, CheckReport,
+    Diagnostic,
 };
 use noesis::{
     decode_binary, emit_noe, encode_binary, is_sys_dialect, load_module_bytes, parse_noe,
     render_lens_report, NoesisVm, Value,
 };
 
+enum CliError {
+    Message(String),
+    SilentExit(i32),
+}
+
+impl From<String> for CliError {
+    fn from(msg: String) -> Self {
+        Self::Message(msg)
+    }
+}
+
 fn print_usage() {
     eprintln!(
         "Noesis (Νόησις) v0.2.0 — Post-Human General Systems Compiler & Runtime\n\
          \n\
          USAGE:\n\
-         \x20 noesis check <module.noe>                     Verify types, linear alias & static bounds proofs\n\
-         \x20 noesis build <module.noe> -o <libout.so>      Compile !N2 systems module to native AVX-512/NEON code\n\
+         \x20 noesis check <module.noe> [--diag human|json]   Verify types, linear alias & static bounds proofs\n\
+         \x20 noesis mask  [--format gbnf|prompt]             Emit !N2 GBNF decoding grammar or LLM spec card\n\
+         \x20 noesis build <module.noe> -o <libout.so>        Compile !N2 systems module to native AVX-512/NEON code\n\
          \x20              [--prefix noesis] [--emit-c f.c] [--emit-h f.h] [--emit-rs f_ffi.rs]\n\
-         \x20 noesis lens  <module.noe|module.noeb>         Project formal safety, bounds & math audit certificate\n\
+         \x20 noesis lens  <module.noe|module.noeb>           Project formal safety, bounds & math audit certificate\n\
          \x20 noesis run   <capsule.noe|capsule.noeb> [--input f0,f1,...] [--trace] [--fuel N]\n\
          \x20 noesis pack  <input.noe> -o <output.noeb>\n\
          \x20 noesis unpack <input.noeb> [-o <output.noe>]\n"
@@ -35,30 +48,101 @@ fn main() {
     }
 
     if let Err(err) = dispatch(&args) {
-        eprintln!("error: {err}");
-        process::exit(1);
+        match err {
+            CliError::Message(msg) => {
+                eprintln!("error: {msg}");
+                process::exit(1);
+            }
+            CliError::SilentExit(code) => process::exit(code),
+        }
     }
 }
 
-fn dispatch(args: &[String]) -> Result<(), String> {
+fn dispatch(args: &[String]) -> Result<(), CliError> {
     match args[0].as_str() {
         "check" => cmd_check(&args[1..]),
-        "build" => cmd_build(&args[1..]),
-        "lens" => cmd_lens(&args[1..]),
-        "run" => cmd_run(&args[1..]),
-        "pack" => cmd_pack(&args[1..]),
-        "unpack" => cmd_unpack(&args[1..]),
-        other => Err(format!(
+        "mask" => cmd_mask(&args[1..]).map_err(CliError::from),
+        "build" => cmd_build(&args[1..]).map_err(CliError::from),
+        "lens" => cmd_lens(&args[1..]).map_err(CliError::from),
+        "run" => cmd_run(&args[1..]).map_err(CliError::from),
+        "pack" => cmd_pack(&args[1..]).map_err(CliError::from),
+        "unpack" => cmd_unpack(&args[1..]).map_err(CliError::from),
+        other => Err(CliError::Message(format!(
             "unknown subcommand `{other}` (try `noesis --help`)"
+        ))),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiagFormat {
+    Human,
+    Json,
+}
+
+fn parse_diag_format(val: &str) -> Result<DiagFormat, String> {
+    match val {
+        "human" => Ok(DiagFormat::Human),
+        "json" => Ok(DiagFormat::Json),
+        other => Err(format!(
+            "invalid --diag format `{other}` (expected `human` or `json`)"
         )),
     }
 }
 
-fn cmd_check(args: &[String]) -> Result<(), String> {
+fn cmd_check(args: &[String]) -> Result<(), CliError> {
     if args.is_empty() {
-        return Err("usage: noesis check <module.noe>".to_string());
+        return Err(CliError::Message(
+            "usage: noesis check <module.noe> [--diag human|json]".to_string(),
+        ));
     }
-    let path = &args[0];
+
+    let mut path: Option<&str> = None;
+    let mut diag = DiagFormat::Human;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--diag" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    "missing value after --diag (expected `human` or `json`)".to_string()
+                })?;
+                diag = parse_diag_format(val)?;
+            }
+            arg if arg.starts_with("--diag=") => {
+                let val = &arg["--diag=".len()..];
+                diag = parse_diag_format(val)?;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(CliError::Message(format!("unrecognized flag `{flag}`")));
+            }
+            pos => {
+                if path.is_some() {
+                    return Err(CliError::Message(format!("unexpected argument `{pos}`")));
+                }
+                path = Some(pos);
+            }
+        }
+        i += 1;
+    }
+
+    let path = path.ok_or_else(|| {
+        CliError::Message("usage: noesis check <module.noe> [--diag human|json]".to_string())
+    })?;
+
+    if diag == DiagFormat::Json {
+        let report = match fs::read_to_string(path) {
+            Ok(src) => check_source_report(path, &src),
+            Err(io_err) => {
+                CheckReport::err("unknown", path, Diagnostic::from_io_error(path, &io_err))
+            }
+        };
+        println!("{}", report.to_json());
+        if report.ok {
+            return Ok(());
+        }
+        return Err(CliError::SilentExit(1));
+    }
+
     let src = fs::read_to_string(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
     if is_sys_dialect(&src) {
         let sys_mod = parse_sys_noe(&src).map_err(|e| e.to_string())?;
@@ -76,6 +160,54 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
             m.static_fuel_bound(),
             m.topology_digest()
         );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaskFormat {
+    Gbnf,
+    Prompt,
+}
+
+fn parse_mask_format(val: &str) -> Result<MaskFormat, String> {
+    match val {
+        "gbnf" => Ok(MaskFormat::Gbnf),
+        "prompt" => Ok(MaskFormat::Prompt),
+        other => Err(format!(
+            "invalid --format `{other}` (expected `gbnf` or `prompt`)"
+        )),
+    }
+}
+
+fn cmd_mask(args: &[String]) -> Result<(), String> {
+    let mut format = MaskFormat::Gbnf;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" | "-f" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    "missing value after --format (expected `gbnf` or `prompt`)".to_string()
+                })?;
+                format = parse_mask_format(val)?;
+            }
+            arg if arg.starts_with("--format=") => {
+                let val = &arg["--format=".len()..];
+                format = parse_mask_format(val)?;
+            }
+            other => {
+                return Err(format!(
+                    "unrecognized argument `{other}` (usage: noesis mask [--format gbnf|prompt])"
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    match format {
+        MaskFormat::Gbnf => print!("{}", emit_n2_gbnf()),
+        MaskFormat::Prompt => print!("{}", emit_llm_prompt_card()),
     }
     Ok(())
 }
