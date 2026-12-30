@@ -1879,8 +1879,12 @@ impl<'a> FnLowering<'a> {
                 self.load_f64_operand(Xmm::Xmm0, x, Reg::Rax)?;
                 self.load_f64_operand(Xmm::Xmm1, lo, Reg::Rax)?;
                 self.load_f64_operand(Xmm::Xmm2, hi, Reg::Rax)?;
-                self.asm.maxsd(Xmm::Xmm0, Xmm::Xmm1);
-                self.asm.minsd(Xmm::Xmm0, Xmm::Xmm2);
+                if self.func.total_arith {
+                    self.emit_call_rust_helper(runtime::jit_clamp_total_f64 as *const () as usize);
+                } else {
+                    self.asm.maxsd(Xmm::Xmm0, Xmm::Xmm1);
+                    self.asm.minsd(Xmm::Xmm0, Xmm::Xmm2);
+                }
                 self.asm.movsd_store(Reg::Rbp, dst_d, Xmm::Xmm0);
             }
             ScalarType::F16 | ScalarType::BF16 => {
@@ -2280,7 +2284,12 @@ impl<'a> FnLowering<'a> {
                 self.emit_call_rust_helper(runtime::jit_tanh_f64 as *const () as usize)
             }
             NirUnaryOp::Exp => {
-                self.emit_call_rust_helper(runtime::jit_exp_f64 as *const () as usize)
+                let f = if self.func.total_arith {
+                    runtime::jit_exp_total_f64 as *const () as usize
+                } else {
+                    runtime::jit_exp_f64 as *const () as usize
+                };
+                self.emit_call_rust_helper(f)
             }
             NirUnaryOp::Floor => {
                 self.emit_call_rust_helper(runtime::jit_floor_f64 as *const () as usize)

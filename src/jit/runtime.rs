@@ -136,37 +136,43 @@ pub extern "C" fn jit_fmod_f64(a: f64, b: f64) -> f64 {
     a % b
 }
 
-/// Safe power `pow(a, b)` with `!N1` total sanitization (finite fallback to 0.0).
+/// `!N1` clamped exponential `exp(clamp(x, -80, 80))` matching `NoesisVm` / `NirInterp`.
+pub extern "C" fn jit_exp_total_f64(x: f64) -> f64 {
+    crate::ir::sanitize_f64(x.clamp(-80.0, 80.0).exp())
+}
+
+/// `!N1` total clamp handling swapped bounds (`lo > hi`) and total sanitization.
+pub extern "C" fn jit_clamp_total_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    let (min_b, max_b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    crate::ir::sanitize_f64(x.clamp(min_b, max_b))
+}
+
+/// Safe power `pow(a, b)` with `!N1` total sanitization matching `NoesisVm` / `NirInterp`.
 pub extern "C" fn jit_pow_f64(a: f64, b: f64) -> f64 {
-    let r = a.powf(b);
-    if r.is_finite() {
-        r
-    } else {
+    if a < 0.0 && b.fract() != 0.0 {
         0.0
+    } else {
+        crate::ir::sanitize_f64(a.powf(b))
     }
 }
 
 /// `!N1` Euclidean floor modulo in `[0, |b|)` returning 0.0 when `b == 0.0`.
 pub extern "C" fn jit_euclid_mod_f64(a: f64, b: f64) -> f64 {
-    if b == 0.0 || !a.is_finite() || !b.is_finite() {
+    let m = b.abs();
+    if m == 0.0 || !a.is_finite() || !b.is_finite() {
         return 0.0;
     }
-    let m = b.abs();
     let r = a.rem_euclid(m);
-    if r.is_finite() {
-        r
-    } else {
+    if r >= m || !r.is_finite() {
         0.0
+    } else {
+        crate::ir::sanitize_f64(r)
     }
 }
 
-/// Sanitize `!N1` total arithmetic result (NaN/Inf -> 0.0).
+/// Sanitize `!N1` total arithmetic result (`NaN -> 0.0`, `±Inf -> ±1e150`, `-0.0 -> +0.0`).
 pub extern "C" fn jit_sanitize_f64(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
+    crate::ir::sanitize_f64(x)
 }
 
 // ============================================================================
