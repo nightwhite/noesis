@@ -1,5 +1,23 @@
 //! Human Formal Audit & Proof Certificate Lens for Noesis `!N2` Systems Modules.
 
+#[path = "lens_v2.rs"]
+pub mod v2;
+
+pub use v2::{
+    certificate_to_json_value, decompile_function_to_pseudocode, decompile_nir_to_pseudocode,
+    decompile_source_to_pseudocode, decompile_to_pseudocode, escape_html, format_key_fingerprint,
+    generate_audit_certificate_from_bytes, generate_audit_certificate_from_nir,
+    generate_audit_certificate_from_source, generate_audit_certificate_from_sys,
+    render_certificate_html, render_certificate_json, render_certificate_json_pretty,
+    render_signed_certificate_html, render_signed_certificate_json, sign_certificate,
+    verify_signed_certificate, verify_signed_certificate_json, verify_signed_certificate_with_key,
+    AllocKind, AllocSiteBound, AuditCertificateV2, ComplexityClass, FunctionAuditReport,
+    FunctionContracts, LensError, LensVerifyError, MemoryBoundSummary, ModuleIdentity,
+    OpWeightBreakdown, ReflexCellEntry, SafetyGuarantees, SchemaFieldEntry, SchemaInventoryEntry,
+    SignedAuditCertificate, WcetEstimate, CERTIFICATE_SCHEMA_VERSION, SIGNATURE_ALGORITHM,
+    SIGNATURE_DOMAIN_SEPARATOR,
+};
+
 use crate::sys::ast::SysModule;
 use crate::sys::prover::verify_sys_module;
 
