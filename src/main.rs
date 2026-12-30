@@ -39,7 +39,10 @@ impl From<String> for CliError {
 
 fn print_usage() {
     eprintln!(
-        "Noesis (Νόησις) v0.4.0 — Post-Human General Systems Compiler & Runtime\n\
+        concat!(
+            "Noesis (Νόησις) v",
+            env!("CARGO_PKG_VERSION"),
+            " — Post-Human General Systems Compiler & Runtime\n\
          \n\
          USAGE:\n\
          \x20 noesis skills [--format md|compact|json] [--agent claude|codex|cursor|antigravity]\n\
@@ -59,6 +62,7 @@ fn print_usage() {
          \x20 noesis run    --jit <module.noe|module.noeb> [--fn <name>] [--args a,b,...]\n\
          \x20 noesis pack   <input.noe> -o <output.noeb> [--v2|--v1]\n\
          \x20 noesis unpack <input.noeb> [-o <output.noe>]\n"
+        )
     );
 }
 

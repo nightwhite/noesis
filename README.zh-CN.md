@@ -34,22 +34,27 @@
 - **原生列式 `SoA`、扩展数值与可移植 SIMD**：一等 `schema`/`soa_ro`/`soa_mut` 列式数据表、`align(16|32|64)` 缓存行对齐、`i8..i128` / `u8..u128` / `f16` / `bf16` / `f32` / `f64` 完整机器类型、零 UB 位/饱和/高位乘法原语，以及原生降级到 AVX-512 / AVX2 / NEON / WASM SIMD128 的 `vec<T, Lanes>`。
 - **统一 `NIR`、纯 Rust E-Graph 超优化器与无损 `.noeb` v2**：将通用系统模块与紧凑条件反射胶囊统一为显式 CFG/SSA `NIR`，内置纯 Rust BLAKE3-256 语义哈希、无损 `.noeb` v2 二进制编解码、等价饱和 FMA/位掩码/CSE 重写、LICM、Auto-SoA 分析与值域窄 SIMD 条带化规划。
 - **零开销通用前端**：多文件 `use` 模块与 `pub` 可见性/循环依赖检测、编译期单态化泛型与泛型 `SoA`、任意嵌套 `struct` 与 `[T; N]`、多载荷穷尽 `enum`/`match`、`interface`/`impl`、`fn` 指针与显式闭包、运行时 `dyn<Interface>`、`.rodata` 常量表、`cfg(...)` 条件编译，以及零 `unsafe` 的 RFC 3629 UTF-8 `str`。
-- **AI 原生工具链与人类审计透镜**：`noesis mask` GBNF 受限解码与精简规范卡、`noesis check --diag json` 机器反例诊断、自动生成安全 Rust / C FFI 封装，以及 `noesis lens` 形式化安全审计证书。
+- **单二进制 AI 原生工具链（`noesis skills`、`noesis mcp`、`noesis mask`、`noesis tune`）**：
+  - **零额外安装的 Agent 集成**：单文件零依赖二进制内置 `noesis skills` 直接输出通用 Coding Agent `SKILL.md`（支持可选 `noesis skills install`），内置 `noesis mcp` 直接提供零依赖 stdio JSON-RPC MCP 服务（`noesis_check` / `noesis_mask` / `noesis_jit_run` / `noesis_build` / `noesis_tune` / `noesis_lens` / `noesis_skills`）。
+  - **类型与寄存器状态感知受限解码（`MaskEngine`）**：支持任意 BPE/字节前缀增量验证，在 Token 采样期实时约束语法、已定义 SSA 寄存器、操作数类型、读写能力与 `own<T>` 线性所有权。
+  - **1 轮自愈反例见证诊断（`--diag json`）**：直接从 Octagon/Presburger 求解器提取具体反例赋值（`witness`）并生成最小可执行 JSON 补丁（`insert_before_line`、`snippet`）。
+  - **混合可微优化器（`noesis tune`）**：基于 `NIR` 前向对偶数 AutoDiff 与纯 Rust CMA-ES，在毫秒级内对 `@Q8`/`@Q4` 反射权重和标量常量完成连续调优。
 
 ---
 
-## 七大通用领域正面实测：Noesis 原生机器码 vs. Rust (`rustc -O3`)
+## 原生性能实测：Noesis 原生机器码 vs. Rust (`rustc -O3`)
 
-本地一键复现全部七大基准（双方均开启 `-O3` 与完整宿主硬件 AVX-512/NEON 指令集 `-C target-cpu=native` / `-march=native`）：
+本地一键复现全部七大内核基准或十任务 [`Noesis-Bench` 评测榜单](bench/leaderboard/LEADERBOARD.md)（双方均开启 `-O3` 与完整宿主硬件 AVX-512/NEON 指令集 `-C target-cpu=native` / `-march=native`）：
 
 ```bash
+RUSTFLAGS="-C target-cpu=native" cargo run --release --example noesis_bench
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_vs_rust
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_json
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_swisstable
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_sort
 ```
 
-实测环境：Intel Xeon Platinum 8581C（`x86_64` AVX-512, Clang 18.1.3 / `rustc 1.100.0`），**Noesis 全程 0 `unsafe`**，**七大基准内核共 275 处热循环越界检查在编译期被数学证明并 100% 静态消除**：
+实测环境：Intel Xeon Platinum 8581C（`x86_64` AVX-512, Clang 18.1.3 / `rustc 1.100.0`），**Noesis 全程 0 `unsafe`**，**10/10 通用任务全面快于安全 Rust（几何平均加速比 `1.87x`）**，**310 处热循环越界检查在编译期静态证明并 100% 消除**：
 
 | 七大通用系统领域基准任务 | Rust (`rustc -O3 -C target-cpu=native`) | Noesis 原生编译 (`0 unsafe`, `0 越界检查`) | 相对 Rust 加速比 | 核心胜出原理 |
 | :--- | :---: | :---: | :---: | :--- |
@@ -69,7 +74,12 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_sort
 # 运行完整测试套件（零外部 Cargo 依赖）
 cargo test
 
-# 编译期验证类型、线性所有权、契约与边界证明（人类视图 / Agent JSON 诊断）
+# 直接打印内置 Coding Agent SKILL.md，或启动单二进制内置 MCP 服务（零额外安装）
+cargo run -- skills
+cargo run -- skills --format compact
+cargo run -- mcp
+
+# 编译期验证类型、线性所有权、契约与边界证明（JSON 诊断附带反例见证与 1 轮自愈补丁）
 cargo run -- check examples/sys/systems_kernels.noe
 cargo run -- check examples/sys/systems_kernels.noe --diag json
 
@@ -84,14 +94,12 @@ cargo run -- build examples/sys/systems_kernels.noe --target aarch64 --crate-typ
 cargo run -- build examples/sys/systems_kernels.noe --target wasm32 --crate-type obj -o /tmp/kernels_wasm.o
 cargo run -- build examples/sys/systems_kernels.noe --target no_std --crate-type obj -o /tmp/kernels_nostd.o
 
-# 导出大模型受限解码 GBNF 文法或零样本精简规范卡
+# 受限解码（GBNF 文法 / 精简规范卡 / 类型与寄存器状态感知前缀检查）
 cargo run -- mask --format gbnf
-cargo run -- mask --format prompt
+cargo run -- mask --check-prefix examples/sys/systems_kernels.noe
 
-# 查看统一 NIR CFG/SSA 与确定性 BLAKE3-256 结构哈希
+# 查看统一 NIR CFG/SSA、打包 .noeb v2 胶囊并输出形式化审计证书
 cargo run -- nir examples/sys/systems_kernels.noe --hash
-
-# 打包无损 .noeb v2 二进制胶囊并输出形式化审计证书
 cargo run -- pack examples/sys/systems_kernels.noe -o /tmp/kernels.noeb
 cargo run -- lens /tmp/kernels.noeb
 
