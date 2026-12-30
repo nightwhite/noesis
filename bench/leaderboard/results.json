@@ -1,0 +1,1138 @@
+{
+  "schema_version": 1,
+  "suite_version": "0.5.0-m5",
+  "mode": "offline-deterministic-simulation",
+  "honest_reporting_notice": "All static safety, MaskEngine BPE acceptance, --diag json v2 1-turn self-healing, BPE token counts, and native runtime throughput numbers are 100% measured locally on the host CPU. No remote LLM API calls were made in offline mode; set provider API keys and pass `--live` for live API telemetry.",
+  "host": {
+    "os": "linux",
+    "arch": "x86_64",
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.10GHz",
+    "cpu_cores": 4,
+    "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "clang_version": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+    "build_profile": "release",
+    "quick_mode": false
+  },
+  "summary": {
+    "task_count": 10,
+    "parity_passed": 10,
+    "geo_mean_speedup_vs_rust": 1.8729,
+    "median_speedup_vs_rust": 1.3448,
+    "total_unsafe_blocks": 0,
+    "total_eliminated_bounds_checks": 310,
+    "overall_mask_acceptance_pct": 100.0000,
+    "overall_1turn_repair_pct": 100.0000,
+    "total_noesis_code_tokens": 24002,
+    "total_rust_code_tokens": 3496
+  },
+  "tasks": [
+    {
+      "id": "json_parser",
+      "title": "JSON Structural Tape Scanner",
+      "domain": "Parsing / SIMD",
+      "entry_fn": "json_structural_index",
+      "methodology_note": "Flagship `examples/sys/json_parser.noe` (64-byte SIMD bitmask + lagging-cursor tail) vs. idiomatic Safe Rust byte state machine.",
+      "tokens": {
+        "noesis_code_tokens": 2564,
+        "noesis_raw_tokens": 3212,
+        "noesis_sloc": 276,
+        "rust_code_tokens": 246,
+        "rust_raw_tokens": 246,
+        "rust_sloc": 25,
+        "rust_to_noesis_code_ratio": 0.0959,
+        "noesis_vs_rust_delta_pct": 942.2764
+      },
+      "safety": {
+        "unsafe_blocks": 0,
+        "functions_verified": 2,
+        "eliminated_bounds_checks": 6,
+        "proven_loads": 4,
+        "proven_stores": 2,
+        "proven_q8_loads": 0,
+        "soa_projections": 0,
+        "arena_allocs": 0,
+        "runtime_bounds_checks": 0
+      },
+      "mask_engine": {
+        "bpe_tokens_total": 3212,
+        "bpe_tokens_accepted": 3212,
+        "char_steps_total": 8427,
+        "is_complete": true,
+        "acceptance_rate_pct": 100.0000
+      },
+      "runtime": {
+        "backend": "Direct LLVM 18 IR (-O3 -march=native)",
+        "workload": "4.00 MiB nested JSON (642437 tokens)",
+        "parity_ok": true,
+        "parity_detail": "exact tape parity on all 642437 structural offsets",
+        "llvm_compile_ms": 148.7493,
+        "jit_compile_us": null,
+        "noesis_min_us": 1486.4490,
+        "rust_min_us": 5071.9280,
+        "noesis_throughput": 2690.8685,
+        "rust_throughput": 788.6230,
+        "unit": "MB/s",
+        "speedup_vs_rust": 3.4121,
+        "so_bytes": 15224,
+        "narrow_simd_loops": 0
+      },
+      "self_heal_cases": [
+        {
+          "llm_family": "gpt",
+          "defect_name": "json_tape_missing_len_guard",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "claude",
+          "defect_name": "json_block_missing_window_guard",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "gemini",
+          "defect_name": "json_helper_requires_violation",
+          "diag_code": "E3005",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "deepseek",
+          "defect_name": "json_tape_ro_store_violation",
+          "diag_code": "E3004",
+          "initial_rejected": true,
+          "has_counterexample_witness": false,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "qwen",
+          "defect_name": "json_reduce_unguarded_trip",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        }
+      ]
+    },
+    {
+      "id": "swisstable",
+      "title": "SWAR8 SwissTable Batch Lookup",
+      "domain": "Hash Tables / KV",
+      "entry_fn": "swisstable_lookup_batch",
+      "methodology_note": "From-scratch zero-`unsafe` `examples/sys/swisstable.noe` vs. Rust `std::collections::HashMap` with identical `FibHasher` (note: `std` `HashMap` uses `unsafe` internally via `hashbrown`).",
+      "tokens": {
+        "noesis_code_tokens": 7250,
+        "noesis_raw_tokens": 7893,
+        "noesis_sloc": 697,
+        "rust_code_tokens": 412,
+        "rust_raw_tokens": 417,
+        "rust_sloc": 45,
+        "rust_to_noesis_code_ratio": 0.0568,
+        "noesis_vs_rust_delta_pct": 1659.7087
+      },
+      "safety": {
+        "unsafe_blocks": 0,
+        "functions_verified": 2,
+        "eliminated_bounds_checks": 101,
+        "proven_loads": 73,
+        "proven_stores": 28,
+        "proven_q8_loads": 0,
+        "soa_projections": 0,
+        "arena_allocs": 0,
+        "runtime_bounds_checks": 0
+      },
+      "mask_engine": {
+        "bpe_tokens_total": 7893,
+        "bpe_tokens_accepted": 7893,
+        "char_steps_total": 21469,
+        "is_complete": true,
+        "acceptance_rate_pct": 100.0000
+      },
+      "runtime": {
+        "backend": "Direct LLVM 18 IR (-O3 -march=native)",
+        "workload": "262144 slots (50% load), 524288 mixed lookups",
+        "parity_ok": true,
+        "parity_detail": "exact lookup parity (262064/524288 hits matched)",
+        "llvm_compile_ms": 169.5711,
+        "jit_compile_us": null,
+        "noesis_min_us": 4836.4970,
+        "rust_min_us": 5812.5120,
+        "noesis_throughput": 108.4024,
+        "rust_throughput": 90.1999,
+        "unit": "Mops/s",
+        "speedup_vs_rust": 1.2018,
+        "so_bytes": 15152,
+        "narrow_simd_loops": 0
+      },
+      "self_heal_cases": [
+        {
+          "llm_family": "gpt",
+          "defect_name": "swiss_keys_missing_len_guard",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "claude",
+          "defect_name": "swiss_missing_guard_pow2",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "gemini",
+          "defect_name": "swiss_requires_pow2_violation",
+          "diag_code": "E3005",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "deepseek",
+          "defect_name": "swiss_ctrl_ro_store_violation",
+          "diag_code": "E3004",
+          "initial_rejected": true,
+          "has_counterexample_witness": false,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "qwen",
+          "defect_name": "swiss_own_scratch_leak",
+          "diag_code": "E3006",
+          "initial_rejected": true,
+          "has_counterexample_witness": false,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        }
+      ]
+    },
+    {
+      "id": "quicksort",
+      "title": "In-Place Hybrid Quicksort (u64)",
+      "domain": "Sorting / Algorithms",
+      "entry_fn": "sort_u64",
+      "methodology_note": "From-scratch zero-`unsafe` `examples/sys/quicksort.noe` vs. Rust `slice::sort_unstable` (note: `core::slice::sort` delegates to `unsafe` intrinsics internally).",
+      "tokens": {
+        "noesis_code_tokens": 8436,
+        "noesis_raw_tokens": 11339,
+        "noesis_sloc": 844,
+        "rust_code_tokens": 26,
+        "rust_raw_tokens": 26,
+        "rust_sloc": 3,
+        "rust_to_noesis_code_ratio": 0.0031,
+        "noesis_vs_rust_delta_pct": 32346.1538
+      },
+      "safety": {
+        "unsafe_blocks": 0,
+        "functions_verified": 10,
+        "eliminated_bounds_checks": 146,
+        "proven_loads": 76,
+        "proven_stores": 70,
+        "proven_q8_loads": 0,
+        "soa_projections": 0,
+        "arena_allocs": 3,
+        "runtime_bounds_checks": 0
+      },
+      "mask_engine": {
+        "bpe_tokens_total": 11339,
+        "bpe_tokens_accepted": 11339,
+        "char_steps_total": 28412,
+        "is_complete": true,
+        "acceptance_rate_pct": 100.0000
+      },
+      "runtime": {
+        "backend": "Direct LLVM 18 IR (-O3 -march=native)",
+        "workload": "131072 uniform random u64 keys",
+        "parity_ok": true,
+        "parity_detail": "bit-exact sorted parity on all 131072 u64 elements",
+        "llvm_compile_ms": 437.4692,
+        "jit_compile_us": null,
+        "noesis_min_us": 1865.4250,
+        "rust_min_us": 1975.1930,
+        "noesis_throughput": 70.2639,
+        "rust_throughput": 66.3591,
+        "unit": "Mops/s",
+        "speedup_vs_rust": 1.0588,
+        "so_bytes": 19696,
+        "narrow_simd_loops": 0
+      },
+      "self_heal_cases": [
+        {
+          "llm_family": "gpt",
+          "defect_name": "qsort_pivot_missing_bound",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "claude",
+          "defect_name": "qsort_pair_swap_window_oob",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "gemini",
+          "defect_name": "qsort_range_requires_violation",
+          "diag_code": "E3005",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "deepseek",
+          "defect_name": "qsort_mut_alias_violation",
+          "diag_code": "E3002",
+          "initial_rejected": true,
+          "has_counterexample_witness": false,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "qwen",
+          "defect_name": "qsort_stack_double_free",
+          "diag_code": "E3006",
+          "initial_rejected": true,
+          "has_counterexample_witness": false,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        }
+      ]
+    },
+    {
+      "id": "lz4_compress",
+      "title": "LZ4-Style Hash-Table Block Compressor",
+      "domain": "Compression / Streams",
+      "entry_fn": "lz4_block_compress",
+      "methodology_note": "Bit-for-bit identical greedy LZ4-style hash-table algorithm on both sides; verified lossless via round-trip decompression.",
+      "tokens": {
+        "noesis_code_tokens": 1680,
+        "noesis_raw_tokens": 1682,
+        "noesis_sloc": 168,
+        "rust_code_tokens": 759,
+        "rust_raw_tokens": 760,
+        "rust_sloc": 57,
+        "rust_to_noesis_code_ratio": 0.4518,
+        "noesis_vs_rust_delta_pct": 121.3439
+      },
+      "safety": {
+        "unsafe_blocks": 0,
+        "functions_verified": 2,
+        "eliminated_bounds_checks": 19,
+        "proven_loads": 12,
+        "proven_stores": 7,
+        "proven_q8_loads": 0,
+        "soa_projections": 0,
+        "arena_allocs": 1,
+        "runtime_bounds_checks": 0
+      },
+      "mask_engine": {
+        "bpe_tokens_total": 1682,
+        "bpe_tokens_accepted": 1682,
+        "char_steps_total": 4496,
+        "is_complete": true,
+        "acceptance_rate_pct": 100.0000
+      },
+      "runtime": {
+        "backend": "Direct LLVM 18 IR (-O3 -march=native)",
+        "workload": "1.00 MiB telemetry (13.16x compression)",
+        "parity_ok": true,
+        "parity_detail": "byte-exact stream parity (79697 B) & 100% lossless round-trip decode",
+        "llvm_compile_ms": 177.4651,
+        "jit_compile_us": null,
+        "noesis_min_us": 857.4550,
+        "rust_min_us": 1010.5520,
+        "noesis_throughput": 1166.2420,
+        "rust_throughput": 989.5582,
+        "unit": "MB/s",
+        "speedup_vs_rust": 1.1785,
+        "so_bytes": 15336,
+        "narrow_simd_loops": 0
+      },
+      "self_heal_cases": [
+        {
+          "llm_family": "gpt",
+          "defect_name": "lz4_output_cursor_oob",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "claude",
+          "defect_name": "lz4_hash_missing_guard_pow2",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "gemini",
+          "defect_name": "lz4_copy_requires_violation",
+          "diag_code": "E3005",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "deepseek",
+          "defect_name": "lz4_dst_ro_store_violation",
+          "diag_code": "E3004",
+          "initial_rejected": true,
+          "has_counterexample_witness": false,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "qwen",
+          "defect_name": "lz4_4byte_lookahead_oob",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        }
+      ]
+    },
+    {
+      "id": "hnsw_rerank",
+      "title": "@Q8 Vector-DB / HNSW Batch Reranker",
+      "domain": "AI / Vector Search",
+      "entry_fn": "q8_batch_rerank",
+      "methodology_note": "Flagship `q8_batch_rerank` from `examples/sys/systems_kernels.noe` (2D affine 0-BC proof + auto-vectorized AVX-512 FMA) vs. idiomatic Safe Rust nested loop.",
+      "tokens": {
+        "noesis_code_tokens": 243,
+        "noesis_raw_tokens": 244,
+        "noesis_sloc": 24,
+        "rust_code_tokens": 223,
+        "rust_raw_tokens": 223,
+        "rust_sloc": 26,
+        "rust_to_noesis_code_ratio": 0.9177,
+        "noesis_vs_rust_delta_pct": 8.9686
+      },
+      "safety": {
+        "unsafe_blocks": 0,
+        "functions_verified": 1,
+        "eliminated_bounds_checks": 3,
+        "proven_loads": 2,
+        "proven_stores": 1,
+        "proven_q8_loads": 0,
+        "soa_projections": 0,
+        "arena_allocs": 0,
+        "runtime_bounds_checks": 0
+      },
+      "mask_engine": {
+        "bpe_tokens_total": 244,
+        "bpe_tokens_accepted": 244,
+        "char_steps_total": 567,
+        "is_complete": true,
+        "acceptance_rate_pct": 100.0000
+      },
+      "runtime": {
+        "backend": "Direct LLVM 18 IR (-O3 -march=native)",
+        "workload": "4096 × 256 @Q8 dot products",
+        "parity_ok": true,
+        "parity_detail": "all 4096 scores match (max_abs_err=8.58e-6)",
+        "llvm_compile_ms": 90.5908,
+        "jit_compile_us": null,
+        "noesis_min_us": 76.0430,
+        "rust_min_us": 694.8700,
+        "noesis_throughput": 13789.2508,
+        "rust_throughput": 1509.0247,
+        "unit": "Mops/s",
+        "speedup_vs_rust": 9.1379,
+        "so_bytes": 15288,
+        "narrow_simd_loops": 0
+      },
+      "self_heal_cases": [
+        {
+          "llm_family": "gpt",
+          "defect_name": "hnsw_query_missing_len_guard",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "claude",
+          "defect_name": "hnsw_2d_affine_missing_mul_checked",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "gemini",
+          "defect_name": "hnsw_rerank_requires_violation",
+          "diag_code": "E3005",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "deepseek",
+          "defect_name": "hnsw_scores_ro_store_violation",
+          "diag_code": "E3004",
+          "initial_rejected": true,
+          "has_counterexample_witness": false,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "qwen",
+          "defect_name": "hnsw_simd_vload_oob",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        }
+      ]
+    },
+    {
+      "id": "btree_lookup",
+      "title": "Branchless Sorted B-Tree Batch Lookup",
+      "domain": "Databases / Indexing",
+      "entry_fn": "branchless_lower_bound_batch",
+      "methodology_note": "Flagship 4-way lockstep MLP `branchless_lower_bound_batch` from `examples/sys/systems_kernels.noe` vs. idiomatic Rust `slice::partition_point`.",
+      "tokens": {
+        "noesis_code_tokens": 1076,
+        "noesis_raw_tokens": 1079,
+        "noesis_sloc": 111,
+        "rust_code_tokens": 85,
+        "rust_raw_tokens": 85,
+        "rust_sloc": 9,
+        "rust_to_noesis_code_ratio": 0.0790,
+        "noesis_vs_rust_delta_pct": 1165.8824
+      },
+      "safety": {
+        "unsafe_blocks": 0,
+        "functions_verified": 3,
+        "eliminated_bounds_checks": 15,
+        "proven_loads": 15,
+        "proven_stores": 0,
+        "proven_q8_loads": 0,
+        "soa_projections": 0,
+        "arena_allocs": 0,
+        "runtime_bounds_checks": 0
+      },
+      "mask_engine": {
+        "bpe_tokens_total": 1079,
+        "bpe_tokens_accepted": 1079,
+        "char_steps_total": 2492,
+        "is_complete": true,
+        "acceptance_rate_pct": 100.0000
+      },
+      "runtime": {
+        "backend": "Direct LLVM 18 IR (-O3 -march=native)",
+        "workload": "65536 sorted keys, 131072 lookups",
+        "parity_ok": true,
+        "parity_detail": "exact lower-bound sum parity (4292646921)",
+        "llvm_compile_ms": 113.4756,
+        "jit_compile_us": null,
+        "noesis_min_us": 3221.1280,
+        "rust_min_us": 3681.3950,
+        "noesis_throughput": 40.6913,
+        "rust_throughput": 35.6039,
+        "unit": "Mops/s",
+        "speedup_vs_rust": 1.1429,
+        "so_bytes": 15200,
+        "narrow_simd_loops": 0
+      },
+      "self_heal_cases": [
+        {
+          "llm_family": "gpt",
+          "defect_name": "btree_empty_slice_missing_guard",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "claude",
+          "defect_name": "btree_quad_stride_oob",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "gemini",
+          "defect_name": "btree_nonempty_requires_violation",
+          "diag_code": "E3005",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "deepseek",
+          "defect_name": "btree_keys_ro_store_violation",
+          "diag_code": "E3004",
+          "initial_rejected": true,
+          "has_counterexample_witness": false,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "qwen",
+          "defect_name": "btree_own_buffer_use_after_move",
+          "diag_code": "E3006",
+          "initial_rejected": true,
+          "has_counterexample_witness": false,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        }
+      ]
+    },
+    {
+      "id": "ringbuffer",
+      "title": "SPSC Power-of-Two RingBuffer Batch",
+      "domain": "Concurrency / Queues",
+      "entry_fn": "ringbuffer_batch_xchg",
+      "methodology_note": "Identical burst SPSC power-of-two ring protocol with wraparound cursors; Noesis eliminates all ring-index bounds checks via `guard_pow2`.",
+      "tokens": {
+        "noesis_code_tokens": 396,
+        "noesis_raw_tokens": 397,
+        "noesis_sloc": 44,
+        "rust_code_tokens": 293,
+        "rust_raw_tokens": 293,
+        "rust_sloc": 33,
+        "rust_to_noesis_code_ratio": 0.7399,
+        "noesis_vs_rust_delta_pct": 35.1536
+      },
+      "safety": {
+        "unsafe_blocks": 0,
+        "functions_verified": 1,
+        "eliminated_bounds_checks": 4,
+        "proven_loads": 2,
+        "proven_stores": 2,
+        "proven_q8_loads": 0,
+        "soa_projections": 0,
+        "arena_allocs": 0,
+        "runtime_bounds_checks": 0
+      },
+      "mask_engine": {
+        "bpe_tokens_total": 397,
+        "bpe_tokens_accepted": 397,
+        "char_steps_total": 1003,
+        "is_complete": true,
+        "acceptance_rate_pct": 100.0000
+      },
+      "runtime": {
+        "backend": "Direct LLVM 18 IR (-O3 -march=native)",
+        "workload": "1048576 msgs (cap=1024, burst=64)",
+        "parity_ok": true,
+        "parity_detail": "exact FIFO & checksum parity (0x2b50fb1599460e09)",
+        "llvm_compile_ms": 112.8213,
+        "jit_compile_us": null,
+        "noesis_min_us": 1073.4880,
+        "rust_min_us": 1139.2340,
+        "noesis_throughput": 976.7934,
+        "rust_throughput": 920.4220,
+        "unit": "Mops/s",
+        "speedup_vs_rust": 1.0612,
+        "so_bytes": 15168,
+        "narrow_simd_loops": 0
+      },
+      "self_heal_cases": [
+        {
+          "llm_family": "gpt",
+          "defect_name": "ring_burst_missing_len_guard",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "claude",
+          "defect_name": "ring_bitmask_missing_guard_pow2",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "gemini",
+          "defect_name": "ring_pow2_requires_violation",
+          "diag_code": "E3005",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "deepseek",
+          "defect_name": "ring_alias_mut_violation",
+          "diag_code": "E3002",
+          "initial_rejected": true,
+          "has_counterexample_witness": false,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "qwen",
+          "defect_name": "ring_lagging_cursor_oob",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        }
+      ]
+    },
+    {
+      "id": "ray_sphere",
+      "title": "3D SoA Ray-Sphere Batch Intersection",
+      "domain": "3D Graphics / SIMD",
+      "entry_fn": "ray_sphere_batch",
+      "methodology_note": "First-class Noesis `schema` + `soa_ro<Ray>` columnar SIMD layout vs. idiomatic Safe Rust AoS `struct RayAoS` slice.",
+      "tokens": {
+        "noesis_code_tokens": 574,
+        "noesis_raw_tokens": 576,
+        "noesis_sloc": 57,
+        "rust_code_tokens": 412,
+        "rust_raw_tokens": 413,
+        "rust_sloc": 44,
+        "rust_to_noesis_code_ratio": 0.7178,
+        "noesis_vs_rust_delta_pct": 39.3204
+      },
+      "safety": {
+        "unsafe_blocks": 0,
+        "functions_verified": 1,
+        "eliminated_bounds_checks": 7,
+        "proven_loads": 6,
+        "proven_stores": 1,
+        "proven_q8_loads": 0,
+        "soa_projections": 6,
+        "arena_allocs": 0,
+        "runtime_bounds_checks": 0
+      },
+      "mask_engine": {
+        "bpe_tokens_total": 576,
+        "bpe_tokens_accepted": 576,
+        "char_steps_total": 1295,
+        "is_complete": true,
+        "acceptance_rate_pct": 100.0000
+      },
+      "runtime": {
+        "backend": "Direct LLVM 18 IR (-O3 -march=native)",
+        "workload": "1048576 rays (274901 sphere hits)",
+        "parity_ok": true,
+        "parity_detail": "exact hit count (274901) & distance parity (max_abs_err=0.00e0)",
+        "llvm_compile_ms": 105.0294,
+        "jit_compile_us": null,
+        "noesis_min_us": 1145.1400,
+        "rust_min_us": 1703.8360,
+        "noesis_throughput": 915.6749,
+        "rust_throughput": 615.4207,
+        "unit": "Mops/s",
+        "speedup_vs_rust": 1.4879,
+        "so_bytes": 15160,
+        "narrow_simd_loops": 0
+      },
+      "self_heal_cases": [
+        {
+          "llm_family": "gpt",
+          "defect_name": "ray_out_missing_len_guard",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "claude",
+          "defect_name": "ray_simd4_missing_lane_guard",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "gemini",
+          "defect_name": "ray_batch_requires_violation",
+          "diag_code": "E3005",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "deepseek",
+          "defect_name": "ray_hit_ro_store_violation",
+          "diag_code": "E3004",
+          "initial_rejected": true,
+          "has_counterexample_witness": false,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "qwen",
+          "defect_name": "ray_reduce_unguarded_count",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        }
+      ]
+    },
+    {
+      "id": "csv_scanner",
+      "title": "RFC 4180 CSV Quote-Aware Scanner",
+      "domain": "Data Engineering / SIMD",
+      "entry_fn": "csv_scan_delims",
+      "methodology_note": "64-byte SIMD prefix-XOR RFC 4180 quote parity bitmask scanner in Noesis vs. idiomatic Safe Rust byte state machine.",
+      "tokens": {
+        "noesis_code_tokens": 1130,
+        "noesis_raw_tokens": 1131,
+        "noesis_sloc": 120,
+        "rust_code_tokens": 223,
+        "rust_raw_tokens": 223,
+        "rust_sloc": 23,
+        "rust_to_noesis_code_ratio": 0.1973,
+        "noesis_vs_rust_delta_pct": 406.7265
+      },
+      "safety": {
+        "unsafe_blocks": 0,
+        "functions_verified": 1,
+        "eliminated_bounds_checks": 4,
+        "proven_loads": 2,
+        "proven_stores": 2,
+        "proven_q8_loads": 0,
+        "soa_projections": 0,
+        "arena_allocs": 0,
+        "runtime_bounds_checks": 0
+      },
+      "mask_engine": {
+        "bpe_tokens_total": 1131,
+        "bpe_tokens_accepted": 1131,
+        "char_steps_total": 2818,
+        "is_complete": true,
+        "acceptance_rate_pct": 100.0000
+      },
+      "runtime": {
+        "backend": "Direct LLVM 18 IR (-O3 -march=native)",
+        "workload": "4.00 MiB RFC 4180 CSV (64528 rows)",
+        "parity_ok": true,
+        "parity_detail": "exact tape parity (64528 rows, 387167 delimiters)",
+        "llvm_compile_ms": 119.6829,
+        "jit_compile_us": null,
+        "noesis_min_us": 1107.1090,
+        "rust_min_us": 2998.0010,
+        "noesis_throughput": 3612.9767,
+        "rust_throughput": 1334.2087,
+        "unit": "MB/s",
+        "speedup_vs_rust": 2.7080,
+        "so_bytes": 15160,
+        "narrow_simd_loops": 0
+      },
+      "self_heal_cases": [
+        {
+          "llm_family": "gpt",
+          "defect_name": "csv_tape_missing_len_guard",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "claude",
+          "defect_name": "csv_quote_pair_window_oob",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "gemini",
+          "defect_name": "csv_scan_requires_violation",
+          "diag_code": "E3005",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "deepseek",
+          "defect_name": "csv_tape_ro_store_violation",
+          "diag_code": "E3004",
+          "initial_rejected": true,
+          "has_counterexample_witness": false,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "qwen",
+          "defect_name": "csv_lagging_cursor_oob",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        }
+      ]
+    },
+    {
+      "id": "dex_reflex",
+      "title": "Unitree DEX5-S @Q8 Reflex Controller",
+      "domain": "Robotics / Control",
+      "entry_fn": "dex_reflex_batch",
+      "methodology_note": "Wraps exact `@Q8` cell from `examples/dex_pen_spin.noe`; verified across Direct LLVM 18 IR, Tier-1 `JitModule`, `NirInterp` (`!N1`), and idiomatic Safe Rust.",
+      "tokens": {
+        "noesis_code_tokens": 653,
+        "noesis_raw_tokens": 654,
+        "noesis_sloc": 48,
+        "rust_code_tokens": 817,
+        "rust_raw_tokens": 818,
+        "rust_sloc": 42,
+        "rust_to_noesis_code_ratio": 1.2511,
+        "noesis_vs_rust_delta_pct": -20.0734
+      },
+      "safety": {
+        "unsafe_blocks": 0,
+        "functions_verified": 1,
+        "eliminated_bounds_checks": 5,
+        "proven_loads": 3,
+        "proven_stores": 1,
+        "proven_q8_loads": 1,
+        "soa_projections": 0,
+        "arena_allocs": 0,
+        "runtime_bounds_checks": 0
+      },
+      "mask_engine": {
+        "bpe_tokens_total": 654,
+        "bpe_tokens_accepted": 654,
+        "char_steps_total": 1429,
+        "is_complete": true,
+        "acceptance_rate_pct": 100.0000
+      },
+      "runtime": {
+        "backend": "Direct LLVM 18 IR + Tier-1 JIT + NirInterp",
+        "workload": "2048 episodes × 48×22 joint commands (2162688 cmds)",
+        "parity_ok": true,
+        "parity_detail": "4-way parity LLVM/JIT/NirInterp/Rust (max_err=9.82e-8 rad, JIT=63µs)",
+        "llvm_compile_ms": 108.0555,
+        "jit_compile_us": 63,
+        "noesis_min_us": 895.1830,
+        "rust_min_us": 2079.8860,
+        "noesis_throughput": 2415.9172,
+        "rust_throughput": 1039.8108,
+        "unit": "Mops/s",
+        "speedup_vs_rust": 2.3234,
+        "so_bytes": 15288,
+        "narrow_simd_loops": 0
+      },
+      "self_heal_cases": [
+        {
+          "llm_family": "gpt",
+          "defect_name": "dex_sensor_missing_len_guard",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "claude",
+          "defect_name": "dex_traj_2d_missing_mul_checked",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "gemini",
+          "defect_name": "dex_eye_requires_violation",
+          "diag_code": "E3005",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "deepseek",
+          "defect_name": "dex_out_ro_store_violation",
+          "diag_code": "E3004",
+          "initial_rejected": true,
+          "has_counterexample_witness": false,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        },
+        {
+          "llm_family": "qwen",
+          "defect_name": "dex_q8_row_unproven_bound",
+          "diag_code": "E3001",
+          "initial_rejected": true,
+          "has_counterexample_witness": true,
+          "has_structured_patch": true,
+          "repaired_in_1_turn": true,
+          "repaired_mask_valid": true
+        }
+      ]
+    }
+  ],
+  "model_profiles": [
+    {
+      "family": "gpt",
+      "display_name": "GPT",
+      "default_model": "gpt-4.1",
+      "api_key_env": "OPENAI_API_KEY",
+      "api_key_configured": false,
+      "defect_profile": "E3001 Missing Slice/Cursor Guard",
+      "cases_tested": 10,
+      "initial_defects_caught": 10,
+      "witnesses_emitted": 10,
+      "patches_emitted": 10,
+      "repaired_in_1_turn": 10,
+      "repaired_mask_valid": 10,
+      "repair_rate_pct": 100.0000
+    },
+    {
+      "family": "claude",
+      "display_name": "Claude",
+      "default_model": "claude-sonnet-4-20250514",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "api_key_configured": false,
+      "defect_profile": "E3001 Missing Pow2/2D/Window Guard",
+      "cases_tested": 10,
+      "initial_defects_caught": 10,
+      "witnesses_emitted": 10,
+      "patches_emitted": 10,
+      "repaired_in_1_turn": 10,
+      "repaired_mask_valid": 10,
+      "repair_rate_pct": 100.0000
+    },
+    {
+      "family": "gemini",
+      "display_name": "Gemini",
+      "default_model": "gemini-2.5-pro",
+      "api_key_env": "GEMINI_API_KEY",
+      "api_key_configured": false,
+      "defect_profile": "E3005 Unproven Callee Contract",
+      "cases_tested": 10,
+      "initial_defects_caught": 10,
+      "witnesses_emitted": 10,
+      "patches_emitted": 10,
+      "repaired_in_1_turn": 10,
+      "repaired_mask_valid": 10,
+      "repair_rate_pct": 100.0000
+    },
+    {
+      "family": "deepseek",
+      "display_name": "DeepSeek",
+      "default_model": "deepseek-chat",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "api_key_configured": false,
+      "defect_profile": "E3004/E3002 Mutability & Alias Violation",
+      "cases_tested": 10,
+      "initial_defects_caught": 10,
+      "witnesses_emitted": 0,
+      "patches_emitted": 10,
+      "repaired_in_1_turn": 10,
+      "repaired_mask_valid": 10,
+      "repair_rate_pct": 100.0000
+    },
+    {
+      "family": "qwen",
+      "display_name": "Qwen",
+      "default_model": "qwen-coder-plus",
+      "api_key_env": "DASHSCOPE_API_KEY",
+      "api_key_configured": false,
+      "defect_profile": "E3001/E3006 Q8/Reduce/Own-Leak Defect",
+      "cases_tested": 10,
+      "initial_defects_caught": 10,
+      "witnesses_emitted": 7,
+      "patches_emitted": 10,
+      "repaired_in_1_turn": 10,
+      "repaired_mask_valid": 10,
+      "repair_rate_pct": 100.0000
+    }
+  ],
+  "live_api_trials": []
+}
