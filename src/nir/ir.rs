@@ -11,7 +11,7 @@ use std::fmt;
 use crate::ir::ReflexCell;
 use crate::nir::codec::encode_canonical_payload;
 use crate::nir::hash::{blake3_256, digest_to_hex};
-use crate::sys::ast::{CmpOp, ReduceKind, ScalarType};
+use crate::sys::ast::{CmpOp, ContractClause, ReduceKind, ScalarType};
 
 /// Origin dialect of a lowered `NirModule`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -72,6 +72,8 @@ pub enum NirType {
     RoSlice(ScalarType),
     /// Exclusive mutable linear slice capability (`mut<T>`).
     MutSlice(ScalarType),
+    /// Linear move-only heap buffer capability (`own<T>`).
+    Own(ScalarType),
     /// Immutable columnar SoA table capability (`soa_ro<Schema>`).
     SoaRo(String),
     /// Exclusive mutable columnar SoA table capability (`soa_mut<Schema>`).
@@ -98,6 +100,7 @@ impl NirType {
             Self::Scalar(s) => s.name().to_string(),
             Self::RoSlice(s) => format!("ro<{}>", s.name()),
             Self::MutSlice(s) => format!("mut<{}>", s.name()),
+            Self::Own(s) => format!("own<{}>", s.name()),
             Self::SoaRo(name) => format!("soa_ro<{name}>"),
             Self::SoaMut(name) => format!("soa_mut<{name}>"),
             Self::Res(ok, err) => format!("res<{}, {}>", ok.name(), err.name()),
@@ -112,7 +115,7 @@ impl NirType {
 
     pub fn slice_elem(&self) -> Option<ScalarType> {
         match self {
-            Self::RoSlice(t) | Self::MutSlice(t) => Some(*t),
+            Self::RoSlice(t) | Self::MutSlice(t) | Self::Own(t) => Some(*t),
             _ => None,
         }
     }
@@ -444,6 +447,20 @@ pub enum NirInst {
     SeqBufPush { slot: SlotId, elem: NirOperand },
     /// Finalize a reflex generator sequence buffer into `vec<f64>` or `seq<f64>`.
     SeqBufFinish { dst: ValueId, slot: SlotId },
+    /// Function precondition contract (`requires`).
+    Requires(ContractClause),
+    /// Function postcondition contract (`ensures`).
+    Ensures(ContractClause),
+    /// Linear move-only heap allocation (`own_alloc`).
+    OwnAlloc { dst: ValueId, count: NirOperand },
+    /// Non-aliasing read-only borrow of a live `own<T>` (`own_ro`).
+    OwnRo { dst: ValueId, owner: ValueId },
+    /// Non-aliasing exclusive mutable borrow of a live `own<T>` (`own_mut`).
+    OwnMut { dst: ValueId, owner: ValueId },
+    /// Linear ownership move transfer (`own_move`).
+    OwnMove { dst: ValueId, src: ValueId },
+    /// Linear heap deallocation consuming an `own<T>` (`own_free`).
+    OwnFree { owner: ValueId },
 }
 
 impl NirInst {
@@ -463,6 +480,10 @@ impl NirInst {
             | Self::Cast { dst, .. }
             | Self::SliceLoad { dst, .. }
             | Self::ArenaAlloc { dst, .. }
+            | Self::OwnAlloc { dst, .. }
+            | Self::OwnRo { dst, .. }
+            | Self::OwnMut { dst, .. }
+            | Self::OwnMove { dst, .. }
             | Self::ColRo { dst, .. }
             | Self::ColMut { dst, .. }
             | Self::ResOk { dst, .. }
@@ -482,6 +503,9 @@ impl NirInst {
             | Self::Prefetch { .. }
             | Self::GuardLe { .. }
             | Self::GuardPow2 { .. }
+            | Self::Requires(_)
+            | Self::Ensures(_)
+            | Self::OwnFree { .. }
             | Self::SeqBufNew { .. }
             | Self::SeqBufPush { .. } => Vec::new(),
         }
@@ -835,9 +859,21 @@ impl NirModule {
                             check_op(value, "slice_store.value")?;
                         }
                         NirInst::GuardPow2 { op } => check_op(op, "guard_pow2")?,
+                        NirInst::Requires(_) | NirInst::Ensures(_) => {}
                         NirInst::ArenaAlloc { arena, count, .. } => {
                             check_val(*arena, "arena_alloc")?;
                             check_op(count, "arena_alloc.count")?;
+                        }
+                        NirInst::OwnAlloc { count, .. } => {
+                            check_op(count, "own_alloc.count")?;
+                        }
+                        NirInst::OwnRo { owner, .. }
+                        | NirInst::OwnMut { owner, .. }
+                        | NirInst::OwnFree { owner } => {
+                            check_val(*owner, "own")?;
+                        }
+                        NirInst::OwnMove { src, .. } => {
+                            check_val(*src, "own_move")?;
                         }
                         NirInst::SplitMut { src, mid, .. } => {
                             check_val(*src, "split_mut")?;
@@ -1236,6 +1272,12 @@ fn format_inst(out: &mut String, func: &NirFunction, inst: &NirInst) {
         NirInst::GuardPow2 { op } => {
             out.push_str(&format!("guard_pow2 {}", op.format_short()));
         }
+        NirInst::Requires(clause) => {
+            out.push_str(&format!("requires {clause}"));
+        }
+        NirInst::Ensures(clause) => {
+            out.push_str(&format!("ensures {clause}"));
+        }
         NirInst::ArenaAlloc { dst, arena, count } => {
             out.push_str(&format!(
                 "%v{}: {} = arena_alloc %v{}, {}",
@@ -1244,6 +1286,41 @@ fn format_inst(out: &mut String, func: &NirFunction, inst: &NirInst) {
                 arena.0,
                 count.format_short()
             ));
+        }
+        NirInst::OwnAlloc { dst, count } => {
+            out.push_str(&format!(
+                "%v{}: {} = own_alloc {}",
+                dst.0,
+                ty_of(*dst),
+                count.format_short()
+            ));
+        }
+        NirInst::OwnRo { dst, owner } => {
+            out.push_str(&format!(
+                "%v{}: {} = own_ro %v{}",
+                dst.0,
+                ty_of(*dst),
+                owner.0
+            ));
+        }
+        NirInst::OwnMut { dst, owner } => {
+            out.push_str(&format!(
+                "%v{}: {} = own_mut %v{}",
+                dst.0,
+                ty_of(*dst),
+                owner.0
+            ));
+        }
+        NirInst::OwnMove { dst, src } => {
+            out.push_str(&format!(
+                "%v{}: {} = own_move %v{}",
+                dst.0,
+                ty_of(*dst),
+                src.0
+            ));
+        }
+        NirInst::OwnFree { owner } => {
+            out.push_str(&format!("own_free %v{}", owner.0));
         }
         NirInst::SplitMut {
             src,

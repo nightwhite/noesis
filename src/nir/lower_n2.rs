@@ -70,6 +70,7 @@ pub(crate) fn lower_sys_type(ty: &SysType) -> NirType {
         SysType::Scalar(s) => NirType::Scalar(*s),
         SysType::RoSlice(s) => NirType::RoSlice(*s),
         SysType::MutSlice(s) => NirType::MutSlice(*s),
+        SysType::Own(s) => NirType::Own(*s),
         SysType::SoaRo(name) => NirType::SoaRo(name.clone()),
         SysType::SoaMut(name) => NirType::SoaMut(name.clone()),
         SysType::Res(ok, err) => NirType::Res(*ok, *err),
@@ -373,6 +374,12 @@ impl<'a> N2FnBuilder<'a> {
 
     fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
         match stmt {
+            Stmt::Requires(clause) => {
+                self.emit(NirInst::Requires(clause.clone()));
+            }
+            Stmt::Ensures(clause) => {
+                self.emit(NirInst::Ensures(clause.clone()));
+            }
             Stmt::GuardLe { lhs, rhs } => {
                 let a = self.lower_operand_scalar(lhs, ScalarType::Usize)?;
                 let b = self.lower_operand_scalar(rhs, ScalarType::Usize)?;
@@ -399,6 +406,58 @@ impl<'a> N2FnBuilder<'a> {
                 });
                 self.bindings
                     .insert(*dst_reg, RegBinding::Value(dst, dst_ty));
+            }
+            Stmt::OwnAlloc {
+                dst_reg,
+                elem_ty,
+                count,
+            } => {
+                let cnt = self.lower_operand_scalar(count, ScalarType::Usize)?;
+                let dst_ty = NirType::Own(*elem_ty);
+                let dst = self.alloc_value(dst_ty.clone());
+                self.emit(NirInst::OwnAlloc { dst, count: cnt });
+                self.bindings
+                    .insert(*dst_reg, RegBinding::Value(dst, dst_ty));
+            }
+            Stmt::OwnRo {
+                dst_reg,
+                elem_ty,
+                owner_reg,
+            } => {
+                let (owner, _) = self.resolve_reg_value(*owner_reg)?;
+                let dst_ty = NirType::RoSlice(*elem_ty);
+                let dst = self.alloc_value(dst_ty.clone());
+                self.emit(NirInst::OwnRo { dst, owner });
+                self.bindings
+                    .insert(*dst_reg, RegBinding::Value(dst, dst_ty));
+            }
+            Stmt::OwnMut {
+                dst_reg,
+                elem_ty,
+                owner_reg,
+            } => {
+                let (owner, _) = self.resolve_reg_value(*owner_reg)?;
+                let dst_ty = NirType::MutSlice(*elem_ty);
+                let dst = self.alloc_value(dst_ty.clone());
+                self.emit(NirInst::OwnMut { dst, owner });
+                self.bindings
+                    .insert(*dst_reg, RegBinding::Value(dst, dst_ty));
+            }
+            Stmt::OwnMove {
+                dst_reg,
+                elem_ty,
+                src_reg,
+            } => {
+                let (src, _) = self.resolve_reg_value(*src_reg)?;
+                let dst_ty = NirType::Own(*elem_ty);
+                let dst = self.alloc_value(dst_ty.clone());
+                self.emit(NirInst::OwnMove { dst, src });
+                self.bindings
+                    .insert(*dst_reg, RegBinding::Value(dst, dst_ty));
+            }
+            Stmt::OwnFree { owner_reg } => {
+                let (owner, _) = self.resolve_reg_value(*owner_reg)?;
+                self.emit(NirInst::OwnFree { owner });
             }
             Stmt::SplitMut {
                 src_reg,
@@ -514,6 +573,32 @@ impl<'a> N2FnBuilder<'a> {
                 });
                 self.bindings
                     .insert(*dst_reg, RegBinding::Value(ok_val, ok_ty));
+            }
+            Stmt::CallVoid { callee, args } => {
+                let (callee_params, _) = *self.fn_sigs.get(callee.as_str()).ok_or_else(|| {
+                    format!(
+                        "!N2 lowering error in `{}`: call to undefined function `{callee}`",
+                        self.name
+                    )
+                })?;
+                if args.len() != callee_params.len() {
+                    return Err(format!(
+                        "!N2 lowering error in `{}`: call `{callee}` arity mismatch (got {}, expected {})",
+                        self.name,
+                        args.len(),
+                        callee_params.len()
+                    ));
+                }
+                let mut nir_args = Vec::with_capacity(args.len());
+                for (arg, param) in args.iter().zip(callee_params.iter()) {
+                    let p_ty = lower_sys_type(&param.ty);
+                    nir_args.push(self.lower_operand_typed(arg, &p_ty)?);
+                }
+                self.emit(NirInst::Call {
+                    dst: None,
+                    callee: callee.clone(),
+                    args: nir_args,
+                });
             }
             Stmt::Let { reg, ty, rhs } => {
                 let dst_ty = lower_sys_type(ty);

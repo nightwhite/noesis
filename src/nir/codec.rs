@@ -25,7 +25,7 @@ use crate::nir::ir::{
     NirLoopKind, NirModule, NirOperand, NirParam, NirSchema, NirSchemaField, NirSlot,
     NirTerminator, NirType, NirUnaryOp, SlotId, ValueId,
 };
-use crate::sys::ast::{CmpOp, ReduceKind, ScalarType};
+use crate::sys::ast::{CmpOp, ContractClause, ContractCmp, ContractExpr, ReduceKind, ScalarType};
 
 /// 4-byte magic header identifying unified `.noeb` v2 binary capsules.
 pub const NOEB_V2_MAGIC: &[u8; 4] = b"NOE\x02";
@@ -542,6 +542,7 @@ fn encode_nir_type(buf: &mut Vec<u8>, ty: &NirType, strings: &StringInterner) {
         NirType::Scalar(s) => buf.push(encode_scalar_type(*s)),
         NirType::RoSlice(s) => buf.push(0x10 | encode_scalar_type(*s)),
         NirType::MutSlice(s) => buf.push(0x20 | encode_scalar_type(*s)),
+        NirType::Own(s) => buf.push(0x40 | encode_scalar_type(*s)),
         NirType::SoaRo(name) => {
             buf.push(0x30);
             write_uleb128_u32(buf, strings.idx(name));
@@ -570,6 +571,7 @@ fn decode_nir_type(r: &mut Reader<'_>, strings: &[String]) -> Result<NirType, No
         0x00..=0x0B => Ok(NirType::Scalar(decode_scalar_type(tag)?)),
         0x10..=0x1B => Ok(NirType::RoSlice(decode_scalar_type(tag & 0x0F)?)),
         0x20..=0x2B => Ok(NirType::MutSlice(decode_scalar_type(tag & 0x0F)?)),
+        0x40..=0x4B => Ok(NirType::Own(decode_scalar_type(tag & 0x0F)?)),
         0x30 => Ok(NirType::SoaRo(resolve_str(strings, r.read_uleb128_u32()?)?)),
         0x31 => Ok(NirType::SoaMut(resolve_str(
             strings,
@@ -1071,6 +1073,104 @@ fn encode_inst(buf: &mut Vec<u8>, inst: &NirInst, strings: &StringInterner, next
             write_op_with_dst(buf, 0x22, *dst, next_val);
             write_uleb128_u32(buf, slot.0);
         }
+        NirInst::Requires(clause) => {
+            buf.push(0x23);
+            encode_contract_clause(buf, clause);
+        }
+        NirInst::Ensures(clause) => {
+            buf.push(0x24);
+            encode_contract_clause(buf, clause);
+        }
+        NirInst::OwnAlloc { dst, count } => {
+            write_op_with_dst(buf, 0x25, *dst, next_val);
+            encode_operand(buf, *count);
+        }
+        NirInst::OwnRo { dst, owner } => {
+            write_op_with_dst(buf, 0x26, *dst, next_val);
+            write_uleb128_u32(buf, owner.0);
+        }
+        NirInst::OwnMut { dst, owner } => {
+            write_op_with_dst(buf, 0x27, *dst, next_val);
+            write_uleb128_u32(buf, owner.0);
+        }
+        NirInst::OwnMove { dst, src } => {
+            write_op_with_dst(buf, 0x28, *dst, next_val);
+            write_uleb128_u32(buf, src.0);
+        }
+        NirInst::OwnFree { owner } => {
+            buf.push(0x29);
+            write_uleb128_u32(buf, owner.0);
+        }
+    }
+}
+
+fn encode_contract_expr(buf: &mut Vec<u8>, expr: &ContractExpr) {
+    match expr {
+        ContractExpr::Param(r) => {
+            buf.push(0);
+            write_uleb128_u32(buf, *r);
+        }
+        ContractExpr::IntLit(v) => {
+            buf.push(1);
+            write_uleb128_u64(buf, *v);
+        }
+        ContractExpr::Len(r) => {
+            buf.push(2);
+            write_uleb128_u32(buf, *r);
+        }
+        ContractExpr::RetVal => buf.push(3),
+        ContractExpr::RetLen => buf.push(4),
+    }
+}
+
+fn decode_contract_expr(r: &mut Reader<'_>) -> Result<ContractExpr, NoebV2Error> {
+    match r.read_u8()? {
+        0 => Ok(ContractExpr::Param(r.read_uleb128_u32()?)),
+        1 => Ok(ContractExpr::IntLit(r.read_uleb128_u64()?)),
+        2 => Ok(ContractExpr::Len(r.read_uleb128_u32()?)),
+        3 => Ok(ContractExpr::RetVal),
+        4 => Ok(ContractExpr::RetLen),
+        other => Err(NoebV2Error(format!("unknown contract expr tag {other}"))),
+    }
+}
+
+fn encode_contract_clause(buf: &mut Vec<u8>, clause: &ContractClause) {
+    match clause {
+        ContractClause::Cmp { op, lhs, rhs } => {
+            let op_byte = match op {
+                ContractCmp::Le => 0,
+                ContractCmp::Lt => 1,
+                ContractCmp::Ge => 2,
+                ContractCmp::Gt => 3,
+                ContractCmp::Eq => 4,
+            };
+            buf.push(op_byte);
+            encode_contract_expr(buf, lhs);
+            encode_contract_expr(buf, rhs);
+        }
+        ContractClause::Pow2(expr) => {
+            buf.push(5);
+            encode_contract_expr(buf, expr);
+        }
+    }
+}
+
+fn decode_contract_clause(r: &mut Reader<'_>) -> Result<ContractClause, NoebV2Error> {
+    match r.read_u8()? {
+        op_byte @ 0..=4 => {
+            let op = match op_byte {
+                0 => ContractCmp::Le,
+                1 => ContractCmp::Lt,
+                2 => ContractCmp::Ge,
+                3 => ContractCmp::Gt,
+                _ => ContractCmp::Eq,
+            };
+            let lhs = decode_contract_expr(r)?;
+            let rhs = decode_contract_expr(r)?;
+            Ok(ContractClause::Cmp { op, lhs, rhs })
+        }
+        5 => Ok(ContractClause::Pow2(decode_contract_expr(r)?)),
+        other => Err(NoebV2Error(format!("unknown contract clause tag {other}"))),
     }
 }
 
@@ -1312,6 +1412,27 @@ fn decode_inst(
         0x22 => Ok(NirInst::SeqBufFinish {
             dst: read_dst(r, implicit, next_val)?,
             slot: SlotId(r.read_uleb128_u32()?),
+        }),
+        0x23 if !implicit => Ok(NirInst::Requires(decode_contract_clause(r)?)),
+        0x24 if !implicit => Ok(NirInst::Ensures(decode_contract_clause(r)?)),
+        0x25 => Ok(NirInst::OwnAlloc {
+            dst: read_dst(r, implicit, next_val)?,
+            count: decode_operand(r)?,
+        }),
+        0x26 => Ok(NirInst::OwnRo {
+            dst: read_dst(r, implicit, next_val)?,
+            owner: ValueId(r.read_uleb128_u32()?),
+        }),
+        0x27 => Ok(NirInst::OwnMut {
+            dst: read_dst(r, implicit, next_val)?,
+            owner: ValueId(r.read_uleb128_u32()?),
+        }),
+        0x28 => Ok(NirInst::OwnMove {
+            dst: read_dst(r, implicit, next_val)?,
+            src: ValueId(r.read_uleb128_u32()?),
+        }),
+        0x29 if !implicit => Ok(NirInst::OwnFree {
+            owner: ValueId(r.read_uleb128_u32()?),
         }),
         _ => Err(NoebV2Error(format!("unknown NIR opcode 0x{raw:02x}"))),
     }

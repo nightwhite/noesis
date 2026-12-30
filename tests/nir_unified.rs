@@ -1010,3 +1010,37 @@ end
     let rt = decode_noeb_v2(&encode_noeb_v2(&nir_ctrl)).unwrap();
     assert_eq!(nir_ctrl, rt);
 }
+
+#[test]
+fn lower_n2_own_and_contracts_lossless_noeb_v2_roundtrip() {
+    let src = "\
+!N2
+fn checked_get (%0:ro<f32> %1:usize) -> f32
+  requires < %1 len(%0)
+  %2:f32 = ld %0 %1
+  ret %2
+end
+
+fn make_and_sum (%0:usize) -> f32
+  guard <= 1 %0
+  own_alloc %1:own<f32> %0
+  own_mut %2:mut<f32> %1
+  st %2 0 42.5
+  own_move %3:own<f32> %1
+  own_ro %4:ro<f32> %3
+  %5:f32 = call checked_get %4 0
+  own_free %3
+  ret %5
+end
+";
+    let sys_mod = parse_sys_noe(src).unwrap();
+    let cert = verify_sys_module(&sys_mod).unwrap();
+    assert!(cert.total_eliminated_bounds_checks() >= 2);
+
+    let nir = lower_n2_module(&sys_mod).unwrap();
+    nir.validate().unwrap();
+    let bytes = encode_noeb_v2(&nir);
+    let rt = decode_noeb_v2(&bytes).unwrap();
+    assert_eq!(nir, rt);
+    assert_eq!(nir.structural_hash(), rt.structural_hash());
+}
