@@ -811,6 +811,7 @@ end
 
     // Prover ALSO directly rejects `break_loop` inside `reduce_*` even when nested in `for_range`!
     let ast_bad_reduce = SysModule {
+        schemas: vec![],
         cells: vec![],
         functions: vec![Function {
             name: "direct_reduce_break".to_string(),
@@ -827,7 +828,7 @@ end
                     parallel: false,
                     body: vec![Stmt::Let {
                         reg: 2,
-                        ty: ScalarType::U64,
+                        ty: SysType::Scalar(ScalarType::U64),
                         rhs: Rhs::Reduce {
                             kind: ReduceKind::Add,
                             acc_type: ScalarType::U64,

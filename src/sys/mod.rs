@@ -12,8 +12,8 @@ pub mod parser;
 pub mod prover;
 
 pub use ast::{
-    BinAluOp, CmpOp, Function, Operand, Param, ReduceKind, Rhs, ScalarType, Stmt, SysModule,
-    SysType, UnaryAluOp,
+    BinAluOp, CmpOp, Function, Operand, Param, ReduceKind, Rhs, ScalarType, SchemaDef, SchemaField,
+    Stmt, SysModule, SysType, UnaryAluOp,
 };
 pub use codegen::{compile_shared_lib, emit_native_sources, NativeBuildArtifacts};
 pub use diag::{check_source_report, escape_json_str, CheckReport, Diagnostic};

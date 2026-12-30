@@ -7,8 +7,8 @@
 use crate::base85;
 use crate::ir::ReflexCell;
 use crate::sys::ast::{
-    BinAluOp, CmpOp, Function, Operand, Param, ReduceKind, Rhs, ScalarType, Stmt, SysModule,
-    SysType, UnaryAluOp,
+    is_valid_ident, BinAluOp, CmpOp, Function, Operand, Param, ReduceKind, Rhs, ScalarType,
+    SchemaDef, SchemaField, Stmt, SysModule, SysType, UnaryAluOp,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +29,42 @@ impl std::fmt::Display for SysParseError {
 
 impl std::error::Error for SysParseError {}
 
+/// Splits an `!N2` source line on ASCII whitespace while keeping bracketed generic type
+/// expressions (such as `res<u64, u32>`, `soa_ro<Tick>`, `ro<f32>`) as single tokens.
+/// Standalone comparison operators like `<=` in `guard <= %a %b` remain separate tokens.
+fn tokenize_line(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut angle_depth = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() && angle_depth == 0 {
+                break;
+            }
+            if b == b'<'
+                && i > start
+                && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+            {
+                angle_depth += 1;
+            } else if b == b'>' && angle_depth > 0 {
+                angle_depth -= 1;
+            }
+            i += 1;
+        }
+        out.push(&line[start..i]);
+    }
+    out
+}
+
 pub fn parse_sys_noe(src: &str) -> Result<SysModule, SysParseError> {
     let mut lines: Vec<(usize, Vec<&str>)> = Vec::new();
     for (idx, raw) in src.lines().enumerate() {
@@ -44,7 +80,7 @@ pub fn parse_sys_noe(src: &str) -> Result<SysModule, SysParseError> {
         if clean.is_empty() {
             continue;
         }
-        lines.push((idx + 1, clean.split_whitespace().collect()));
+        lines.push((idx + 1, tokenize_line(clean)));
     }
 
     if lines.is_empty() || lines[0].1 != ["!N2"] {
@@ -55,6 +91,7 @@ pub fn parse_sys_noe(src: &str) -> Result<SysModule, SysParseError> {
     }
 
     let mut pos = 1usize;
+    let mut schemas = Vec::new();
     let mut cells = Vec::new();
     let mut functions = Vec::new();
 
@@ -70,13 +107,15 @@ pub fn parse_sys_noe(src: &str) -> Result<SysModule, SysParseError> {
             }
             cells.push(parse_reflex_cell(line_no, cell_spec, &cells)?);
             pos += 1;
+        } else if toks[0] == "schema" {
+            schemas.push(parse_schema(&lines, &mut pos, &schemas)?);
         } else if toks[0] == "fn" {
             functions.push(parse_function(&lines, &mut pos)?);
         } else {
             return Err(SysParseError {
                 line: line_no,
                 message: format!(
-                    "unexpected top-level token `{}` (expected `~...` or `fn`)",
+                    "unexpected top-level token `{}` (expected `~...`, `schema`, or `fn`)",
                     toks[0]
                 ),
             });
@@ -90,7 +129,105 @@ pub fn parse_sys_noe(src: &str) -> Result<SysModule, SysParseError> {
         });
     }
 
-    Ok(SysModule { cells, functions })
+    Ok(SysModule {
+        schemas,
+        cells,
+        functions,
+    })
+}
+
+fn parse_schema(
+    lines: &[(usize, Vec<&str>)],
+    pos: &mut usize,
+    existing: &[SchemaDef],
+) -> Result<SchemaDef, SysParseError> {
+    let (line_no, ref toks) = lines[*pos];
+    if toks.len() != 2 {
+        return Err(SysParseError {
+            line: line_no,
+            message: "syntax: `schema <Name>` followed by `<field>:<ScalarType>` lines and `end`"
+                .to_string(),
+        });
+    }
+    let name = toks[1].to_string();
+    if !is_valid_ident(&name)
+        || ScalarType::parse(&name).is_some()
+        || matches!(name.as_str(), "void" | "arena" | "end" | "fn" | "schema")
+    {
+        return Err(SysParseError {
+            line: line_no,
+            message: format!("invalid schema identifier `{name}`"),
+        });
+    }
+    if existing.iter().any(|s| s.name == name) {
+        return Err(SysParseError {
+            line: line_no,
+            message: format!("duplicate schema definition `{name}`"),
+        });
+    }
+    *pos += 1;
+
+    let mut fields: Vec<SchemaField> = Vec::new();
+    while *pos < lines.len() {
+        let (f_line, ref f_toks) = lines[*pos];
+        if f_toks[0] == "end" {
+            if f_toks.len() != 1 {
+                return Err(SysParseError {
+                    line: f_line,
+                    message: "`end` takes no operands".to_string(),
+                });
+            }
+            *pos += 1;
+            if fields.is_empty() {
+                return Err(SysParseError {
+                    line: line_no,
+                    message: format!("schema `{name}` must declare at least one field"),
+                });
+            }
+            return Ok(SchemaDef { name, fields });
+        }
+        if f_toks.len() != 1 {
+            return Err(SysParseError {
+                line: f_line,
+                message: format!(
+                    "schema `{name}` field must have form `<field>:<ScalarType>` (1 field per line)"
+                ),
+            });
+        }
+        let (fname, ty_part) = f_toks[0].split_once(':').ok_or_else(|| SysParseError {
+            line: f_line,
+            message: format!(
+                "schema `{name}` field `{}` must have form `<field>:<ScalarType>`",
+                f_toks[0]
+            ),
+        })?;
+        if !is_valid_ident(fname) {
+            return Err(SysParseError {
+                line: f_line,
+                message: format!("invalid field identifier `{fname}` in schema `{name}`"),
+            });
+        }
+        if fields.iter().any(|f| f.name == fname) {
+            return Err(SysParseError {
+                line: f_line,
+                message: format!("duplicate field `{fname}` in schema `{name}`"),
+            });
+        }
+        let ty = ScalarType::parse(ty_part).ok_or_else(|| SysParseError {
+            line: f_line,
+            message: format!("unknown scalar field type `{ty_part}` in schema `{name}.{fname}`"),
+        })?;
+        fields.push(SchemaField {
+            name: fname.to_string(),
+            ty,
+        });
+        *pos += 1;
+    }
+
+    Err(SysParseError {
+        line: line_no,
+        message: format!("unclosed schema `{name}` (missing `end`)"),
+    })
 }
 
 fn parse_reflex_cell(
@@ -342,6 +479,110 @@ fn parse_block<'a>(
                 });
                 *pos += 1;
             }
+            "col_ro" => {
+                // `col_ro %dst:ro<T> %tbl <field_name>`
+                if toks.len() != 4 {
+                    return Err(SysParseError {
+                        line: line_no,
+                        message: "syntax: `col_ro %dst:ro<T> %tbl <field_name>`".to_string(),
+                    });
+                }
+                let (reg_part, ty_part) = toks[1].split_once(':').ok_or_else(|| SysParseError {
+                    line: line_no,
+                    message: format!("`col_ro` target `{}` must declare `%<id>:ro<T>`", toks[1]),
+                })?;
+                let dst_reg = parse_reg_id(line_no, reg_part)?;
+                let elem_ty = match SysType::parse(ty_part) {
+                    Some(SysType::RoSlice(t)) => t,
+                    _ => {
+                        return Err(SysParseError {
+                            line: line_no,
+                            message: format!("`col_ro` target type `{ty_part}` must be `ro<T>`"),
+                        });
+                    }
+                };
+                let table_reg = parse_reg_id(line_no, toks[2])?;
+                let field = toks[3];
+                if !is_valid_ident(field) {
+                    return Err(SysParseError {
+                        line: line_no,
+                        message: format!("invalid field name `{field}` in `col_ro`"),
+                    });
+                }
+                stmts.push(Stmt::ColRo {
+                    dst_reg,
+                    elem_ty,
+                    table_reg,
+                    field: field.to_string(),
+                });
+                *pos += 1;
+            }
+            "col_mut" => {
+                // `col_mut %dst:mut<T> %tbl <field_name>`
+                if toks.len() != 4 {
+                    return Err(SysParseError {
+                        line: line_no,
+                        message: "syntax: `col_mut %dst:mut<T> %tbl <field_name>`".to_string(),
+                    });
+                }
+                let (reg_part, ty_part) = toks[1].split_once(':').ok_or_else(|| SysParseError {
+                    line: line_no,
+                    message: format!("`col_mut` target `{}` must declare `%<id>:mut<T>`", toks[1]),
+                })?;
+                let dst_reg = parse_reg_id(line_no, reg_part)?;
+                let elem_ty = match SysType::parse(ty_part) {
+                    Some(SysType::MutSlice(t)) => t,
+                    _ => {
+                        return Err(SysParseError {
+                            line: line_no,
+                            message: format!("`col_mut` target type `{ty_part}` must be `mut<T>`"),
+                        });
+                    }
+                };
+                let table_reg = parse_reg_id(line_no, toks[2])?;
+                let field = toks[3];
+                if !is_valid_ident(field) {
+                    return Err(SysParseError {
+                        line: line_no,
+                        message: format!("invalid field name `{field}` in `col_mut`"),
+                    });
+                }
+                stmts.push(Stmt::ColMut {
+                    dst_reg,
+                    elem_ty,
+                    table_reg,
+                    field: field.to_string(),
+                });
+                *pos += 1;
+            }
+            "try_ret" => {
+                // `try_ret %dst:T %r`
+                if toks.len() != 3 {
+                    return Err(SysParseError {
+                        line: line_no,
+                        message: "syntax: `try_ret %dst:T %r`".to_string(),
+                    });
+                }
+                let (reg_part, ty_part) = toks[1].split_once(':').ok_or_else(|| SysParseError {
+                    line: line_no,
+                    message: format!(
+                        "`try_ret` target `{}` must declare `%<id>:<ScalarType>`",
+                        toks[1]
+                    ),
+                })?;
+                let dst_reg = parse_reg_id(line_no, reg_part)?;
+                let dst_ty = ScalarType::parse(ty_part).ok_or_else(|| SysParseError {
+                    line: line_no,
+                    message: format!("unknown scalar type `{ty_part}` in `try_ret`"),
+                })?;
+                let res_reg = parse_reg_id(line_no, toks[2])?;
+                stmts.push(Stmt::TryRet {
+                    dst_reg,
+                    dst_ty,
+                    res_reg,
+                });
+                *pos += 1;
+            }
             "st" => {
                 // `st %mut_slice <idx> <val>`
                 if toks.len() != 4 {
@@ -386,10 +627,12 @@ fn parse_block<'a>(
                     message: format!("`var` target `{}` must declare `%<id>:<type>`", toks[1]),
                 })?;
                 let reg = parse_reg_id(line_no, reg_part)?;
-                let ty = ScalarType::parse(ty_part).ok_or_else(|| SysParseError {
-                    line: line_no,
-                    message: format!("unknown scalar type `{ty_part}` in `var`"),
-                })?;
+                let ty = SysType::parse(ty_part)
+                    .filter(SysType::is_value_type)
+                    .ok_or_else(|| SysParseError {
+                        line: line_no,
+                        message: format!("unknown value type `{ty_part}` in `var`"),
+                    })?;
                 let init = parse_operand(line_no, toks[3])?;
                 stmts.push(Stmt::Var { reg, ty, init });
                 *pos += 1;
@@ -524,10 +767,12 @@ fn parse_block<'a>(
                     ),
                 })?;
                 let reg = parse_reg_id(line_no, reg_part)?;
-                let ty = ScalarType::parse(ty_part).ok_or_else(|| SysParseError {
-                    line: line_no,
-                    message: format!("unknown scalar type `{ty_part}` in SSA binding"),
-                })?;
+                let ty = SysType::parse(ty_part)
+                    .filter(SysType::is_value_type)
+                    .ok_or_else(|| SysParseError {
+                        line: line_no,
+                        message: format!("unknown value type `{ty_part}` in SSA binding"),
+                    })?;
                 if toks.len() < 3 || toks[1] != "=" {
                     return Err(SysParseError {
                         line: line_no,
@@ -537,6 +782,15 @@ fn parse_block<'a>(
                 let op_toks = &toks[2..];
                 if let Some(reduce_kind) = parse_reduce_kind(op_toks[0]) {
                     // `%dst:T = reduce_add <init> <count> %idx_reg`
+                    let SysType::Scalar(acc_type) = ty else {
+                        return Err(SysParseError {
+                            line: line_no,
+                            message: format!(
+                                "`{}` requires a numeric scalar accumulator type, got `{ty_part}`",
+                                op_toks[0]
+                            ),
+                        });
+                    };
                     if op_toks.len() != 4 {
                         return Err(SysParseError {
                             line: line_no,
@@ -553,10 +807,10 @@ fn parse_block<'a>(
                     let (body, yield_op) = parse_reduce_body(lines, pos, line_no)?;
                     stmts.push(Stmt::Let {
                         reg,
-                        ty,
+                        ty: SysType::Scalar(acc_type),
                         rhs: Rhs::Reduce {
                             kind: reduce_kind,
-                            acc_type: ty,
+                            acc_type,
                             init,
                             count,
                             idx_reg,
@@ -603,6 +857,8 @@ fn contains_side_effects(stmts: &[Stmt]) -> bool {
         | Stmt::GuardPow2 { .. }
         | Stmt::ArenaAlloc { .. }
         | Stmt::SplitMut { .. }
+        | Stmt::ColMut { .. }
+        | Stmt::TryRet { .. }
         | Stmt::Break
         | Stmt::Continue => true,
         Stmt::ForRange { body, .. } | Stmt::WhileLt { body, .. } => contains_side_effects(body),
@@ -637,7 +893,7 @@ fn parse_reduce_body(
     if contains_side_effects(&body) {
         return Err(SysParseError {
             line: open_line,
-            message: "associative `reduce_*` body must be side-effect-free (`st`, `ret`, `guard`, `guard_pow2`, `arena_alloc`, `split_mut`, `break_loop`, `continue_loop` forbidden)"
+            message: "associative `reduce_*` body must be side-effect-free (`st`, `ret`, `guard`, `guard_pow2`, `arena_alloc`, `split_mut`, `col_mut`, `try_ret`, `break_loop`, `continue_loop` forbidden)"
                 .to_string(),
         });
     }
@@ -789,6 +1045,26 @@ fn parse_rhs(line_no: usize, toks: &[&str]) -> Result<Rhs, SysParseError> {
                 row: parse_operand(line_no, toks[2])?,
                 col: parse_operand(line_no, toks[3])?,
             })
+        }
+        "ok" => {
+            check_arity(1)?;
+            Ok(Rhs::Ok(parse_operand(line_no, toks[1])?))
+        }
+        "err" => {
+            check_arity(1)?;
+            Ok(Rhs::Err(parse_operand(line_no, toks[1])?))
+        }
+        "is_ok" => {
+            check_arity(1)?;
+            Ok(Rhs::IsOk(parse_reg_id(line_no, toks[1])?))
+        }
+        "unwrap_ok" => {
+            check_arity(1)?;
+            Ok(Rhs::UnwrapOk(parse_reg_id(line_no, toks[1])?))
+        }
+        "unwrap_err" => {
+            check_arity(1)?;
+            Ok(Rhs::UnwrapErr(parse_reg_id(line_no, toks[1])?))
         }
         "call" => {
             if toks.len() < 2 {

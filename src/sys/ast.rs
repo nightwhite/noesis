@@ -117,15 +117,60 @@ impl ScalarType {
             _ => "0",
         }
     }
+
+    pub fn zero_rust_literal(self) -> &'static str {
+        match self {
+            Self::F32 => "0.0_f32",
+            Self::F64 => "0.0_f64",
+            Self::Bool => "false",
+            _ => "0",
+        }
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Validates an `!N2` identifier (schema name, field name, or function name).
+pub fn is_valid_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Single column field in a top-level `schema` declaration (`<name>:<ScalarType>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaField {
+    pub name: String,
+    pub ty: ScalarType,
+}
+
+/// Top-level columnar data layout schema (`schema Name ... end`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaDef {
+    pub name: String,
+    pub fields: Vec<SchemaField>,
+}
+
+impl SchemaDef {
+    pub fn field(&self, name: &str) -> Option<&SchemaField> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SysType {
     Scalar(ScalarType),
     /// Immutable linear slice capability (`*const T, len`), guaranteed `noalias` against `MutSlice`.
     RoSlice(ScalarType),
     /// Exclusive mutable linear slice capability (`*mut T, len`), guaranteed `restrict` (`noalias`).
     MutSlice(ScalarType),
+    /// Immutable native columnar SoA table capability (`soa_ro<SchemaName>`).
+    SoaRo(String),
+    /// Exclusive mutable native columnar SoA table capability (`soa_mut<SchemaName>`).
+    SoaMut(String),
+    /// Zero-unwind algebraic Result value (`res<T, E>`), returned by value in registers.
+    Res(ScalarType, ScalarType),
     /// Linear bump-allocation memory region (`*mut u8, len` + function-local offset cursor).
     Arena,
     /// Void return type for side-effecting buffer kernels.
@@ -146,24 +191,58 @@ impl SysType {
         if let Some(inner) = s.strip_prefix("mut<").and_then(|x| x.strip_suffix('>')) {
             return ScalarType::parse(inner).map(Self::MutSlice);
         }
+        if let Some(inner) = s.strip_prefix("soa_ro<").and_then(|x| x.strip_suffix('>')) {
+            let name = inner.trim();
+            if is_valid_ident(name) {
+                return Some(Self::SoaRo(name.to_string()));
+            }
+            return None;
+        }
+        if let Some(inner) = s.strip_prefix("soa_mut<").and_then(|x| x.strip_suffix('>')) {
+            let name = inner.trim();
+            if is_valid_ident(name) {
+                return Some(Self::SoaMut(name.to_string()));
+            }
+            return None;
+        }
+        if let Some(inner) = s.strip_prefix("res<").and_then(|x| x.strip_suffix('>')) {
+            let (ok_s, err_s) = inner.split_once(',')?;
+            let ok_ty = ScalarType::parse(ok_s.trim())?;
+            let err_ty = ScalarType::parse(err_s.trim())?;
+            return Some(Self::Res(ok_ty, err_ty));
+        }
         ScalarType::parse(s).map(Self::Scalar)
     }
 
-    pub fn display_name(self) -> String {
+    pub fn display_name(&self) -> String {
         match self {
             Self::Scalar(s) => s.name().to_string(),
             Self::RoSlice(s) => format!("ro<{}>", s.name()),
             Self::MutSlice(s) => format!("mut<{}>", s.name()),
+            Self::SoaRo(name) => format!("soa_ro<{name}>"),
+            Self::SoaMut(name) => format!("soa_mut<{name}>"),
+            Self::Res(ok, err) => format!("res<{}, {}>", ok.name(), err.name()),
             Self::Arena => "arena".to_string(),
             Self::Void => "void".to_string(),
         }
     }
 
-    pub fn slice_elem(self) -> Option<ScalarType> {
+    pub fn slice_elem(&self) -> Option<ScalarType> {
         match self {
-            Self::RoSlice(t) | Self::MutSlice(t) => Some(t),
+            Self::RoSlice(t) | Self::MutSlice(t) => Some(*t),
             _ => None,
         }
+    }
+
+    pub fn is_value_type(&self) -> bool {
+        matches!(self, Self::Scalar(_) | Self::Res(_, _))
+    }
+
+    pub fn has_len(&self) -> bool {
+        matches!(
+            self,
+            Self::RoSlice(_) | Self::MutSlice(_) | Self::SoaRo(_) | Self::SoaMut(_)
+        )
     }
 }
 
@@ -239,7 +318,7 @@ pub enum ReduceKind {
 pub enum Rhs {
     /// Constant/register copy `const <op>`
     Const(Operand),
-    /// Slice length `len %slice` -> `usize`
+    /// Slice or SoA table length `len %slice_or_tbl` -> `usize`
     Len(u32),
     /// Overflow-checked `usize` product `mul_checked %a %b` (returns 0 or guards against overflow,
     /// establishing 2D affine proof `rows * cols <= cap`!).
@@ -266,6 +345,16 @@ pub enum Rhs {
         row: Operand,
         col: Operand,
     },
+    /// Construct successful `res<T, E>` value: `%r:res<T, E> = ok <val_op>`
+    Ok(Operand),
+    /// Construct error `res<T, E>` value: `%r:res<T, E> = err <err_op>`
+    Err(Operand),
+    /// Test whether a `res<T, E>` register holds `ok`: `%b:bool = is_ok %r`
+    IsOk(u32),
+    /// Extract the `ok` payload from a `res<T, E>` register: `%v:T = unwrap_ok %r`
+    UnwrapOk(u32),
+    /// Extract the `err` payload from a `res<T, E>` register: `%e:E = unwrap_err %r`
+    UnwrapErr(u32),
     /// Internal function call `call <fn_name> <args...>`
     Call { callee: String, args: Vec<Operand> },
     /// Associative SIMD data-parallel reduction:
@@ -307,13 +396,38 @@ pub enum Stmt {
         left_reg: u32,
         right_reg: u32,
     },
-    /// SSA immutable value binding `%reg:ScalarType = <Rhs>`
-    Let { reg: u32, ty: ScalarType, rhs: Rhs },
-    /// Explicit mutable stack binding `var %reg:ScalarType = <init_op>` (Rust `let mut` equivalent;
+    /// Zero-cost immutable column projection from `soa_ro<S>` or `soa_mut<S>`:
+    /// `col_ro %dst:ro<T> %tbl <field_name>`
+    ColRo {
+        dst_reg: u32,
+        elem_ty: ScalarType,
+        table_reg: u32,
+        field: String,
+    },
+    /// Zero-cost exclusive mutable column projection from `soa_mut<S>`:
+    /// `col_mut %dst:mut<T> %tbl <field_name>`
+    ColMut {
+        dst_reg: u32,
+        elem_ty: ScalarType,
+        table_reg: u32,
+        field: String,
+    },
+    /// Zero-unwind error propagation (Rust `?` operator):
+    /// `try_ret %dst:T %r`
+    /// Inside a function returning `res<_, E>`, immediately returns `err(r.err)` if `!r.is_ok`,
+    /// otherwise binds `%dst:T = r.ok`.
+    TryRet {
+        dst_reg: u32,
+        dst_ty: ScalarType,
+        res_reg: u32,
+    },
+    /// SSA immutable value binding `%reg:ValueType = <Rhs>` (`Scalar` or `Res`)
+    Let { reg: u32, ty: SysType, rhs: Rhs },
+    /// Explicit mutable stack binding `var %reg:ValueType = <init_op>` (Rust `let mut` equivalent;
     /// zero heap allocation, promoted to SSA phi registers by LLVM mem2reg).
     Var {
         reg: u32,
-        ty: ScalarType,
+        ty: SysType,
         init: Operand,
     },
     /// Mutate an explicit `var` stack slot `set %reg = <val_op>`
@@ -371,6 +485,7 @@ pub struct Function {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SysModule {
+    pub schemas: Vec<SchemaDef>,
     pub cells: Vec<ReflexCell>,
     pub functions: Vec<Function>,
 }

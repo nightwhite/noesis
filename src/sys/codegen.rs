@@ -10,8 +10,8 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::sys::ast::{
-    BinAluOp, CmpOp, Function, Operand, ReduceKind, Rhs, ScalarType, Stmt, SysModule, SysType,
-    UnaryAluOp,
+    BinAluOp, CmpOp, Function, Operand, ReduceKind, Rhs, ScalarType, SchemaDef, Stmt, SysModule,
+    SysType, UnaryAluOp,
 };
 use crate::sys::prover::verify_sys_module;
 
@@ -65,6 +65,8 @@ pub fn compile_shared_lib(
         "-march=native",
         "-fno-math-errno",
         "-fno-trapping-math",
+        "-fno-unwind-tables",
+        "-fno-asynchronous-unwind-tables",
         "-funroll-loops",
         "-fPIC",
         "-shared",
@@ -101,6 +103,90 @@ fn detect_c_compiler() -> Result<String, String> {
     Err("no native C/LLVM backend found on PATH (install `clang` or `gcc`)".to_string())
 }
 
+fn res_c_type_name(ok: ScalarType, err: ScalarType) -> String {
+    format!("noesis_res_{}_{}", ok.name(), err.name())
+}
+
+fn c_value_type(ty: &SysType) -> String {
+    match ty {
+        SysType::Scalar(s) => s.c_type().to_string(),
+        SysType::Res(ok, err) => res_c_type_name(*ok, *err),
+        _ => "void".to_string(),
+    }
+}
+
+fn push_unique_res(out: &mut Vec<(ScalarType, ScalarType)>, ok: ScalarType, err: ScalarType) {
+    if !out.contains(&(ok, err)) {
+        out.push((ok, err));
+    }
+}
+
+fn collect_res_from_sig(f: &Function, out: &mut Vec<(ScalarType, ScalarType)>) {
+    for p in &f.params {
+        if let SysType::Res(ok, err) = p.ty {
+            push_unique_res(out, ok, err);
+        }
+    }
+    if let SysType::Res(ok, err) = f.ret_type {
+        push_unique_res(out, ok, err);
+    }
+}
+
+fn collect_res_from_stmts(stmts: &[Stmt], out: &mut Vec<(ScalarType, ScalarType)>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { ty, rhs, .. } => {
+                if let SysType::Res(ok, err) = *ty {
+                    push_unique_res(out, ok, err);
+                }
+                if let Rhs::Reduce { body, .. } = rhs {
+                    collect_res_from_stmts(body, out);
+                }
+            }
+            Stmt::Var {
+                ty: SysType::Res(ok, err),
+                ..
+            } => {
+                push_unique_res(out, *ok, *err);
+            }
+            Stmt::ForRange { body, .. } | Stmt::WhileLt { body, .. } => {
+                collect_res_from_stmts(body, out);
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_res_from_stmts(then_body, out);
+                collect_res_from_stmts(else_body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn emit_c_res_typedefs(out: &mut String, res_types: &[(ScalarType, ScalarType)]) {
+    for &(ok, err) in res_types {
+        out.push_str(&format!(
+            "typedef struct {{ bool is_ok; {} ok; {} err; }} {};\n",
+            ok.c_type(),
+            err.c_type(),
+            res_c_type_name(ok, err)
+        ));
+    }
+    if !res_types.is_empty() {
+        out.push('\n');
+    }
+}
+
+fn build_schema_map(module: &SysModule) -> HashMap<&str, &SchemaDef> {
+    let mut map = HashMap::with_capacity(module.schemas.len());
+    for s in &module.schemas {
+        map.insert(s.name.as_str(), s);
+    }
+    map
+}
+
 fn emit_c_translation_unit(module: &SysModule, prefix: &str) -> String {
     let mut out = String::with_capacity(4096);
     out.push_str(
@@ -109,6 +195,14 @@ fn emit_c_translation_unit(module: &SysModule, prefix: &str) -> String {
     out.push_str(
         "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n#include <math.h>\n\n",
     );
+
+    let schemas = build_schema_map(module);
+    let mut res_types = Vec::new();
+    for f in &module.functions {
+        collect_res_from_sig(f, &mut res_types);
+        collect_res_from_stmts(&f.body, &mut res_types);
+    }
+    emit_c_res_typedefs(&mut out, &res_types);
 
     // Emit 64-byte cache-line aligned static Reflex Cells in `.rodata`
     for cell in &module.cells {
@@ -136,30 +230,46 @@ fn emit_c_translation_unit(module: &SysModule, prefix: &str) -> String {
 
     // Forward declarations so functions can call each other in any order
     for f in &module.functions {
-        out.push_str(&format!("{};\n", c_fn_prototype(f, prefix, true)));
+        out.push_str(&format!("{};\n", c_fn_prototype(f, &schemas, prefix, true)));
     }
     out.push('\n');
 
     for f in &module.functions {
-        emit_c_function(&mut out, f, &module.cells, &module.functions, prefix);
+        emit_c_function(
+            &mut out,
+            f,
+            &module.cells,
+            &schemas,
+            &module.functions,
+            prefix,
+        );
         out.push('\n');
     }
 
     out
 }
 
-fn c_fn_prototype(f: &Function, prefix: &str, with_restrict: bool) -> String {
-    let ret = match f.ret_type {
-        SysType::Scalar(s) => s.c_type(),
-        SysType::Void => "void",
-        _ => "void",
+fn c_fn_prototype(
+    f: &Function,
+    schemas: &HashMap<&str, &SchemaDef>,
+    prefix: &str,
+    with_restrict: bool,
+) -> String {
+    let ret = match &f.ret_type {
+        SysType::Scalar(s) => s.c_type().to_string(),
+        SysType::Res(ok, err) => res_c_type_name(*ok, *err),
+        SysType::Void => "void".to_string(),
+        _ => "void".to_string(),
     };
     let restrict_kw = if with_restrict { " __restrict" } else { "" };
     let mut args = Vec::new();
     for p in &f.params {
-        match p.ty {
+        match &p.ty {
             SysType::Scalar(s) => {
                 args.push(format!("{} r{}", s.c_type(), p.reg));
+            }
+            SysType::Res(ok, err) => {
+                args.push(format!("{} r{}", res_c_type_name(*ok, *err), p.reg));
             }
             SysType::RoSlice(s) => {
                 args.push(format!(
@@ -179,6 +289,32 @@ fn c_fn_prototype(f: &Function, prefix: &str, with_restrict: bool) -> String {
                     p.reg
                 ));
             }
+            SysType::SoaRo(sname) => {
+                let schema = schemas[sname.as_str()];
+                for fld in &schema.fields {
+                    args.push(format!(
+                        "const {} *{} r{}_{}_ptr",
+                        fld.ty.c_type(),
+                        restrict_kw,
+                        p.reg,
+                        fld.name
+                    ));
+                }
+                args.push(format!("size_t r{}_len", p.reg));
+            }
+            SysType::SoaMut(sname) => {
+                let schema = schemas[sname.as_str()];
+                for fld in &schema.fields {
+                    args.push(format!(
+                        "{} *{} r{}_{}_ptr",
+                        fld.ty.c_type(),
+                        restrict_kw,
+                        p.reg,
+                        fld.name
+                    ));
+                }
+                args.push(format!("size_t r{}_len", p.reg));
+            }
             SysType::Arena => {
                 args.push(format!(
                     "uint8_t *{} r{}_ptr, size_t r{}_len",
@@ -196,17 +332,21 @@ fn c_fn_prototype(f: &Function, prefix: &str, with_restrict: bool) -> String {
     format!("{ret} {prefix}_{}({arg_list})", f.name)
 }
 
-fn emit_c_function(
+fn emit_c_function<'a>(
     out: &mut String,
-    f: &Function,
-    cells: &[crate::ir::ReflexCell],
-    all_fns: &[Function],
-    prefix: &str,
+    f: &'a Function,
+    cells: &'a [crate::ir::ReflexCell],
+    schemas: &HashMap<&'a str, &'a SchemaDef>,
+    all_fns: &'a [Function],
+    prefix: &'a str,
 ) {
-    out.push_str(&format!("{} {{\n", c_fn_prototype(f, prefix, true)));
+    out.push_str(&format!(
+        "{} {{\n",
+        c_fn_prototype(f, schemas, prefix, true)
+    ));
     let mut reg_types: HashMap<u32, SysType> = HashMap::new();
     for p in &f.params {
-        reg_types.insert(p.reg, p.ty);
+        reg_types.insert(p.reg, p.ty.clone());
         if p.ty == SysType::Arena {
             out.push_str(&format!("  size_t r{}_off = 0;\n", p.reg));
             out.push_str(&format!("  (void)r{}_off;\n", p.reg));
@@ -219,8 +359,9 @@ fn emit_c_function(
     }
 
     let mut cg = FnCodegen {
-        ret_type: f.ret_type,
+        ret_type: &f.ret_type,
         cells,
+        schemas: schemas.clone(),
         fn_map,
         prefix,
         reg_types,
@@ -232,8 +373,9 @@ fn emit_c_function(
 }
 
 struct FnCodegen<'a> {
-    ret_type: SysType,
+    ret_type: &'a SysType,
     cells: &'a [crate::ir::ReflexCell],
+    schemas: HashMap<&'a str, &'a SchemaDef>,
     fn_map: HashMap<&'a str, &'a Function>,
     prefix: &'a str,
     reg_types: HashMap<u32, SysType>,
@@ -247,6 +389,12 @@ impl<'a> FnCodegen<'a> {
         match self.ret_type {
             SysType::Void => "return;".to_string(),
             SysType::Scalar(s) => format!("return {};", s.zero_c_literal()),
+            SysType::Res(ok, err) => format!(
+                "return (({}){{ .is_ok = false, .ok = {}, .err = {} }});",
+                res_c_type_name(*ok, *err),
+                ok.zero_c_literal(),
+                err.zero_c_literal()
+            ),
             _ => "return;".to_string(),
         }
     }
@@ -277,10 +425,18 @@ impl<'a> FnCodegen<'a> {
         }
     }
 
+    fn fmt_value_op(&self, op: &Operand, ty: &SysType) -> String {
+        match ty {
+            SysType::Scalar(s) => self.fmt_op(op, *s),
+            SysType::Res(_, _) => format!("r{}", op.as_reg().unwrap()),
+            _ => unreachable!(),
+        }
+    }
+
     fn infer_op_scalar(&self, op: &Operand) -> ScalarType {
         match op {
-            Operand::Reg(r) => match self.reg_types.get(r).copied() {
-                Some(SysType::Scalar(s)) => s,
+            Operand::Reg(r) => match self.reg_types.get(r) {
+                Some(SysType::Scalar(s)) => *s,
                 _ => ScalarType::Usize,
             },
             Operand::BoolLit(_) => ScalarType::Bool,
@@ -367,16 +523,58 @@ impl<'a> FnCodegen<'a> {
                          {pad}const size_t r{right_reg}_len = (r{src_reg}_len - split_m_{id});\n"
                     ));
                 }
-                Stmt::Var { reg, ty, init } => {
-                    self.reg_types.insert(*reg, SysType::Scalar(*ty));
-                    let init_s = self.fmt_op(init, *ty);
-                    out.push_str(&format!("{pad}{} r{reg} = {init_s};\n", ty.c_type()));
+                Stmt::ColRo {
+                    dst_reg,
+                    elem_ty,
+                    table_reg,
+                    field,
+                } => {
+                    let c_ty = elem_ty.c_type();
+                    self.reg_types.insert(*dst_reg, SysType::RoSlice(*elem_ty));
+                    out.push_str(&format!(
+                        "{pad}const {c_ty} * __restrict r{dst_reg}_ptr = r{table_reg}_{field}_ptr;\n\
+                         {pad}const size_t r{dst_reg}_len = r{table_reg}_len;\n"
+                    ));
                 }
-                Stmt::Set { reg, value } => {
-                    let SysType::Scalar(ty) = self.reg_types[reg] else {
+                Stmt::ColMut {
+                    dst_reg,
+                    elem_ty,
+                    table_reg,
+                    field,
+                } => {
+                    let c_ty = elem_ty.c_type();
+                    self.reg_types.insert(*dst_reg, SysType::MutSlice(*elem_ty));
+                    out.push_str(&format!(
+                        "{pad}{c_ty} * __restrict r{dst_reg}_ptr = r{table_reg}_{field}_ptr;\n\
+                         {pad}const size_t r{dst_reg}_len = r{table_reg}_len;\n"
+                    ));
+                }
+                Stmt::TryRet {
+                    dst_reg,
+                    dst_ty,
+                    res_reg,
+                } => {
+                    let SysType::Res(fn_ok, fn_err) = *self.ret_type else {
                         unreachable!()
                     };
-                    let val_s = self.fmt_op(value, ty);
+                    let fn_res_c = res_c_type_name(fn_ok, fn_err);
+                    let dst_c = dst_ty.c_type();
+                    self.reg_types.insert(*dst_reg, SysType::Scalar(*dst_ty));
+                    out.push_str(&format!(
+                        "{pad}if (__builtin_expect(!r{res_reg}.is_ok, 0)) {{ return (({fn_res_c}){{ .is_ok = false, .ok = {}, .err = r{res_reg}.err }}); }}\n\
+                         {pad}const {dst_c} r{dst_reg} = r{res_reg}.ok;\n",
+                        fn_ok.zero_c_literal()
+                    ));
+                }
+                Stmt::Var { reg, ty, init } => {
+                    self.reg_types.insert(*reg, ty.clone());
+                    let init_s = self.fmt_value_op(init, ty);
+                    let c_ty = c_value_type(ty);
+                    out.push_str(&format!("{pad}{c_ty} r{reg} = {init_s};\n"));
+                }
+                Stmt::Set { reg, value } => {
+                    let ty = self.reg_types[reg].clone();
+                    let val_s = self.fmt_value_op(value, &ty);
                     out.push_str(&format!("{pad}r{reg} = {val_s};\n"));
                 }
                 Stmt::Store {
@@ -475,31 +673,28 @@ impl<'a> FnCodegen<'a> {
                     out.push_str(&format!("{pad}return;\n"));
                 }
                 Stmt::Return(Some(op)) => {
-                    let SysType::Scalar(ret_s) = self.ret_type else {
-                        unreachable!()
-                    };
-                    let v = self.fmt_op(op, ret_s);
+                    let v = self.fmt_value_op(op, self.ret_type);
                     out.push_str(&format!("{pad}return {v};\n"));
                 }
                 Stmt::Let { reg, ty, rhs } => {
-                    self.reg_types.insert(*reg, SysType::Scalar(*ty));
-                    self.emit_let(out, indent, *reg, *ty, rhs);
+                    self.reg_types.insert(*reg, ty.clone());
+                    self.emit_let(out, indent, *reg, ty, rhs);
                 }
             }
         }
     }
 
-    fn emit_let(&mut self, out: &mut String, indent: usize, reg: u32, ty: ScalarType, rhs: &Rhs) {
+    fn emit_let(&mut self, out: &mut String, indent: usize, reg: u32, sys_ty: &SysType, rhs: &Rhs) {
         let pad = "  ".repeat(indent);
-        let c_ty = ty.c_type();
+        let c_val_ty = c_value_type(sys_ty);
 
         match rhs {
             Rhs::Const(op) => {
                 out.push_str(&format!(
-                    "{pad}const {c_ty} r{reg} = {};\n",
-                    self.fmt_op(op, ty)
+                    "{pad}const {c_val_ty} r{reg} = {};\n",
+                    self.fmt_value_op(op, sys_ty)
                 ));
-                if ty == ScalarType::Usize {
+                if *sys_ty == SysType::Scalar(ScalarType::Usize) {
                     if let Operand::Reg(sr) = op {
                         if self.add_const_noovf.contains(sr) {
                             self.add_const_noovf.insert(reg);
@@ -509,7 +704,110 @@ impl<'a> FnCodegen<'a> {
                         }
                     }
                 }
+                return;
             }
+            Rhs::Ok(val_op) => {
+                let SysType::Res(ok_ty, err_ty) = *sys_ty else {
+                    unreachable!()
+                };
+                let vs = self.fmt_op(val_op, ok_ty);
+                out.push_str(&format!(
+                    "{pad}const {c_val_ty} r{reg} = {{ .is_ok = true, .ok = {vs}, .err = {} }};\n",
+                    err_ty.zero_c_literal()
+                ));
+                return;
+            }
+            Rhs::Err(err_op) => {
+                let SysType::Res(ok_ty, err_ty) = *sys_ty else {
+                    unreachable!()
+                };
+                let es = self.fmt_op(err_op, err_ty);
+                out.push_str(&format!(
+                    "{pad}const {c_val_ty} r{reg} = {{ .is_ok = false, .ok = {}, .err = {es} }};\n",
+                    ok_ty.zero_c_literal()
+                ));
+                return;
+            }
+            Rhs::IsOk(res_reg) => {
+                out.push_str(&format!("{pad}const bool r{reg} = r{res_reg}.is_ok;\n"));
+                return;
+            }
+            Rhs::UnwrapOk(res_reg) => {
+                out.push_str(&format!("{pad}const {c_val_ty} r{reg} = r{res_reg}.ok;\n"));
+                return;
+            }
+            Rhs::UnwrapErr(res_reg) => {
+                out.push_str(&format!("{pad}const {c_val_ty} r{reg} = r{res_reg}.err;\n"));
+                return;
+            }
+            Rhs::Select(c, t_op, f_op) => {
+                let cs = self.fmt_op(c, ScalarType::Bool);
+                let ts = self.fmt_value_op(t_op, sys_ty);
+                let fs = self.fmt_value_op(f_op, sys_ty);
+                out.push_str(&format!(
+                    "{pad}#if defined(__clang__)\n\
+                     {pad}const {c_val_ty} r{reg} = (__builtin_unpredictable({cs}) ? {ts} : {fs});\n\
+                     {pad}#else\n\
+                     {pad}const {c_val_ty} r{reg} = ({cs} ? {ts} : {fs});\n\
+                     {pad}#endif\n"
+                ));
+                return;
+            }
+            Rhs::Call { callee, args } => {
+                let target_fn = self.fn_map[callee.as_str()];
+                let mut c_args = Vec::new();
+                for (arg, param) in args.iter().zip(target_fn.params.iter()) {
+                    match &param.ty {
+                        SysType::Scalar(s) => c_args.push(self.fmt_op(arg, *s)),
+                        SysType::Res(_, _) => {
+                            let r = arg.as_reg().unwrap();
+                            c_args.push(format!("r{r}"));
+                        }
+                        SysType::RoSlice(_) | SysType::MutSlice(_) => {
+                            let r = arg.as_reg().unwrap();
+                            c_args.push(format!("r{r}_ptr, r{r}_len"));
+                        }
+                        SysType::SoaRo(sname) | SysType::SoaMut(sname) => {
+                            let r = arg.as_reg().unwrap();
+                            let schema = self.schemas[sname.as_str()];
+                            for fld in &schema.fields {
+                                c_args.push(format!("r{r}_{}_ptr", fld.name));
+                            }
+                            c_args.push(format!("r{r}_len"));
+                        }
+                        SysType::Arena => {
+                            let r = arg.as_reg().unwrap();
+                            c_args.push(format!(
+                                "(r{r}_off == 0ULL ? r{r}_ptr : (r{r}_ptr + r{r}_off)), (r{r}_len - r{r}_off)"
+                            ));
+                        }
+                        SysType::Void => {}
+                    }
+                }
+                out.push_str(&format!(
+                    "{pad}const {c_val_ty} r{reg} = {}_{callee}({});\n",
+                    self.prefix,
+                    c_args.join(", ")
+                ));
+                return;
+            }
+            _ => {}
+        }
+
+        let SysType::Scalar(ty) = *sys_ty else {
+            unreachable!()
+        };
+        let c_ty = ty.c_type();
+
+        match rhs {
+            Rhs::Const(_)
+            | Rhs::Ok(_)
+            | Rhs::Err(_)
+            | Rhs::IsOk(_)
+            | Rhs::UnwrapOk(_)
+            | Rhs::UnwrapErr(_)
+            | Rhs::Select(_, _, _)
+            | Rhs::Call { .. } => unreachable!(),
             Rhs::Len(sreg) => {
                 out.push_str(&format!("{pad}const size_t r{reg} = r{sreg}_len;\n"));
             }
@@ -725,18 +1023,6 @@ impl<'a> FnCodegen<'a> {
                 };
                 out.push_str(&format!("{pad}const bool r{reg} = {expr};\n"));
             }
-            Rhs::Select(c, t_op, f_op) => {
-                let cs = self.fmt_op(c, ScalarType::Bool);
-                let ts = self.fmt_op(t_op, ty);
-                let fs = self.fmt_op(f_op, ty);
-                out.push_str(&format!(
-                    "{pad}#if defined(__clang__)\n\
-                     {pad}const {c_ty} r{reg} = (__builtin_unpredictable({cs}) ? {ts} : {fs});\n\
-                     {pad}#else\n\
-                     {pad}const {c_ty} r{reg} = ({cs} ? {ts} : {fs});\n\
-                     {pad}#endif\n"
-                ));
-            }
             Rhs::Cast(target, src) => {
                 let src_ty = self.infer_op_scalar(src);
                 let ss = self.fmt_op(src, src_ty);
@@ -760,31 +1046,6 @@ impl<'a> FnCodegen<'a> {
                 out.push_str(&format!(
                     "{pad}const float r{reg} = (((float)noesis_cell_{cell_id}[({rs}) * {}ULL + ({cs})]) + noesis_cell_{cell_id}_bias) * noesis_cell_{cell_id}_scale;\n",
                     cell.cols
-                ));
-            }
-            Rhs::Call { callee, args } => {
-                let target_fn = self.fn_map[callee.as_str()];
-                let mut c_args = Vec::new();
-                for (arg, param) in args.iter().zip(target_fn.params.iter()) {
-                    match param.ty {
-                        SysType::Scalar(s) => c_args.push(self.fmt_op(arg, s)),
-                        SysType::RoSlice(_) | SysType::MutSlice(_) => {
-                            let r = arg.as_reg().unwrap();
-                            c_args.push(format!("r{r}_ptr, r{r}_len"));
-                        }
-                        SysType::Arena => {
-                            let r = arg.as_reg().unwrap();
-                            c_args.push(format!(
-                                "(r{r}_off == 0ULL ? r{r}_ptr : (r{r}_ptr + r{r}_off)), (r{r}_len - r{r}_off)"
-                            ));
-                        }
-                        SysType::Void => {}
-                    }
-                }
-                out.push_str(&format!(
-                    "{pad}const {c_ty} r{reg} = {}_{callee}({});\n",
-                    self.prefix,
-                    c_args.join(", ")
                 ));
             }
             Rhs::Reduce {
@@ -931,7 +1192,7 @@ fn infer_reduce_yield_upper_bound(
     let mut bounds: HashMap<u32, u64> = HashMap::new();
     let mut types = outer_types.clone();
 
-    for (&r, &ty) in outer_types {
+    for (&r, ty) in outer_types {
         match ty {
             SysType::Scalar(ScalarType::Bool) => {
                 bounds.insert(r, 1);
@@ -959,16 +1220,19 @@ fn infer_reduce_yield_upper_bound(
         let Stmt::Let { reg, ty, rhs } = stmt else {
             return None;
         };
-        types.insert(*reg, SysType::Scalar(*ty));
+        let SysType::Scalar(scalar_ty) = *ty else {
+            return None;
+        };
+        types.insert(*reg, SysType::Scalar(scalar_ty));
 
-        let inferred = match *ty {
+        let inferred = match scalar_ty {
             ScalarType::Bool => Some(1),
             ScalarType::U8 => Some(255),
             ScalarType::U16 => Some(65535),
             _ => match rhs {
                 Rhs::Const(o) => op_bound(o, &bounds),
                 Rhs::Cast(target, src) if target.is_integer() => match src {
-                    Operand::Reg(sr) => match types.get(sr).copied() {
+                    Operand::Reg(sr) => match types.get(sr) {
                         Some(SysType::Scalar(ScalarType::Bool)) => Some(1),
                         Some(SysType::Scalar(ScalarType::U8)) => Some(255),
                         Some(SysType::Scalar(ScalarType::U16)) => Some(65535),
@@ -1005,7 +1269,7 @@ fn infer_reduce_yield_upper_bound(
                         Some(0)
                     }
                 }
-                Rhs::Load { .. } => match *ty {
+                Rhs::Load { .. } => match scalar_ty {
                     ScalarType::U8 => Some(255),
                     ScalarType::U16 => Some(65535),
                     ScalarType::Bool => Some(1),
@@ -1023,29 +1287,58 @@ fn infer_reduce_yield_upper_bound(
 }
 
 fn emit_c_header(module: &SysModule, prefix: &str) -> String {
+    let schemas = build_schema_map(module);
+    let mut res_types = Vec::new();
+    for f in &module.functions {
+        collect_res_from_sig(f, &mut res_types);
+    }
+
     let mut out = String::new();
     out.push_str("/* AUTO-GENERATED C/C++ HEADER FOR NOESIS !N2 CAPSULE */\n");
     out.push_str(
         "#pragma once\n#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n\n",
     );
     out.push_str("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
+    emit_c_res_typedefs(&mut out, &res_types);
     for f in &module.functions {
-        out.push_str(&format!("{};\n", c_fn_prototype(f, prefix, false)));
+        out.push_str(&format!(
+            "{};\n",
+            c_fn_prototype(f, &schemas, prefix, false)
+        ));
     }
     out.push_str("\n#ifdef __cplusplus\n}\n#endif\n");
     out
 }
 
 fn emit_rust_ffi_wrapper(module: &SysModule, prefix: &str) -> String {
+    let schemas = build_schema_map(module);
+    let mut res_types = Vec::new();
+    for f in &module.functions {
+        collect_res_from_sig(f, &mut res_types);
+    }
+
     let mut out = String::new();
     out.push_str("// AUTO-GENERATED SAFE RUST FFI BINDINGS FOR NOESIS !N2 CAPSULE\n");
     out.push_str("// Memory & bounds safety statically proven by `noesis::sys::prover`.\n\n");
+
+    for &(ok, err) in &res_types {
+        let cname = res_c_type_name(ok, err);
+        out.push_str(&format!(
+            "#[repr(C)]\n#[allow(non_camel_case_types)]\n#[derive(Debug, Clone, Copy)]\nstruct {cname} {{\n    is_ok: bool,\n    ok: {},\n    err: {},\n}}\n\n",
+            ok.rust_type(),
+            err.rust_type()
+        ));
+    }
+
     out.push_str("unsafe extern \"C\" {\n");
     for f in &module.functions {
         let mut raw_params = Vec::new();
         for p in &f.params {
-            match p.ty {
+            match &p.ty {
                 SysType::Scalar(s) => raw_params.push(format!("r{}: {}", p.reg, s.rust_type())),
+                SysType::Res(ok, err) => {
+                    raw_params.push(format!("r{}: {}", p.reg, res_c_type_name(*ok, *err)));
+                }
                 SysType::RoSlice(s) => {
                     raw_params.push(format!(
                         "r{}_ptr: *const {}, r{}_len: usize",
@@ -1062,15 +1355,40 @@ fn emit_rust_ffi_wrapper(module: &SysModule, prefix: &str) -> String {
                         p.reg
                     ));
                 }
+                SysType::SoaRo(sname) => {
+                    let schema = schemas[sname.as_str()];
+                    for fld in &schema.fields {
+                        raw_params.push(format!(
+                            "r{}_{}_ptr: *const {}",
+                            p.reg,
+                            fld.name,
+                            fld.ty.rust_type()
+                        ));
+                    }
+                    raw_params.push(format!("r{}_len: usize", p.reg));
+                }
+                SysType::SoaMut(sname) => {
+                    let schema = schemas[sname.as_str()];
+                    for fld in &schema.fields {
+                        raw_params.push(format!(
+                            "r{}_{}_ptr: *mut {}",
+                            p.reg,
+                            fld.name,
+                            fld.ty.rust_type()
+                        ));
+                    }
+                    raw_params.push(format!("r{}_len: usize", p.reg));
+                }
                 SysType::Arena => {
                     raw_params.push(format!("r{}_ptr: *mut u8, r{}_len: usize", p.reg, p.reg));
                 }
                 SysType::Void => {}
             }
         }
-        let ret_sig = match f.ret_type {
+        let ret_sig = match &f.ret_type {
             SysType::Void => String::new(),
             SysType::Scalar(s) => format!(" -> {}", s.rust_type()),
+            SysType::Res(ok, err) => format!(" -> {}", res_c_type_name(*ok, *err)),
             _ => String::new(),
         };
         out.push_str(&format!(
@@ -1083,12 +1401,30 @@ fn emit_rust_ffi_wrapper(module: &SysModule, prefix: &str) -> String {
 
     for f in &module.functions {
         let mut safe_params = Vec::new();
+        let mut prelude = Vec::new();
         let mut call_args = Vec::new();
         for p in &f.params {
-            match p.ty {
+            match &p.ty {
                 SysType::Scalar(s) => {
                     safe_params.push(format!("r{}: {}", p.reg, s.rust_type()));
                     call_args.push(format!("r{}", p.reg));
+                }
+                SysType::Res(ok, err) => {
+                    let cname = res_c_type_name(*ok, *err);
+                    safe_params.push(format!(
+                        "r{}: Result<{}, {}>",
+                        p.reg,
+                        ok.rust_type(),
+                        err.rust_type()
+                    ));
+                    prelude.push(format!(
+                        "    let r{}_raw = match r{} {{\n        Ok(v) => {cname} {{ is_ok: true, ok: v, err: {} }},\n        Err(e) => {cname} {{ is_ok: false, ok: {}, err: e }},\n    }};",
+                        p.reg,
+                        p.reg,
+                        err.zero_rust_literal(),
+                        ok.zero_rust_literal()
+                    ));
+                    call_args.push(format!("r{}_raw", p.reg));
                 }
                 SysType::RoSlice(s) => {
                     safe_params.push(format!("r{}: &[{}]", p.reg, s.rust_type()));
@@ -1098,6 +1434,54 @@ fn emit_rust_ffi_wrapper(module: &SysModule, prefix: &str) -> String {
                     safe_params.push(format!("r{}: &mut [{}]", p.reg, s.rust_type()));
                     call_args.push(format!("r{}.as_mut_ptr(), r{}.len()", p.reg, p.reg));
                 }
+                SysType::SoaRo(sname) => {
+                    let schema = schemas[sname.as_str()];
+                    let first_fld = &schema.fields[0];
+                    prelude.push(format!(
+                        "    let r{}_len = r{}_{}.len();",
+                        p.reg, p.reg, first_fld.name
+                    ));
+                    for (idx, fld) in schema.fields.iter().enumerate() {
+                        safe_params.push(format!(
+                            "r{}_{}: &[{}]",
+                            p.reg,
+                            fld.name,
+                            fld.ty.rust_type()
+                        ));
+                        if idx > 0 {
+                            prelude.push(format!(
+                                "    assert_eq!(r{}_{}.len(), r{}_len, \"soa column length mismatch for `{sname}.{}`\");",
+                                p.reg, fld.name, p.reg, fld.name
+                            ));
+                        }
+                        call_args.push(format!("r{}_{}.as_ptr()", p.reg, fld.name));
+                    }
+                    call_args.push(format!("r{}_len", p.reg));
+                }
+                SysType::SoaMut(sname) => {
+                    let schema = schemas[sname.as_str()];
+                    let first_fld = &schema.fields[0];
+                    prelude.push(format!(
+                        "    let r{}_len = r{}_{}.len();",
+                        p.reg, p.reg, first_fld.name
+                    ));
+                    for (idx, fld) in schema.fields.iter().enumerate() {
+                        safe_params.push(format!(
+                            "r{}_{}: &mut [{}]",
+                            p.reg,
+                            fld.name,
+                            fld.ty.rust_type()
+                        ));
+                        if idx > 0 {
+                            prelude.push(format!(
+                                "    assert_eq!(r{}_{}.len(), r{}_len, \"soa column length mismatch for `{sname}.{}`\");",
+                                p.reg, fld.name, p.reg, fld.name
+                            ));
+                        }
+                        call_args.push(format!("r{}_{}.as_mut_ptr()", p.reg, fld.name));
+                    }
+                    call_args.push(format!("r{}_len", p.reg));
+                }
                 SysType::Arena => {
                     safe_params.push(format!("r{}: &mut [u8]", p.reg));
                     call_args.push(format!("r{}.as_mut_ptr(), r{}.len()", p.reg, p.reg));
@@ -1105,18 +1489,31 @@ fn emit_rust_ffi_wrapper(module: &SysModule, prefix: &str) -> String {
                 SysType::Void => {}
             }
         }
-        let ret_sig = match f.ret_type {
+        let ret_sig = match &f.ret_type {
             SysType::Void => String::new(),
             SysType::Scalar(s) => format!(" -> {}", s.rust_type()),
+            SysType::Res(ok, err) => format!(" -> Result<{}, {}>", ok.rust_type(), err.rust_type()),
             _ => String::new(),
         };
-        out.push_str(&format!(
-            "#[inline]\npub fn {}({}){ret_sig} {{\n    // SAFETY: All slice bounds & linear alias invariants are proven by Noesis compiler.\n    unsafe {{ {prefix}_{}({}) }}\n}}\n\n",
-            f.name,
-            safe_params.join(", "),
-            f.name,
-            call_args.join(", ")
-        ));
+        let prelude_block = if prelude.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", prelude.join("\n"))
+        };
+        let call_expr = format!("{prefix}_{}({})", f.name, call_args.join(", "));
+        if matches!(f.ret_type, SysType::Res(_, _)) {
+            out.push_str(&format!(
+                "#[inline]\npub fn {}({}){ret_sig} {{\n{prelude_block}    // SAFETY: All slice bounds & linear alias invariants are proven by Noesis compiler.\n    let raw = unsafe {{ {call_expr} }};\n    if raw.is_ok {{ Ok(raw.ok) }} else {{ Err(raw.err) }}\n}}\n\n",
+                f.name,
+                safe_params.join(", ")
+            ));
+        } else {
+            out.push_str(&format!(
+                "#[inline]\npub fn {}({}){ret_sig} {{\n{prelude_block}    // SAFETY: All slice bounds & linear alias invariants are proven by Noesis compiler.\n    unsafe {{ {call_expr} }}\n}}\n\n",
+                f.name,
+                safe_params.join(", ")
+            ));
+        }
     }
 
     out
