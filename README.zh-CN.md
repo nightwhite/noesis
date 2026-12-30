@@ -2,26 +2,11 @@
 
 > **为大模型自注意力机制而非人类视网膜设计：不挑任何模型（零样本秒懂）、应用层 0 `unsafe` 编译期形式化内存与边界安全、实测原生性能全面超越安全 Rust。**
 >
-> [English](README.md) | [简体中文](README.zh-CN.md) | [语言规范白皮书](docs/SPEC.md) | [路线图 (v0.1 → v1.0)](docs/ROADMAP.md) | [完整进度看板](docs/PROJECT_BOARD.md) | [GitHub Project (#5)](https://github.com/users/nightwhite/projects/5)
+> [English](README.md) | [简体中文](README.zh-CN.md) | [语言规范白皮书](docs/SPEC.md) | [架构路线图](docs/ROADMAP.md) | [项目看板](docs/PROJECT_BOARD.md)
 
-[![总进度](https://img.shields.io/badge/v1.0%20对标%20Rust%20总盘-13%2F40%20PRs%20(33.9%25)-blue)](docs/PROJECT_BOARD.md)
-[![测试](https://img.shields.io/badge/tests-163%20passed%20%7C%200%20failed-brightgreen)](tests/)
+[![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue)](LICENSE-MIT)
 [![依赖](https://img.shields.io/badge/cargo%20依赖-0%20外部依赖-success)](Cargo.toml)
 [![安全](https://img.shields.io/badge/应用层安全-0%20unsafe%20%7C%200%20越界检查-orange)](src/sys/prover.rs)
-
----
-
-## 当前最新进度（`v0.4-dev` — M1–M3 全交付，M4 Wave 1 & Wave 2 已合并）
-
-项目正在按照 **100% 对标 Rust 的 40 个 PR / 45 个 Issue 完备路线图** 通过多 Worktree Swarm 持续推进（详见 [PROJECT_BOARD.md](docs/PROJECT_BOARD.md) 与 [GitHub Project #5](https://github.com/users/nightwhite/projects/5)）。当前 `main` 分支已达 **`59,819` 行代码与测试、`163/163` 测试全绿、`0` 外部 Cargo 依赖、`0` Clippy 警告**：
-
-- **✅ 统一 `NIR` 与无损 `.noeb` v2 二进制同构（[`src/nir/`](src/nir/mod.rs)）**：吸收 `!N1` 与 `!N2` 为统一显式 CFG/SSA 中间表示，内置纯 Rust **BLAKE3-256** 语义哈希（通过 18 组官方测试向量）、无损 `.noeb` v2（`NOE\x02`）胶囊（转笔策略仅 `359 B`，系统内核压缩 `-75%` 至 `-80.6%`）与 256 次落笔 bit-exact 的 `NirInterp`。
-- **✅ 通用系统语言前端全栈（[`src/sys/frontend/`](src/sys/frontend/mod.rs)）**：多文件 `use` 模块与 `pub` 可见性/循环检测、编译期单态化泛型（`<T:Ord|Eq|Num|Int|Float>`）与泛型 `SoA`、任意嵌套值 `struct`、定长数组 `[T; N]`、多载荷代数 `enum` + 穷尽 `match`、`interface`/`impl` 静态约束、一等 `fn` 指针、显式捕获闭包、运行时 `dyn<Interface>` 派发、`.rodata` 常量表、`cfg(...)` 条件编译，以及零 `unsafe` 的 RFC 3629 UTF-8 `str`。
-- **✅ `2N × 2N` Octagon/Presburger 证明器与线性所有权（[`prover.rs`](src/sys/prover.rs), [`octagon.rs`](src/sys/octagon.rs)）**：完整关系型 Octagon DBM 抽象域与反例见证提取、线性 `ro<T>`/`mut<T>`/`split_mut`/`arena` 与唯一所有权 `own<T>`（编译期拦截内存泄漏、double-free、use-after-move 与别名冲突）、跨函数 `requires`/`ensures` 契约，以及防溢出的 SIMD 向量边界证明（`idx + Lanes <= len`）。
-- **✅ 扩展机器数值、对齐与显式可移植 SIMD（[`src/sys/`](src/sys/mod.rs)）**：支持 `i8..i128`、`u8..u128`、`usize`、`f16`/`bf16`/`f32`/`f64`、`bool`；零 UB 位/饱和/高位乘法原语（`clz`/`ctz`/`bswap`/`bitrev`/`rotl`/`rotr`/`add_sat`/`sub_sat`/`mul_hi`）；`align(16|32|64)` 对齐；以及一等可移植向量 `vec<T, Lanes>`（2–64 通道，原生降级至 AVX-512/AVX2/NEON）。
-- **✅ 纯 Rust E-Graph 等价饱和中端超优化器（[`src/nir/opt/`](src/nir/opt/mod.rs)）**：Union-Find + 同余闭包、代价引导 FMA 融合、位掩码/移位强度削减、自动 CSE/DCE、循环不变式外提（LICM）、Auto-SoA 带宽分析与值域窄 SIMD 条带化规划（自动识别 64-wide `u8` AVX-512）。
-- **✅ AI 原生工具链（[`mask.rs`](src/sys/mask.rs), [`diag.rs`](src/sys/diag.rs)）**：`noesis mask` GBNF 受限解码文法与精简提示卡，`noesis check --diag json` 结构化机器反例诊断（`E3001`–`E3006`）。
-- **🎯 下一波次（`M4 Wave 3`）**：Tier-1 亚毫秒级内存直出 Native JIT（`#24`）与 Tier-2 直出 LLVM IR 后端 + 多目标链接器（`#25`），彻底摆脱外部 C 编译器依赖并收官 `v0.4`。
 
 ---
 
@@ -35,8 +20,18 @@
 
 **Noesis**（古希腊语 *Νόησις*，“超越感官语言表象的纯粹理性直觉”）严格遵循**三大设计前提**：
 1. **前提一：AI 是否天生极其擅长？** 拒绝人为生造晦涩密码本，100% 采用全球所有大模型预训练词表中最核心的单 Token 系统原语（`i64`, `u8`, `f32`, `ro<T>`, `mut<T>`, `own<T>`, `soa_ro<S>`, `arena`, `res<T,E>`, `vec<T,L>`, `fma`, `ld`, `st`, `sel`, `reduce_add`, `while_lt`），配套 `noesis mask` GBNF 受限解码与 `--diag json` 机器反例诊断——**任何大模型无需微调，零样本一眼秒懂**。
-2. **前提二：泛化性如何？** 多文件模块、单态化泛型、嵌套结构体、`[T; N]`、代数 `enum`/`match`、`interface`/`dyn`、显式闭包、线性 `arena` + `own<T>` + `split_mut`、原生列式 `schema`/`soa`、零栈展开 `res<T, E>`、可移植 SIMD 与内联 `@Q8` 量化反射表无缝融合。
+2. **前提二：泛化性如何？** 多文件模块、单态化泛型、嵌套值结构体、定长数组 `[T; N]`、代数 `enum`/`match`、`interface`/`impl` 与 `dyn<Interface>`、显式捕获闭包、线性 `arena`/`own<T>`/`split_mut`、原生列式 `schema`/`soa`、零栈展开 `res<T, E>`、可移植 SIMD 与内联 `@Q8` 量化反射表无缝融合。
 3. **前提三：站在 Rust 肩膀上，撕掉人类认知税**：默认不可变、独占线性能力（无需生命周期标注文法即可输出 `noalias`/`restrict`），并通过**编译期 Octagon/Presburger 符号边界证明器**在应用层**零 `unsafe`** 的前提下 100% 静态消除热循环越界检查。
+
+---
+
+## 核心语言与编译器特性
+
+- **编译期形式化安全与边界证明（0 `unsafe`）**：内置 `2N × 2N` 关系型 Octagon/Presburger 求解器，在编译期静态证明切片边界、二维仿射分块、2 的幂次位掩码、跨函数 `requires`/`ensures` 契约、SIMD 向量范围（`idx + Lanes <= len`）以及唯一所有权 `own<T>` 恰好消费一次，零运行时越界检查并输出具体反例见证。
+- **原生列式 `SoA`、扩展数值与可移植 SIMD**：一等 `schema`/`soa_ro`/`soa_mut` 列式数据表、`align(16|32|64)` 缓存行对齐、`i8..i128` / `u8..u128` / `f16` / `bf16` / `f32` / `f64` 完整机器类型、零 UB 位/饱和/高位乘法原语，以及原生降级到 AVX-512 / AVX2 / NEON 的 `vec<T, Lanes>`。
+- **统一 `NIR`、纯 Rust E-Graph 超优化器与无损 `.noeb` v2**：将通用系统模块与紧凑条件反射胶囊统一为显式 CFG/SSA `NIR`，内置纯 Rust BLAKE3-256 语义哈希、无损 `.noeb` v2 二进制编解码、等价饱和 FMA/位掩码/CSE 重写、LICM、Auto-SoA 分析与值域窄 SIMD 条带化规划。
+- **零开销通用前端**：多文件 `use` 模块与 `pub` 可见性/循环依赖检测、编译期单态化泛型与泛型 `SoA`、任意嵌套 `struct` 与 `[T; N]`、多载荷穷尽 `enum`/`match`、`interface`/`impl`、`fn` 指针与显式闭包、运行时 `dyn<Interface>`、`.rodata` 常量表、`cfg(...)` 条件编译，以及零 `unsafe` 的 RFC 3629 UTF-8 `str`。
+- **AI 原生工具链与人类审计透镜**：`noesis mask` GBNF 受限解码与精简规范卡、`noesis check --diag json` 机器反例诊断、自动生成安全 Rust / C FFI 封装，以及 `noesis lens` 形式化安全审计证书。
 
 ---
 
@@ -51,9 +46,9 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_swisstable
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_sort
 ```
 
-实测环境：Intel Xeon Platinum 8581C（`x86_64` AVX-512, Clang 18.1.3 / `rustc 1.100.0`），**Noesis 全程 0 `unsafe`**，**七大基准内核共 275 处热循环越界检查在编译期被数学证明并 100% 静态消除**（全仓库验证套件累计已消除 309+ 处）：
+实测环境：Intel Xeon Platinum 8581C（`x86_64` AVX-512, Clang 18.1.3 / `rustc 1.100.0`），**Noesis 全程 0 `unsafe`**，**七大基准内核共 275 处热循环越界检查在编译期被数学证明并 100% 静态消除**：
 
-| 七大通用系统领域基准任务 | Rust (`rustc -O3 -C target-cpu=native`) | Noesis `!N2` 原生编译 (`0 unsafe`, `0 越界检查`) | 相对 Rust 加速比 | 核心胜出原理 |
+| 七大通用系统领域基准任务 | Rust (`rustc -O3 -C target-cpu=native`) | Noesis 原生编译 (`0 unsafe`, `0 越界检查`) | 相对 Rust 加速比 | 核心胜出原理 |
 | :--- | :---: | :---: | :---: | :--- |
 | **1. 高频金融/遥测 Tick 过滤与 FMA 归约** (`1,048,576` 条) | `4,575 µs` (惯用 AoS)<br>`4,353 µs` (手优 SoA) | **`467 µs`** | **9.80x** (对 AoS)<br>**9.32x** (对 SoA) | 线性 `restrict` `SoA` + 显式结合律 `reduce_add` 解锁 16 路 AVX-512 `vfmadd` |
 | **2. 网络/协议分隔符字节流扫描** (`16 MiB` 缓冲区) | `5,703 µs` (`2.94 GB/s`) | **`1,028 µs` (`16.31 GB/s`)** | **5.54x** | 静态值域 `[0, 1]` 推导自动分块降维至 64 通道 `uint8_t` AVX-512BW 向量累加 |
@@ -65,34 +60,34 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_sort
 
 ---
 
-## 快速上手与完整 CLI 工作流
+## 快速上手
 
 ```bash
-# 运行全部 163 项单元、形式化证明、E-Graph、NIR 与原生执行测试（0 外部 Cargo 依赖）
+# 运行完整测试套件（零外部 Cargo 依赖）
 cargo test
 
-# 1. 编译期验证类型、线性所有权、契约与边界证明（人类视图 / Agent JSON 反例诊断）
+# 编译期验证类型、线性所有权、契约与边界证明（人类视图 / Agent JSON 诊断）
 cargo run -- check examples/sys/systems_kernels.noe
 cargo run -- check examples/sys/systems_kernels.noe --diag json
 
-# 2. 导出大模型受限解码 GBNF 文法或零样本精简规范卡
+# 导出大模型受限解码 GBNF 文法或零样本精简规范卡
 cargo run -- mask --format gbnf
 cargo run -- mask --format prompt
 
-# 3. 查看统一 NIR CFG/SSA 与确定性 BLAKE3-256 结构哈希
+# 查看统一 NIR CFG/SSA 与确定性 BLAKE3-256 结构哈希
 cargo run -- nir examples/sys/systems_kernels.noe --hash
 
-# 4. 打包无损 .noeb v2 二进制胶囊并输出形式化审计证书
+# 打包无损 .noeb v2 二进制胶囊并输出形式化审计证书
 cargo run -- pack examples/sys/systems_kernels.noe -o /tmp/kernels.noeb
 cargo run -- lens /tmp/kernels.noeb
 
-# 5. 编译为原生 AVX-512/NEON 动态库 (.so) 并自动生成安全 Rust FFI 与 C 头文件
+# 编译为原生动态库 (.so) 并自动生成安全 Rust FFI 封装与 C 头文件
 cargo run -- build examples/sys/systems_kernels.noe \
   -o /tmp/libkernels.so \
   --emit-rs /tmp/kernels_ffi.rs \
   --emit-h  /tmp/kernels.h
 
-# 6. 运行 227B/359B 灵巧手转笔条件反射胶囊（!N1 与统一 NIR 双引擎 256 次落笔 bit-exact 一致）
+# 运行灵巧手转笔条件反射胶囊（227B .noeb v1 / 359B .noeb v2）
 cargo run -- lens examples/dex_pen_spin.noe
 cargo run -- run examples/dex_pen_spin.noe --input "0,0,0.22,0.707,0.707,0.05" --trace
 ```
