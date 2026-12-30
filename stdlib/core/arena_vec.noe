@@ -1,0 +1,279 @@
+!N2
+
+// ============================================================================
+// noesis::core::arena_vec — Zero-Unsafe Arena-Backed Typed Dynamic Vector
+// ============================================================================
+// True `no_std`, 0 `unsafe`, 0 runtime bounds checks, 0 heap allocations.
+//
+// Representation:
+//   - `data: mut<u64>` / `ro<u64>` — backing storage (capacity = `len(data)`)
+//   - `meta: mut<usize>` / `ro<usize>` — 1-element header storing logical `len` at `meta[0]`
+//
+// Error codes (`res<T, u32>`):
+//   1 = ERR_CAPACITY      (vector full / OOM / destination too small)
+//   2 = ERR_OUT_OF_BOUNDS (index >= logical len)
+//   3 = ERR_EMPTY         (pop on empty vector)
+//   4 = ERR_INVALID_META  (meta slice empty or meta[0] > capacity)
+//   5 = ERR_NOT_FOUND     (binary_search target absent)
+
+// Initialize logical length `meta[0] = 0`.
+fn arena_vec_init %0:mut<usize> -> res<usize, u32>
+  %1:usize = len %0
+  %2:bool = lt 0 %1
+  if_cond %2
+    st %0 0 0
+    %3:res<usize, u32> = ok 0
+    ret %3
+  end
+  %4:res<usize, u32> = err 4
+  ret %4
+end
+
+// Query logical length `meta[0]`.
+fn arena_vec_len %0:ro<usize> -> res<usize, u32>
+  %1:usize = len %0
+  %2:bool = lt 0 %1
+  if_cond %2
+    %3:usize = ld %0 0
+    %4:res<usize, u32> = ok %3
+    ret %4
+  end
+  %5:res<usize, u32> = err 4
+  ret %5
+end
+
+// Push `%2:u64` onto vector `(%0:mut<u64>, %1:mut<usize>)`.
+// Returns `ok new_len` or `err 1` (ERR_CAPACITY) / `err 4` (ERR_INVALID_META).
+fn arena_vec_push %0:mut<u64> %1:mut<usize> %2:u64 -> res<usize, u32>
+  %3:usize = len %0
+  %4:usize = len %1
+  %5:bool = lt 0 %4
+  if_cond %5
+    %6:usize = ld %1 0
+    %7:bool = lt %6 %3
+    if_cond %7
+      st %0 %6 %2
+      %8:usize = add %6 1
+      st %1 0 %8
+      %9:res<usize, u32> = ok %8
+      ret %9
+    end
+    %10:res<usize, u32> = err 1
+    ret %10
+  end
+  %11:res<usize, u32> = err 4
+  ret %11
+end
+
+// Pop the last element from vector `(%0:ro<u64>, %1:mut<usize>)`.
+// Returns `ok popped_val` or `err 3` (ERR_EMPTY) / `err 4` (ERR_INVALID_META).
+fn arena_vec_pop %0:ro<u64> %1:mut<usize> -> res<u64, u32>
+  %2:usize = len %0
+  %3:usize = len %1
+  %4:bool = lt 0 %3
+  if_cond %4
+    %5:usize = ld %1 0
+    %6:bool = lt 0 %5
+    if_cond %6
+      %7:bool = le %5 %2
+      if_cond %7
+        %8:usize = sub %5 1
+        %9:u64 = ld %0 %8
+        st %1 0 %8
+        %10:res<u64, u32> = ok %9
+        ret %10
+      end
+      %11:res<u64, u32> = err 4
+      ret %11
+    end
+    %12:res<u64, u32> = err 3
+    ret %12
+  end
+  %13:res<u64, u32> = err 4
+  ret %13
+end
+
+// Bounds-checked read `data[idx]` where `idx < meta[0] <= len(data)`.
+fn arena_vec_get %0:ro<u64> %1:ro<usize> %2:usize -> res<u64, u32>
+  %3:usize = len %0
+  %4:usize = len %1
+  %5:bool = lt 0 %4
+  if_cond %5
+    %6:usize = ld %1 0
+    %7:bool = le %6 %3
+    if_cond %7
+      %8:bool = lt %2 %6
+      if_cond %8
+        %9:u64 = ld %0 %2
+        %10:res<u64, u32> = ok %9
+        ret %10
+      end
+      %11:res<u64, u32> = err 2
+      ret %11
+    end
+    %12:res<u64, u32> = err 4
+    ret %12
+  end
+  %13:res<u64, u32> = err 4
+  ret %13
+end
+
+// Bounds-checked write `data[idx] = val` where `idx < meta[0] <= len(data)`.
+fn arena_vec_set %0:mut<u64> %1:ro<usize> %2:usize %3:u64 -> res<usize, u32>
+  %4:usize = len %0
+  %5:usize = len %1
+  %6:bool = lt 0 %5
+  if_cond %6
+    %7:usize = ld %1 0
+    %8:bool = le %7 %4
+    if_cond %8
+      %9:bool = lt %2 %7
+      if_cond %9
+        st %0 %2 %3
+        %10:res<usize, u32> = ok %2
+        ret %10
+      end
+      %11:res<usize, u32> = err 2
+      ret %11
+    end
+    %12:res<usize, u32> = err 4
+    ret %12
+  end
+  %13:res<usize, u32> = err 4
+  ret %13
+end
+
+// SIMD-vectorized sum over logical elements `data[0..meta[0]]`.
+fn arena_vec_sum %0:ro<u64> %1:ro<usize> -> res<u64, u32>
+  %2:usize = len %0
+  %3:usize = len %1
+  %4:bool = lt 0 %3
+  if_cond %4
+    %5:usize = ld %1 0
+    %6:bool = le %5 %2
+    if_cond %6
+      %7:u64 = reduce_add 0 %5 %8
+        %9:u64 = ld %0 %8
+        yield %9
+      %10:res<u64, u32> = ok %7
+      ret %10
+    end
+    %11:res<u64, u32> = err 4
+    ret %11
+  end
+  %12:res<u64, u32> = err 4
+  ret %12
+end
+
+// In-place reversal of logical elements `data[0..meta[0]]` (0-BC).
+fn arena_vec_reverse %0:mut<u64> %1:ro<usize> -> res<usize, u32>
+  %2:usize = len %0
+  %3:usize = len %1
+  %4:bool = lt 0 %3
+  if_cond %4
+    %5:usize = ld %1 0
+    %6:bool = le %5 %2
+    if_cond %6
+      var %7:usize = 0
+      var %8:usize = %5
+      while_lt %7 %8
+        %9:usize = sub %8 1
+        %10:bool = lt %7 %9
+        if_cond %10
+          %11:u64 = ld %0 %7
+          %12:u64 = ld %0 %9
+          st %0 %7 %12
+          st %0 %9 %11
+          %13:usize = add %7 1
+          set %7 = %13
+          set %8 = %9
+        else_br
+          break_loop
+        end
+      end
+      %14:res<usize, u32> = ok %5
+      ret %14
+    end
+    %15:res<usize, u32> = err 4
+    ret %15
+  end
+  %16:res<usize, u32> = err 4
+  ret %16
+end
+
+// Branchless Shar binary search on sorted `data[0..meta[0]]`.
+// Returns `ok first_index` on match or `err 5` (ERR_NOT_FOUND).
+fn arena_vec_binary_search %0:ro<u64> %1:ro<usize> %2:u64 -> res<usize, u32>
+  %3:usize = len %0
+  %4:usize = len %1
+  %5:bool = lt 0 %4
+  if_cond %5
+    %6:usize = ld %1 0
+    %7:bool = le %6 %3
+    if_cond %7
+      %8:bool = lt 0 %6
+      if_cond %8
+        var %9:usize = 0
+        var %10:usize = %6
+        while_lt 1 %10
+          %11:usize = shr %10 1
+          %12:usize = add %9 %11
+          %13:u64 = ld %0 %12
+          %14:bool = lt %13 %2
+          %15:usize = sel %14 %12 %9
+          %16:usize = sub %10 %11
+          set %9 = %15
+          set %10 = %16
+        end
+        %17:u64 = ld %0 %9
+        %18:bool = lt %17 %2
+        %19:usize = sel %18 1 0
+        %20:usize = add %9 %19
+        %21:bool = lt %20 %6
+        if_cond %21
+          %22:u64 = ld %0 %20
+          %23:bool = eq %22 %2
+          if_cond %23
+            %24:res<usize, u32> = ok %20
+            ret %24
+          end
+        end
+      end
+      %25:res<usize, u32> = err 5
+      ret %25
+    end
+    %26:res<usize, u32> = err 4
+    ret %26
+  end
+  %27:res<usize, u32> = err 4
+  ret %27
+end
+
+// Allocates a temporary vector inside `%0:arena`, pushes all elements from `%1:ro<u64>`,
+// reverses in-place, and writes the reversed elements to `%2:mut<u64>`.
+// Returns `ok len(%1)` on success, `err 1` if `len(%2) < len(%1)`, or default err on arena OOM.
+fn arena_vec_build_reversed %0:arena %1:ro<u64> %2:mut<u64> -> res<usize, u32>
+  %3:usize = len %1
+  %4:usize = len %2
+  %5:bool = le %3 %4
+  if_cond %5
+    arena_alloc align(64) %6:mut<u64> %0 %3
+    arena_alloc %7:mut<usize> %0 1
+    st %7 0 0
+    for_range %8 0 %3
+      %9:u64 = ld %1 %8
+      %10:res<usize, u32> = call arena_vec_push %6 %7 %9
+      try_ret %11:usize %10
+    end
+    %12:res<usize, u32> = call arena_vec_reverse %6 %7
+    try_ret %13:usize %12
+    for_range %14 0 %3
+      %15:u64 = ld %6 %14
+      st %2 %14 %15
+    end
+    %16:res<usize, u32> = ok %3
+    ret %16
+  end
+  %17:res<usize, u32> = err 1
+  ret %17
+end

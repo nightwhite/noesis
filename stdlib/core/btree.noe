@@ -1,0 +1,388 @@
+!N2
+
+// ============================================================================
+// noesis::core::btree — Zero-Unsafe Cache-Aligned Sorted B-Tree Kernels
+// ============================================================================
+// True `no_std`, 0 `unsafe`, 0 runtime bounds checks.
+//
+// Provides:
+//   - `btree_node_search`: branchless Shar lower-bound search in a sorted node
+//   - `btree_node_upper_bound`: branchless Shar upper-bound search in a sorted node
+//   - `btree_node_lookup`: exact key-value lookup in a sorted leaf node
+//   - `btree_node_insert`: sorted insertion/update with right-shift (returns `err 1` when full)
+//   - `btree_node_split`: splits a populated leaf node into left/right halves, returning separator key
+//   - `btree_range_count` / `btree_range_sum`: inclusive `[lo, hi]` range queries
+//   - `btree_block_search_2level`: cache-aligned 2-level B-Tree block search (2D affine bounds proof)
+//   - `btree_batch_lower_bound`: 4-way lockstep MLP batch lower-bound lookup
+
+// Lower-bound search (`partition_point(|k| k < target)`) over `keys[0..count]`.
+fn btree_node_search %0:ro<u64> %1:usize %2:u64 -> usize
+  %3:usize = len %0
+  guard <= %1 %3
+  %4:bool = eq %1 0
+  if_cond %4
+    ret 0
+  end
+  var %5:usize = 0
+  var %6:usize = %1
+  while_lt 1 %6
+    %7:usize = shr %6 1
+    %8:usize = add %5 %7
+    %9:u64 = ld %0 %8
+    %10:bool = lt %9 %2
+    %11:usize = sel %10 %8 %5
+    %12:usize = sub %6 %7
+    set %5 = %11
+    set %6 = %12
+  end
+  %13:u64 = ld %0 %5
+  %14:bool = lt %13 %2
+  %15:usize = sel %14 1 0
+  %16:usize = add %5 %15
+  ret %16
+end
+
+// Upper-bound search (`partition_point(|k| k <= target)`) over `keys[0..count]`.
+fn btree_node_upper_bound %0:ro<u64> %1:usize %2:u64 -> usize
+  %3:usize = len %0
+  guard <= %1 %3
+  %4:bool = eq %1 0
+  if_cond %4
+    ret 0
+  end
+  var %5:usize = 0
+  var %6:usize = %1
+  while_lt 1 %6
+    %7:usize = shr %6 1
+    %8:usize = add %5 %7
+    %9:u64 = ld %0 %8
+    %10:bool = le %9 %2
+    %11:usize = sel %10 %8 %5
+    %12:usize = sub %6 %7
+    set %5 = %11
+    set %6 = %12
+  end
+  %13:u64 = ld %0 %5
+  %14:bool = le %13 %2
+  %15:usize = sel %14 1 0
+  %16:usize = add %5 %15
+  ret %16
+end
+
+// Exact key lookup in a sorted B-Tree leaf node `(keys, vals, count, target)`.
+// Returns `ok val` if found, `err 1` if absent, `err 4` if `count > min(len(keys), len(vals))`.
+fn btree_node_lookup %0:ro<u64> %1:ro<u64> %2:usize %3:u64 -> res<u64, u32>
+  %4:usize = len %0
+  %5:usize = len %1
+  %6:usize = min %4 %5
+  %7:bool = le %2 %6
+  if_cond %7
+    %8:usize = call btree_node_search %0 %2 %3
+    %9:bool = lt %8 %2
+    if_cond %9
+      %10:u64 = ld %0 %8
+      %11:bool = eq %10 %3
+      if_cond %11
+        %12:u64 = ld %1 %8
+        %13:res<u64, u32> = ok %12
+        ret %13
+      end
+    end
+    %14:res<u64, u32> = err 1
+    ret %14
+  end
+  %15:res<u64, u32> = err 4
+  ret %15
+end
+
+// Insert or update `(key, val)` in a sorted B-Tree leaf node `(keys, vals, len_cell)`.
+// Returns `ok slot_idx` on insert/update, `err 1` if node is full (split required), `err 4` if metadata invalid.
+fn btree_node_insert %0:mut<u64> %1:mut<u64> %2:mut<usize> %3:u64 %4:u64 -> res<usize, u32>
+  %5:usize = len %0
+  %6:usize = len %1
+  %7:usize = min %5 %6
+  %8:usize = len %2
+  %9:bool = lt 0 %8
+  if_cond %9
+    %10:usize = ld %2 0
+    %11:bool = le %10 %7
+    if_cond %11
+      %12:usize = call btree_node_search %0 %10 %3
+      %13:usize = min %12 %10
+      %14:bool = lt %13 %10
+      if_cond %14
+        %15:u64 = ld %0 %13
+        %16:bool = eq %15 %3
+        if_cond %16
+          st %1 %13 %4
+          %17:res<usize, u32> = ok %13
+          ret %17
+        end
+      end
+      %18:bool = lt %10 %7
+      if_cond %18
+        var %19:usize = %10
+        while_lt %13 %19
+          %20:usize = sub %19 1
+          %21:u64 = ld %0 %20
+          %22:u64 = ld %1 %20
+          st %0 %19 %21
+          st %1 %19 %22
+          set %19 = %20
+        end
+        st %0 %13 %3
+        st %1 %13 %4
+        %23:usize = add %10 1
+        st %2 0 %23
+        %24:res<usize, u32> = ok %13
+        ret %24
+      end
+      %25:res<usize, u32> = err 1
+      ret %25
+    end
+    %26:res<usize, u32> = err 4
+    ret %26
+  end
+  %27:res<usize, u32> = err 4
+  ret %27
+end
+
+// Split a populated B-Tree leaf node `(l_keys, l_vals, l_len)` into `(left, right)` at `mid = n / 2`.
+// Returns `ok separator_key` (`right_keys[0]`) on success, `err 1` if right buffer too small,
+// `err 2` if `n < 2`, `err 4` if metadata invalid.
+fn btree_node_split %0:mut<u64> %1:mut<u64> %2:mut<usize> %3:mut<u64> %4:mut<u64> %5:mut<usize> -> res<u64, u32>
+  %6:usize = len %0
+  %7:usize = len %1
+  %8:usize = min %6 %7
+  %9:usize = len %3
+  %10:usize = len %4
+  %11:usize = min %9 %10
+  %12:usize = len %2
+  %13:usize = len %5
+  %14:bool = lt 0 %12
+  if_cond %14
+    %15:bool = lt 0 %13
+    if_cond %15
+      %16:usize = ld %2 0
+      %17:bool = le %16 %8
+      if_cond %17
+        %18:bool = le 2 %16
+        if_cond %18
+          %19:usize = shr %16 1
+          %20:usize = sub %16 %19
+          %21:bool = le %20 %11
+          if_cond %21
+            split_mut %0 %19 -> %33 %34
+            split_mut %1 %19 -> %35 %36
+            %37:usize = len %34
+            %38:usize = len %36
+            %39:usize = min %37 %38
+            %40:bool = le %20 %39
+            if_cond %40
+              for_range %22 0 %20
+                %24:u64 = ld %34 %22
+                %25:u64 = ld %36 %22
+                st %3 %22 %24
+                st %4 %22 %25
+              end
+              st %2 0 %19
+              st %5 0 %20
+              %26:bool = lt 0 %20
+              if_cond %26
+                %27:u64 = ld %3 0
+                %28:res<u64, u32> = ok %27
+                ret %28
+              end
+            end
+          end
+          %29:res<u64, u32> = err 1
+          ret %29
+        end
+        %30:res<u64, u32> = err 2
+        ret %30
+      end
+      %31:res<u64, u32> = err 4
+      ret %31
+    end
+  end
+  %32:res<u64, u32> = err 4
+  ret %32
+end
+
+// Count sorted keys in `keys[0..count]` falling inside inclusive range `[lo, hi]`.
+fn btree_range_count %0:ro<u64> %1:usize %2:u64 %3:u64 -> usize
+  %4:usize = len %0
+  guard <= %1 %4
+  %5:bool = lt %3 %2
+  if_cond %5
+    ret 0
+  end
+  %6:usize = call btree_node_search %0 %1 %2
+  %7:usize = call btree_node_upper_bound %0 %1 %3
+  %8:bool = le %6 %7
+  if_cond %8
+    %9:usize = sub %7 %6
+    ret %9
+  end
+  ret 0
+end
+
+// Sum `vals[i]` for all sorted `keys[i]` (`0 <= i < count`) in inclusive range `[lo, hi]`.
+fn btree_range_sum %0:ro<u64> %1:ro<u64> %2:usize %3:u64 %4:u64 -> u64
+  %5:usize = len %0
+  %6:usize = len %1
+  %7:usize = min %5 %6
+  guard <= %2 %7
+  %8:bool = lt %4 %3
+  if_cond %8
+    ret 0
+  end
+  %9:usize = call btree_node_search %0 %2 %3
+  %10:usize = call btree_node_upper_bound %0 %2 %4
+  %11:usize = min %9 %2
+  %12:usize = min %10 %2
+  var %13:u64 = 0
+  %14:bool = lt %11 %12
+  if_cond %14
+    for_range %15 %11 %12
+      %16:u64 = ld %1 %15
+      %17:u64 = add %13 %16
+      set %13 = %17
+    end
+  end
+  ret %13
+end
+
+// Cache-aligned 2-level B-Tree multi-key block search with 2D affine bounds proof.
+//   %0:ro<u64> = parent separator keys (sep[b] = maximum key of leaf block b)
+//   %1:ro<u64> = flattened leaf blocks (`num_blocks * block_size` sorted keys)
+//   %2:usize   = `num_blocks`
+//   %3:usize   = `block_size` (e.g. 16 keys = 128 B cache-aligned leaf block)
+//   %4:u64     = `target`
+// Returns global lower-bound index in `0..=(num_blocks * block_size)`.
+fn btree_block_search_2level %0:ro<u64> %1:ro<u64> %2:usize %3:usize %4:u64 -> usize
+  %5:usize = len %0
+  %6:usize = len %1
+  guard <= %2 %5
+  %7:usize = mul_checked %2 %3
+  guard <= %7 %6
+  %8:bool = eq %2 0
+  if_cond %8
+    ret 0
+  end
+  %9:bool = eq %3 0
+  if_cond %9
+    ret 0
+  end
+  %10:usize = call btree_node_search %0 %2 %4
+  %11:bool = lt %10 %2
+  if_cond %11
+    %12:usize = mul %10 %3
+    var %13:usize = 0
+    for_range %14 0 %3
+      %15:usize = add %12 %14
+      %16:u64 = ld %1 %15
+      %17:bool = lt %16 %4
+      %18:usize = sel %17 1 0
+      %19:usize = add %13 %18
+      set %13 = %19
+    end
+    %20:usize = add %12 %13
+    ret %20
+  end
+  ret %7
+end
+
+// Internal helper: 4-way lockstep MLP Shar binary search (Conservation-of-Span 0-BC proof).
+fn btree_lower_bound_quad %0:ro<u64> %1:u64 %2:u64 %3:u64 %4:u64 -> u64
+  %5:usize = len %0
+  guard <= 1 %5
+  var %6:usize = 0
+  var %7:usize = 0
+  var %8:usize = 0
+  var %9:usize = 0
+  var %10:usize = %5
+  while_lt 1 %10
+    %11:usize = shr %10 1
+    %12:usize = add %6 %11
+    %13:usize = add %7 %11
+    %14:usize = add %8 %11
+    %15:usize = add %9 %11
+    %16:u64 = ld %0 %12
+    %17:u64 = ld %0 %13
+    %18:u64 = ld %0 %14
+    %19:u64 = ld %0 %15
+    %20:bool = lt %16 %1
+    %21:bool = lt %17 %2
+    %22:bool = lt %18 %3
+    %23:bool = lt %19 %4
+    %24:usize = sel %20 %12 %6
+    %25:usize = sel %21 %13 %7
+    %26:usize = sel %22 %14 %8
+    %27:usize = sel %23 %15 %9
+    %28:usize = sub %10 %11
+    set %6 = %24
+    set %7 = %25
+    set %8 = %26
+    set %9 = %27
+    set %10 = %28
+  end
+  %29:u64 = ld %0 %6
+  %30:u64 = ld %0 %7
+  %31:u64 = ld %0 %8
+  %32:u64 = ld %0 %9
+  %33:bool = lt %29 %1
+  %34:bool = lt %30 %2
+  %35:bool = lt %31 %3
+  %36:bool = lt %32 %4
+  %37:u64 = sel %33 1 0
+  %38:u64 = sel %34 1 0
+  %39:u64 = sel %35 1 0
+  %40:u64 = sel %36 1 0
+  %41:u64 = cast u64 %6
+  %42:u64 = cast u64 %7
+  %43:u64 = cast u64 %8
+  %44:u64 = cast u64 %9
+  %45:u64 = add %41 %37
+  %46:u64 = add %42 %38
+  %47:u64 = add %43 %39
+  %48:u64 = add %44 %40
+  %49:u64 = add %45 %46
+  %50:u64 = add %47 %48
+  %51:u64 = add %49 %50
+  ret %51
+end
+
+// 4-way lockstep MLP batch lower-bound lookup over sorted keys `%0` for queries `%1`.
+// Returns sum of lower-bound indices across all queries.
+fn btree_batch_lower_bound %0:ro<u64> %1:ro<u64> -> u64
+  %2:usize = len %0
+  %3:usize = len %1
+  guard <= 1 %2
+  %4:usize = shr %3 2
+  %5:usize = mul_checked %4 4
+  guard <= %5 %3
+  var %6:u64 = 0
+  for_range %7 0 %4
+    %8:usize = mul %7 4
+    %9:usize = add %8 0
+    %10:usize = add %8 1
+    %11:usize = add %8 2
+    %12:usize = add %8 3
+    %13:u64 = ld %1 %9
+    %14:u64 = ld %1 %10
+    %15:u64 = ld %1 %11
+    %16:u64 = ld %1 %12
+    %17:u64 = call btree_lower_bound_quad %0 %13 %14 %15 %16
+    %18:u64 = add %6 %17
+    set %6 = %18
+  end
+  for_range %19 %5 %3
+    %20:u64 = ld %1 %19
+    %21:usize = call btree_node_search %0 %2 %20
+    %22:u64 = cast u64 %21
+    %23:u64 = add %6 %22
+    set %6 = %23
+  end
+  ret %6
+end

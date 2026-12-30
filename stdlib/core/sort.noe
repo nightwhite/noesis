@@ -1,0 +1,898 @@
+!N2
+
+// ============================================================================
+// noesis::core::sort — Zero-Unsafe In-Place Hybrid Quicksort, Branchless
+//                      Sorting Networks & Sortedness Verifier
+// ============================================================================
+// True `no_std`, 0 `unsafe`, 0 runtime bounds checks, 0 heap allocations.
+//
+// Features:
+//   - Arena-backed explicit work stack (`arena_alloc`, 128 frames, depth <= 64).
+//   - Branchless Median-of-3 & Tukey's Ninther pivot selection.
+//   - Inlined Branchless Cyclic Lomuto Partition + equal-element isolation.
+//   - Optimal branchless register sorting networks (len <= 16: 2/3/4, 19-CAS 8, 60-CAS 16).
+//   - Adaptive O(N) sorted / reverse-sorted fast paths + O(N log N) Heapsort fallback.
+//   - `is_sorted`: linear 0-BC non-decreasing order verifier.
+
+// Linear O(N) verifier checking `a[0] <= a[1] <= ... <= a[n-1]` (0-BC).
+fn is_sorted %0:ro<u64> -> bool
+  %1:usize = len %0
+  %2:bool = le %1 1
+  if_cond %2
+    ret true
+  end
+  for_range %3 1 %1
+    %4:usize = sub %3 1
+    %5:u64 = ld %0 %4
+    %6:u64 = ld %0 %3
+    %7:bool = lt %6 %5
+    if_cond %7
+      ret false
+    end
+  end
+  ret true
+end
+
+// Helper 1: Branchless 3-element median index
+fn median3_idx %0:ro<u64> %1:usize %2:usize %3:usize -> usize
+  %4:usize = len %0
+  %5:bool = lt %1 %4
+  if_cond %5
+    %6:bool = lt %2 %4
+    if_cond %6
+      %7:bool = lt %3 %4
+      if_cond %7
+        %8:u64 = ld %0 %1
+        %9:u64 = ld %0 %2
+        %10:u64 = ld %0 %3
+        %11:bool = lt %8 %9
+        %12:u64 = sel %11 %8 %9
+        %13:u64 = sel %11 %9 %8
+        %14:usize = sel %11 %1 %2
+        %15:usize = sel %11 %2 %1
+        %16:bool = lt %13 %10
+        %17:u64 = sel %16 %13 %10
+        %18:usize = sel %16 %15 %3
+        %19:bool = lt %12 %17
+        %20:usize = sel %19 %18 %14
+        ret %20
+      end
+    end
+  end
+  ret %1
+end
+
+// Helper 2: Optimal Branchless Sorting Networks for len <= 16 (0 loops, 0-BC)
+fn sort_le16 %0:mut<u64> %1:usize %2:usize -> usize
+  %3:usize = len %0
+  guard <= %2 %3
+  %4:bool = lt %1 %2
+  if_cond %4
+    %5:usize = sub %2 %1
+    %6:bool = le %5 1
+    if_cond %6
+      ret 0
+    end
+    split_mut %0 %1 -> %7 %8
+    %9:usize = len %8
+    %10:bool = le %5 %9
+    if_cond %10
+      split_mut %8 %5 -> %11 %12
+      %13:bool = le %5 8
+      if_cond %13
+        %14:bool = eq %5 2
+        if_cond %14
+          %15:u64 = ld %11 0
+          %16:u64 = ld %11 1
+          %17:u64 = min %15 %16
+          %18:u64 = max %15 %16
+          st %11 0 %17
+          st %11 1 %18
+          ret 0
+        end
+        %19:bool = eq %5 3
+        if_cond %19
+          %20:u64 = ld %11 0
+          %21:u64 = ld %11 1
+          %22:u64 = ld %11 2
+          %23:u64 = min %20 %21
+          %24:u64 = max %20 %21
+          %25:u64 = min %24 %22
+          %26:u64 = max %24 %22
+          %27:u64 = min %23 %25
+          %28:u64 = max %23 %25
+          st %11 0 %27
+          st %11 1 %28
+          st %11 2 %26
+          ret 0
+        end
+        %29:bool = eq %5 4
+        if_cond %29
+          %30:u64 = ld %11 0
+          %31:u64 = ld %11 1
+          %32:u64 = ld %11 2
+          %33:u64 = ld %11 3
+          %34:u64 = min %30 %31
+          %35:u64 = max %30 %31
+          %36:u64 = min %32 %33
+          %37:u64 = max %32 %33
+          %38:u64 = min %34 %36
+          %39:u64 = max %34 %36
+          %40:u64 = min %35 %37
+          %41:u64 = max %35 %37
+          %42:u64 = min %39 %40
+          %43:u64 = max %39 %40
+          st %11 0 %38
+          st %11 1 %42
+          st %11 2 %43
+          st %11 3 %41
+          ret 0
+        end
+        // 5 <= m <= 8: 19-CAS optimal network
+        %44:bool = le 5 %5
+        if_cond %44
+          %45:usize = sub %5 1
+          %46:u64 = ld %11 0
+          %47:u64 = ld %11 1
+          %48:u64 = ld %11 2
+          %49:u64 = ld %11 3
+          %50:u64 = ld %11 4
+          %51:usize = min 5 %45
+          %52:usize = min 6 %45
+          %53:usize = min 7 %45
+          %54:u64 = ld %11 %51
+          %55:u64 = ld %11 %52
+          %56:u64 = ld %11 %53
+          %57:bool = lt 5 %5
+          %58:bool = lt 6 %5
+          %59:bool = lt 7 %5
+          %254:u64 = sel %57 %54 0xFFFFFFFFFFFFFFFF
+          %255:u64 = sel %58 %55 0xFFFFFFFFFFFFFFFF
+          %256:u64 = sel %59 %56 0xFFFFFFFFFFFFFFFF
+          %60:u64 = min %46 %47
+          %61:u64 = max %46 %47
+          %62:u64 = min %48 %49
+          %63:u64 = max %48 %49
+          %64:u64 = min %50 %254
+          %65:u64 = max %50 %254
+          %66:u64 = min %255 %256
+          %67:u64 = max %255 %256
+          %68:u64 = min %60 %62
+          %69:u64 = max %60 %62
+          %70:u64 = min %61 %63
+          %71:u64 = max %61 %63
+          %72:u64 = min %64 %66
+          %73:u64 = max %64 %66
+          %74:u64 = min %65 %67
+          %75:u64 = max %65 %67
+          %76:u64 = min %70 %69
+          %77:u64 = max %70 %69
+          %78:u64 = min %74 %73
+          %79:u64 = max %74 %73
+          %80:u64 = min %68 %72
+          %81:u64 = max %68 %72
+          %82:u64 = min %71 %75
+          %83:u64 = max %71 %75
+          %84:u64 = min %76 %78
+          %85:u64 = max %76 %78
+          %86:u64 = min %77 %79
+          %87:u64 = max %77 %79
+          %88:u64 = min %84 %81
+          %89:u64 = max %84 %81
+          %90:u64 = min %82 %87
+          %91:u64 = max %82 %87
+          %92:u64 = min %86 %89
+          %93:u64 = max %86 %89
+          %94:u64 = min %90 %85
+          %95:u64 = max %90 %85
+          %96:u64 = min %94 %93
+          %97:u64 = max %94 %93
+          st %11 %53 %83
+          st %11 %52 %91
+          st %11 %51 %95
+          st %11 4 %97
+          st %11 3 %96
+          st %11 2 %92
+          st %11 1 %88
+          st %11 0 %80
+        end
+        ret 0
+      end
+      // 9 <= m <= 16: Green's 60-CAS optimal 16-element sorting network
+      %99:bool = le 9 %5
+      if_cond %99
+        %257:usize = sub %5 1
+        %100:u64 = ld %11 0
+        %101:u64 = ld %11 1
+        %102:u64 = ld %11 2
+        %103:u64 = ld %11 3
+        %104:u64 = ld %11 4
+        %105:u64 = ld %11 5
+        %106:u64 = ld %11 6
+        %107:u64 = ld %11 7
+        %108:u64 = ld %11 8
+        %240:usize = min 9 %257
+        %241:usize = min 10 %257
+        %242:usize = min 11 %257
+        %243:usize = min 12 %257
+        %244:usize = min 13 %257
+        %245:usize = min 14 %257
+        %246:usize = min 15 %257
+        %247:u64 = ld %11 %240
+        %248:u64 = ld %11 %241
+        %249:u64 = ld %11 %242
+        %250:u64 = ld %11 %243
+        %251:u64 = ld %11 %244
+        %252:u64 = ld %11 %245
+        %253:u64 = ld %11 %246
+        %258:bool = lt 9 %5
+        %259:bool = lt 10 %5
+        %260:bool = lt 11 %5
+        %261:bool = lt 12 %5
+        %262:bool = lt 13 %5
+        %263:bool = lt 14 %5
+        %264:bool = lt 15 %5
+        %109:u64 = sel %258 %247 0xFFFFFFFFFFFFFFFF
+        %110:u64 = sel %259 %248 0xFFFFFFFFFFFFFFFF
+        %111:u64 = sel %260 %249 0xFFFFFFFFFFFFFFFF
+        %112:u64 = sel %261 %250 0xFFFFFFFFFFFFFFFF
+        %113:u64 = sel %262 %251 0xFFFFFFFFFFFFFFFF
+        %114:u64 = sel %263 %252 0xFFFFFFFFFFFFFFFF
+        %115:u64 = sel %264 %253 0xFFFFFFFFFFFFFFFF
+        %120:u64 = min %100 %101
+        %121:u64 = max %100 %101
+        %122:u64 = min %102 %103
+        %123:u64 = max %102 %103
+        %124:u64 = min %104 %105
+        %125:u64 = max %104 %105
+        %126:u64 = min %106 %107
+        %127:u64 = max %106 %107
+        %128:u64 = min %108 %109
+        %129:u64 = max %108 %109
+        %130:u64 = min %110 %111
+        %131:u64 = max %110 %111
+        %132:u64 = min %112 %113
+        %133:u64 = max %112 %113
+        %134:u64 = min %114 %115
+        %135:u64 = max %114 %115
+        %136:u64 = min %120 %122
+        %137:u64 = max %120 %122
+        %138:u64 = min %121 %123
+        %139:u64 = max %121 %123
+        %140:u64 = min %124 %126
+        %141:u64 = max %124 %126
+        %142:u64 = min %125 %127
+        %143:u64 = max %125 %127
+        %144:u64 = min %128 %130
+        %145:u64 = max %128 %130
+        %146:u64 = min %129 %131
+        %147:u64 = max %129 %131
+        %148:u64 = min %132 %134
+        %149:u64 = max %132 %134
+        %150:u64 = min %133 %135
+        %151:u64 = max %133 %135
+        %152:u64 = min %136 %140
+        %153:u64 = max %136 %140
+        %154:u64 = min %138 %142
+        %155:u64 = max %138 %142
+        %156:u64 = min %137 %141
+        %157:u64 = max %137 %141
+        %158:u64 = min %139 %143
+        %159:u64 = max %139 %143
+        %160:u64 = min %144 %148
+        %161:u64 = max %144 %148
+        %162:u64 = min %146 %150
+        %163:u64 = max %146 %150
+        %164:u64 = min %145 %149
+        %165:u64 = max %145 %149
+        %166:u64 = min %147 %151
+        %167:u64 = max %147 %151
+        %168:u64 = min %152 %160
+        %169:u64 = max %152 %160
+        %170:u64 = min %154 %162
+        %171:u64 = max %154 %162
+        %172:u64 = min %156 %164
+        %173:u64 = max %156 %164
+        %174:u64 = min %158 %166
+        %175:u64 = max %158 %166
+        %176:u64 = min %153 %161
+        %177:u64 = max %153 %161
+        %178:u64 = min %155 %163
+        %179:u64 = max %155 %163
+        %180:u64 = min %157 %165
+        %181:u64 = max %157 %165
+        %182:u64 = min %159 %167
+        %183:u64 = max %159 %167
+        %184:u64 = min %178 %173
+        %185:u64 = max %178 %173
+        %186:u64 = min %180 %171
+        %187:u64 = max %180 %171
+        %188:u64 = min %174 %177
+        %189:u64 = max %174 %177
+        %190:u64 = min %179 %181
+        %191:u64 = max %179 %181
+        %192:u64 = min %182 %175
+        %193:u64 = max %182 %175
+        %194:u64 = min %170 %172
+        %195:u64 = max %170 %172
+        %196:u64 = min %176 %169
+        %197:u64 = max %176 %169
+        %198:u64 = min %194 %196
+        %199:u64 = max %194 %196
+        %200:u64 = min %192 %190
+        %201:u64 = max %192 %190
+        %202:u64 = min %195 %197
+        %203:u64 = max %195 %197
+        %204:u64 = min %193 %191
+        %205:u64 = max %193 %191
+        %206:u64 = min %202 %199
+        %207:u64 = max %202 %199
+        %208:u64 = min %184 %186
+        %209:u64 = max %184 %186
+        %210:u64 = min %187 %185
+        %211:u64 = max %187 %185
+        %212:u64 = min %204 %201
+        %213:u64 = max %204 %201
+        %214:u64 = min %188 %203
+        %215:u64 = max %188 %203
+        %216:u64 = min %200 %189
+        %217:u64 = max %200 %189
+        %218:u64 = min %209 %215
+        %219:u64 = max %209 %215
+        %220:u64 = min %211 %217
+        %221:u64 = max %211 %217
+        %222:u64 = min %214 %208
+        %223:u64 = max %214 %208
+        %224:u64 = min %216 %210
+        %225:u64 = max %216 %210
+        %226:u64 = min %222 %207
+        %227:u64 = max %222 %207
+        %228:u64 = min %223 %218
+        %229:u64 = max %223 %218
+        %230:u64 = min %224 %219
+        %231:u64 = max %224 %219
+        %232:u64 = min %225 %220
+        %233:u64 = max %225 %220
+        %234:u64 = min %212 %221
+        %235:u64 = max %212 %221
+        %236:u64 = min %229 %230
+        %237:u64 = max %229 %230
+        %238:u64 = min %231 %232
+        %239:u64 = max %231 %232
+        st %11 %246 %183
+        st %11 %245 %205
+        st %11 %244 %213
+        st %11 %243 %235
+        st %11 %242 %234
+        st %11 %241 %233
+        st %11 %240 %239
+        st %11 8 %238
+        st %11 7 %237
+        st %11 6 %236
+        st %11 5 %228
+        st %11 4 %227
+        st %11 3 %226
+        st %11 2 %206
+        st %11 1 %198
+        st %11 0 %168
+      end
+    end
+  end
+  ret 0
+end
+
+// Helper 3: Backward-stepping insertion sort on [lo, hi) (0-BC)
+fn insertion_sort_range %0:mut<u64> %1:usize %2:usize -> usize
+  %3:usize = len %0
+  guard <= %2 %3
+  %4:bool = lt %1 %2
+  if_cond %4
+    %5:usize = add %1 1
+    for_range %6 %5 %2
+      %7:u64 = ld %0 %6
+      %8:usize = sub %6 1
+      %9:u64 = ld %0 %8
+      %10:bool = lt %7 %9
+      if_cond %10
+        st %0 %6 %9
+        var %11:usize = %8
+        while_lt %1 %11
+          %12:usize = sub %11 1
+          %13:u64 = ld %0 %12
+          %14:bool = le %13 %7
+          if_cond %14
+            break_loop
+          end
+          st %0 %11 %13
+          set %11 = %12
+        end
+        st %0 %11 %7
+      end
+    end
+  end
+  ret 0
+end
+
+// Helper 4: Bounded partial insertion sort (budget = 8 shifts)
+fn partial_insertion_sort %0:mut<u64> %1:usize %2:usize -> usize
+  %3:usize = len %0
+  guard <= %2 %3
+  %4:bool = lt %1 %2
+  if_cond %4
+    var %5:usize = 0
+    %6:usize = add %1 1
+    for_range %7 %6 %2
+      %8:u64 = ld %0 %7
+      %9:usize = sub %7 1
+      %10:u64 = ld %0 %9
+      %11:bool = lt %8 %10
+      if_cond %11
+        st %0 %7 %10
+        var %12:usize = %9
+        %13:usize = add %5 1
+        set %5 = %13
+        while_lt %1 %12
+          %14:usize = sub %12 1
+          %15:u64 = ld %0 %14
+          %16:bool = le %15 %8
+          if_cond %16
+            break_loop
+          end
+          st %0 %12 %15
+          set %12 = %14
+          %17:usize = add %5 1
+          set %5 = %17
+        end
+        st %0 %12 %8
+        %18:bool = lt 8 %5
+        if_cond %18
+          ret 0
+        end
+      end
+    end
+  end
+  ret 1
+end
+
+// Helper 5: O(N) reverse-sorted detector & in-place reverser
+fn try_reverse_descending %0:mut<u64> %1:usize %2:usize -> usize
+  %3:usize = len %0
+  guard <= %2 %3
+  %4:bool = lt %1 %2
+  if_cond %4
+    %5:usize = add %1 1
+    for_range %6 %5 %2
+      %7:usize = sub %6 1
+      %8:u64 = ld %0 %7
+      %9:u64 = ld %0 %6
+      %10:bool = lt %8 %9
+      if_cond %10
+        ret 0
+      end
+    end
+    var %11:usize = %1
+    var %12:usize = %2
+    while_lt %11 %12
+      %13:usize = sub %12 1
+      %14:bool = lt %11 %13
+      if_cond %14
+        %15:u64 = ld %0 %11
+        %16:u64 = ld %0 %13
+        st %0 %11 %16
+        st %0 %13 %15
+        %17:usize = add %11 1
+        set %11 = %17
+        set %12 = %13
+      else_br
+        break_loop
+      end
+    end
+    ret 1
+  end
+  ret 0
+end
+
+// Helper 6 & 7: In-place Heapsort fallback on [lo, hi) via `split_mut` (0-BC)
+fn sift_down %0:mut<u64> %1:usize %2:usize -> usize
+  %3:usize = len %0
+  guard <= %2 %3
+  %4:bool = lt %1 %2
+  if_cond %4
+    var %5:usize = %1
+    while_lt %5 %2
+      %6:usize = shl %5 1
+      %7:usize = add %6 1
+      %8:bool = lt %5 %7
+      if_cond %8
+        %9:bool = lt %7 %2
+        if_cond %9
+          %10:u64 = ld %0 %5
+          %11:u64 = ld %0 %7
+          var %12:usize = %7
+          var %13:u64 = %11
+          %14:usize = add %7 1
+          %15:bool = lt %14 %2
+          if_cond %15
+            %16:u64 = ld %0 %14
+            %17:bool = lt %11 %16
+            %18:usize = sel %17 %14 %7
+            %19:u64 = sel %17 %16 %11
+            set %12 = %18
+            set %13 = %19
+          end
+          %20:bool = lt %10 %13
+          if_cond %20
+            st %0 %5 %13
+            st %0 %12 %10
+            set %5 = %12
+          else_br
+            break_loop
+          end
+        else_br
+          break_loop
+        end
+      else_br
+        break_loop
+      end
+    end
+  end
+  ret 0
+end
+
+fn heapsort_range %0:mut<u64> %1:usize %2:usize -> usize
+  %3:usize = len %0
+  guard <= %2 %3
+  %4:bool = lt %1 %2
+  if_cond %4
+    %5:usize = sub %2 %1
+    %6:bool = lt 1 %5
+    if_cond %6
+      split_mut %0 %1 -> %7 %8
+      %9:usize = len %8
+      %10:bool = le %5 %9
+      if_cond %10
+        split_mut %8 %5 -> %11 %12
+        %13:usize = shr %5 1
+        var %14:usize = %13
+        while_lt 0 %14
+          %15:usize = sub %14 1
+          %16:usize = call sift_down %11 %15 %5
+          set %14 = %15
+        end
+        var %17:usize = %5
+        while_lt 1 %17
+          %18:usize = sub %17 1
+          %19:u64 = ld %11 0
+          %20:u64 = ld %11 %18
+          st %11 0 %20
+          st %11 %18 %19
+          %21:usize = call sift_down %11 0 %18
+          set %17 = %18
+        end
+      end
+    end
+  end
+  ret 0
+end
+
+// Helper 8: Branchless Cyclic Lomuto Equal-Element Isolation (<= piv vs > piv)
+fn partition_equal_left %0:mut<u64> %1:usize %2:usize %3:u64 -> usize
+  %4:usize = len %0
+  guard <= %2 %4
+  %5:bool = lt %1 %2
+  if_cond %5
+    %6:u64 = ld %0 %1
+    var %7:usize = %1
+    %8:usize = add %1 1
+    for_range %9 %8 %2
+      %10:u64 = ld %0 %9
+      %11:u64 = ld %0 %7
+      %12:usize = sub %9 1
+      st %0 %12 %11
+      st %0 %7 %10
+      %13:bool = le %10 %3
+      %14:usize = add %7 1
+      %15:usize = sel %13 %14 %7
+      set %7 = %15
+    end
+    %16:usize = sub %2 1
+    %17:usize = min %7 %16
+    %18:u64 = ld %0 %17
+    st %0 %16 %18
+    st %0 %17 %6
+    %19:bool = le %6 %3
+    %20:usize = add %17 1
+    %21:usize = sel %19 %20 %17
+    ret %21
+  end
+  ret %1
+end
+
+// Helper 9: Deterministic pattern breaker for badly skewed partitions
+fn break_patterns %0:mut<u64> %1:usize %2:usize -> usize
+  %3:usize = len %0
+  guard <= %2 %3
+  %4:bool = lt %1 %2
+  if_cond %4
+    %5:usize = sub %2 %1
+    %6:bool = le 8 %5
+    if_cond %6
+      %7:usize = shr %5 1
+      %8:usize = add %1 %7
+      %9:usize = shr %5 2
+      %10:usize = add %1 %9
+      %11:usize = sub %2 1
+      %12:u64 = ld %0 %1
+      %13:u64 = ld %0 %10
+      st %0 %1 %13
+      st %0 %10 %12
+      %14:u64 = ld %0 %8
+      %15:u64 = ld %0 %11
+      st %0 %8 %15
+      st %0 %11 %14
+    end
+  end
+  ret 0
+end
+
+// In-place adaptive hybrid quicksort (`sort_u64`) using `arena_alloc` work stack (0 heap allocs).
+fn sort_u64 %0:mut<u64> %1:arena -> void
+  %2:usize = len %0
+  %3:bool = le %2 1
+  if_cond %3
+    ret
+  end
+  %4:bool = le %2 16
+  if_cond %4
+    %5:usize = call sort_le16 %0 0 %2
+    ret
+  end
+  arena_alloc %6:mut<usize> %1 128
+  arena_alloc %7:mut<usize> %1 128
+  arena_alloc %8:mut<u8> %1 128
+  var %9:usize = 2
+  var %10:usize = %2
+  while_lt 1 %10
+    %11:usize = shr %10 1
+    set %10 = %11
+    %12:usize = add %9 1
+    set %9 = %12
+  end
+  %13:u8 = cast u8 %9
+  var %14:usize = 1
+  st %6 0 0
+  st %7 0 %2
+  st %8 0 %13
+  while_lt 0 %14
+    %15:usize = sub %14 1
+    set %14 = %15
+    %16:usize = ld %6 %14
+    %17:usize = ld %7 %14
+    %18:u8 = ld %8 %14
+    %19:usize = min %17 %2
+    var %20:usize = %16
+    var %21:usize = %19
+    %22:usize = cast usize %18
+    var %23:usize = %22
+    while_lt %20 %21
+      %24:usize = sub %21 %20
+      %25:bool = le %24 16
+      if_cond %25
+        %136:bool = lt 1 %24
+        if_cond %136
+          %26:usize = call sort_le16 %0 %20 %21
+        end
+        break_loop
+      end
+      %27:bool = eq %23 0
+      if_cond %27
+        %28:usize = call heapsort_range %0 %20 %21
+        break_loop
+      end
+      %29:usize = shr %24 1
+      %30:usize = add %20 %29
+      %31:usize = sub %21 1
+      %32:bool = le 2048 %24
+      if_cond %32
+        %33:usize = add %20 1
+        %34:bool = lt %33 %21
+        if_cond %34
+          %35:bool = lt 0 %30
+          if_cond %35
+            %36:bool = lt 0 %31
+            if_cond %36
+              %37:usize = sub %30 1
+              %38:usize = sub %31 1
+              %39:u64 = ld %0 %20
+              %40:u64 = ld %0 %33
+              %41:u64 = ld %0 %37
+              %42:u64 = ld %0 %30
+              %43:u64 = ld %0 %38
+              %44:u64 = ld %0 %31
+              %45:bool = le %39 %40
+              if_cond %45
+                %46:bool = le %41 %42
+                if_cond %46
+                  %47:bool = le %43 %44
+                  if_cond %47
+                    %48:usize = call partial_insertion_sort %0 %20 %21
+                    %49:bool = eq %48 1
+                    if_cond %49
+                      break_loop
+                    end
+                  end
+                end
+              else_br
+                %50:bool = ge %41 %42
+                if_cond %50
+                  %51:bool = ge %43 %44
+                  if_cond %51
+                    %52:usize = call try_reverse_descending %0 %20 %21
+                    %53:bool = eq %52 1
+                    if_cond %53
+                      break_loop
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+      var %54:usize = %30
+      %55:bool = lt 48 %24
+      if_cond %55
+        %56:bool = lt %20 %30
+        if_cond %56
+          %57:usize = sub %30 %20
+          %58:usize = shr %57 1
+          %59:usize = add %20 %58
+          %60:usize = sub %21 %30
+          %61:usize = shr %60 1
+          %62:usize = add %30 %61
+          %63:bool = lt %20 %59
+          if_cond %63
+            %64:usize = sub %59 %20
+            %65:usize = shr %64 1
+            %66:usize = add %20 %65
+            %67:bool = lt %59 %30
+            if_cond %67
+              %68:usize = sub %30 %59
+              %69:usize = shr %68 1
+              %70:usize = add %59 %69
+              %71:bool = lt %30 %62
+              if_cond %71
+                %72:usize = sub %62 %30
+                %73:usize = shr %72 1
+                %74:usize = add %30 %73
+                %75:usize = sub %21 %62
+                %76:usize = shr %75 1
+                %77:usize = add %62 %76
+                %78:usize = call median3_idx %0 %20 %70 %62
+                %79:usize = call median3_idx %0 %66 %30 %77
+                %80:usize = call median3_idx %0 %59 %74 %31
+                %81:usize = call median3_idx %0 %78 %79 %80
+                set %54 = %81
+              end
+            end
+          end
+        end
+      else_br
+        %82:usize = call median3_idx %0 %20 %30 %31
+        set %54 = %82
+      end
+      %83:usize = min %54 %31
+      %84:u64 = ld %0 %20
+      %85:u64 = ld %0 %83
+      st %0 %20 %85
+      st %0 %83 %84
+      %86:bool = lt 0 %20
+      if_cond %86
+        %87:usize = sub %20 1
+        %88:u64 = ld %0 %87
+        %89:bool = eq %88 %85
+        if_cond %89
+          %90:bool = eq %85 0xFFFFFFFFFFFFFFFF
+          if_cond %90
+            break_loop
+          end
+          %91:usize = call partition_equal_left %0 %20 %21 %85
+          %92:usize = min %91 %21
+          set %20 = %92
+          continue_loop
+        end
+      end
+      %93:usize = add %20 1
+      %94:bool = lt %93 %21
+      if_cond %94
+        %95:u64 = ld %0 %93
+        var %96:usize = %93
+        %97:usize = add %93 1
+        for_range %98 %97 %21
+          %99:u64 = ld %0 %98
+          %100:u64 = ld %0 %96
+          %101:usize = sub %98 1
+          st %0 %101 %100
+          st %0 %96 %99
+          %102:bool = lt %99 %85
+          %103:usize = add %96 1
+          %104:usize = sel %102 %103 %96
+          set %96 = %104
+        end
+        %105:usize = min %96 %31
+        %106:u64 = ld %0 %105
+        st %0 %31 %106
+        st %0 %105 %95
+        %107:bool = lt %95 %85
+        %108:usize = add %105 1
+        %109:usize = sel %107 %108 %105
+        %110:usize = max %109 %93
+        %111:usize = sub %110 1
+        %112:bool = lt %20 %111
+        if_cond %112
+          %113:u64 = ld %0 %111
+          st %0 %20 %113
+          st %0 %111 %85
+        end
+        %114:usize = sub %111 %20
+        %115:usize = sub %21 %110
+        %116:bool = eq %114 0
+        if_cond %116
+          %117:bool = eq %85 0xFFFFFFFFFFFFFFFF
+          if_cond %117
+            break_loop
+          end
+          %118:usize = call partition_equal_left %0 %110 %21 %85
+          %119:usize = min %118 %21
+          set %20 = %119
+          continue_loop
+        end
+        %120:usize = shr %24 3
+        %121:bool = lt %114 %120
+        %122:bool = lt %115 %120
+        %123:bool = or %121 %122
+        if_cond %123
+          %124:bool = lt 0 %23
+          if_cond %124
+            %125:usize = sub %23 1
+            set %23 = %125
+          end
+          %126:usize = call break_patterns %0 %20 %111
+          %127:usize = call break_patterns %0 %110 %21
+        end
+        %128:u8 = cast u8 %23
+        %129:bool = lt %115 %114
+        if_cond %129
+          %130:bool = lt 1 %114
+          if_cond %130
+            %131:bool = lt %14 128
+            if_cond %131
+              st %6 %14 %20
+              st %7 %14 %111
+              st %8 %14 %128
+              %132:usize = add %14 1
+              set %14 = %132
+            end
+          end
+          set %20 = %110
+        else_br
+          %133:bool = lt 1 %115
+          if_cond %133
+            %134:bool = lt %14 128
+            if_cond %134
+              st %6 %14 %110
+              st %7 %14 %21
+              st %8 %14 %128
+              %135:usize = add %14 1
+              set %14 = %135
+            end
+          end
+          set %21 = %111
+        end
+      else_br
+        break_loop
+      end
+    end
+  end
+  ret
+end

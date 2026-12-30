@@ -1,0 +1,709 @@
+!N2
+
+// ============================================================================
+// noesis::core::blake3 — Zero-Unsafe Official BLAKE3-256 Single-Chunk Hasher
+// ============================================================================
+// True `no_std`, 0 `unsafe`, 0 runtime bounds checks, 0 heap allocations, 0 arena needed.
+//
+// Implements the exact official BLAKE3-256 specification (7 rounds, 64-byte blocks,
+// up to 1024-byte single chunk, IV, message permutation, flags CHUNK_START/CHUNK_END/ROOT).
+// Matches `noesis::blake3_256` and official BLAKE3 test vectors byte-for-byte!
+//
+// Error codes (`res<usize, u32>`):
+//   1 = BLAKE3_ERR_BUF_TOO_SMALL (cv < 8, block < 16, out < 16 words or out < 32 bytes)
+//   2 = BLAKE3_ERR_INPUT_TOO_LONG (`blake3_hash_short` requires `len(input) <= 1024`)
+
+// Helper: Load 4 little-endian bytes from `%0` starting at `%1`, zero-padding past `%2`.
+fn blake3_load_le32 %0:ro<u8> %1:usize %2:usize -> u32
+  %3:usize = len %0
+  guard <= %2 %3
+  var %4:u32 = 0
+  %5:bool = lt %1 %2
+  if_cond %5
+    %6:u8 = ld %0 %1
+    %7:u32 = cast u32 %6
+    set %4 = %7
+  end
+  %8:usize = add %1 1
+  %9:bool = lt %8 %2
+  if_cond %9
+    %10:u8 = ld %0 %8
+    %11:u32 = cast u32 %10
+    %12:u32 = shl %11 8
+    %13:u32 = or %4 %12
+    set %4 = %13
+  end
+  %14:usize = add %1 2
+  %15:bool = lt %14 %2
+  if_cond %15
+    %16:u8 = ld %0 %14
+    %17:u32 = cast u32 %16
+    %18:u32 = shl %17 16
+    %19:u32 = or %4 %18
+    set %4 = %19
+  end
+  %20:usize = add %1 3
+  %21:bool = lt %20 %2
+  if_cond %21
+    %22:u8 = ld %0 %20
+    %23:u32 = cast u32 %22
+    %24:u32 = shl %23 24
+    %25:u32 = or %4 %24
+    set %4 = %25
+  end
+  ret %4
+end
+
+// Helper: Store a `u32` as 4 little-endian bytes into `%0[%1..%1+4]`.
+fn blake3_store_le32 %0:mut<u8> %1:usize %2:u32 -> void
+  %3:usize = len %0
+  %4:usize = add %1 4
+  guard <= %4 %3
+  %5:u8 = cast u8 %2
+  %6:u32 = shr %2 8
+  %7:u8 = cast u8 %6
+  %8:u32 = shr %2 16
+  %9:u8 = cast u8 %8
+  %10:u32 = shr %2 24
+  %11:u8 = cast u8 %10
+  %12:usize = add %1 1
+  %13:usize = add %1 2
+  %14:usize = add %1 3
+  st %0 %1 %5
+  st %0 %12 %7
+  st %0 %13 %9
+  st %0 %14 %11
+  ret
+end
+
+// Official BLAKE3 7-round block compression function.
+//   %0:ro<u32>  = input chaining value (len >= 8)
+//   %1:ro<u32>  = 16 message block words (len >= 16)
+//   %2:u64      = chunk/output counter
+//   %3:u32      = block_len (0..=64)
+//   %4:u32      = domain flags (CHUNK_START=1, CHUNK_END=2, PARENT=4, ROOT=8)
+//   %5:mut<u32> = 16-word output state buffer (len >= 16)
+// Returns `ok 16` or `err 1` if any slice is undersized.
+fn blake3_compress %0:ro<u32> %1:ro<u32> %2:u64 %3:u32 %4:u32 %5:mut<u32> -> res<usize, u32>
+  %6:usize = len %0
+  %7:usize = len %1
+  %8:usize = len %5
+  %9:bool = le 8 %6
+  if_cond %9
+    %10:bool = le 16 %7
+    if_cond %10
+      %11:bool = le 16 %8
+      if_cond %11
+        %12:u32 = ld %0 0
+        %13:u32 = ld %0 1
+        %14:u32 = ld %0 2
+        %15:u32 = ld %0 3
+        %16:u32 = ld %0 4
+        %17:u32 = ld %0 5
+        %18:u32 = ld %0 6
+        %19:u32 = ld %0 7
+        %20:u32 = cast u32 %2
+        %21:u64 = shr %2 32
+        %22:u32 = cast u32 %21
+        var %30:u32 = %12
+        var %31:u32 = %13
+        var %32:u32 = %14
+        var %33:u32 = %15
+        var %34:u32 = %16
+        var %35:u32 = %17
+        var %36:u32 = %18
+        var %37:u32 = %19
+        var %38:u32 = 0x6A09E667
+        var %39:u32 = 0xBB67AE85
+        var %40:u32 = 0x3C6EF372
+        var %41:u32 = 0xA54FF53A
+        var %42:u32 = %20
+        var %43:u32 = %22
+        var %44:u32 = %3
+        var %45:u32 = %4
+        %46:u32 = ld %1 0
+        %47:u32 = ld %1 1
+        %48:u32 = ld %1 2
+        %49:u32 = ld %1 3
+        %50:u32 = ld %1 4
+        %51:u32 = ld %1 5
+        %52:u32 = ld %1 6
+        %53:u32 = ld %1 7
+        %54:u32 = ld %1 8
+        %55:u32 = ld %1 9
+        %56:u32 = ld %1 10
+        %57:u32 = ld %1 11
+        %58:u32 = ld %1 12
+        %59:u32 = ld %1 13
+        %60:u32 = ld %1 14
+        %61:u32 = ld %1 15
+        var %70:u32 = %46
+        var %71:u32 = %47
+        var %72:u32 = %48
+        var %73:u32 = %49
+        var %74:u32 = %50
+        var %75:u32 = %51
+        var %76:u32 = %52
+        var %77:u32 = %53
+        var %78:u32 = %54
+        var %79:u32 = %55
+        var %80:u32 = %56
+        var %81:u32 = %57
+        var %82:u32 = %58
+        var %83:u32 = %59
+        var %84:u32 = %60
+        var %85:u32 = %61
+        for_range %90 0 7
+          // Column 0: g(0, 4, 8, 12, m0, m1)
+          %100:u32 = add %30 %34
+          %101:u32 = add %100 %70
+          %102:u32 = xor %42 %101
+          %103:u32 = rotr %102 16
+          %104:u32 = add %38 %103
+          %105:u32 = xor %34 %104
+          %106:u32 = rotr %105 12
+          %107:u32 = add %101 %106
+          %108:u32 = add %107 %71
+          %109:u32 = xor %103 %108
+          %110:u32 = rotr %109 8
+          %111:u32 = add %104 %110
+          %112:u32 = xor %106 %111
+          %113:u32 = rotr %112 7
+          set %30 = %108
+          set %34 = %113
+          set %38 = %111
+          set %42 = %110
+          // Column 1: g(1, 5, 9, 13, m2, m3)
+          %120:u32 = add %31 %35
+          %121:u32 = add %120 %72
+          %122:u32 = xor %43 %121
+          %123:u32 = rotr %122 16
+          %124:u32 = add %39 %123
+          %125:u32 = xor %35 %124
+          %126:u32 = rotr %125 12
+          %127:u32 = add %121 %126
+          %128:u32 = add %127 %73
+          %129:u32 = xor %123 %128
+          %130:u32 = rotr %129 8
+          %131:u32 = add %124 %130
+          %132:u32 = xor %126 %131
+          %133:u32 = rotr %132 7
+          set %31 = %128
+          set %35 = %133
+          set %39 = %131
+          set %43 = %130
+          // Column 2: g(2, 6, 10, 14, m4, m5)
+          %140:u32 = add %32 %36
+          %141:u32 = add %140 %74
+          %142:u32 = xor %44 %141
+          %143:u32 = rotr %142 16
+          %144:u32 = add %40 %143
+          %145:u32 = xor %36 %144
+          %146:u32 = rotr %145 12
+          %147:u32 = add %141 %146
+          %148:u32 = add %147 %75
+          %149:u32 = xor %143 %148
+          %150:u32 = rotr %149 8
+          %151:u32 = add %144 %150
+          %152:u32 = xor %146 %151
+          %153:u32 = rotr %152 7
+          set %32 = %148
+          set %36 = %153
+          set %40 = %151
+          set %44 = %150
+          // Column 3: g(3, 7, 11, 15, m6, m7)
+          %160:u32 = add %33 %37
+          %161:u32 = add %160 %76
+          %162:u32 = xor %45 %161
+          %163:u32 = rotr %162 16
+          %164:u32 = add %41 %163
+          %165:u32 = xor %37 %164
+          %166:u32 = rotr %165 12
+          %167:u32 = add %161 %166
+          %168:u32 = add %167 %77
+          %169:u32 = xor %163 %168
+          %170:u32 = rotr %169 8
+          %171:u32 = add %164 %170
+          %172:u32 = xor %166 %171
+          %173:u32 = rotr %172 7
+          set %33 = %168
+          set %37 = %173
+          set %41 = %171
+          set %45 = %170
+          // Diagonal 0: g(0, 5, 10, 15, m8, m9)
+          %180:u32 = add %30 %35
+          %181:u32 = add %180 %78
+          %182:u32 = xor %45 %181
+          %183:u32 = rotr %182 16
+          %184:u32 = add %40 %183
+          %185:u32 = xor %35 %184
+          %186:u32 = rotr %185 12
+          %187:u32 = add %181 %186
+          %188:u32 = add %187 %79
+          %189:u32 = xor %183 %188
+          %190:u32 = rotr %189 8
+          %191:u32 = add %184 %190
+          %192:u32 = xor %186 %191
+          %193:u32 = rotr %192 7
+          set %30 = %188
+          set %35 = %193
+          set %40 = %191
+          set %45 = %190
+          // Diagonal 1: g(1, 6, 11, 12, m10, m11)
+          %200:u32 = add %31 %36
+          %201:u32 = add %200 %80
+          %202:u32 = xor %42 %201
+          %203:u32 = rotr %202 16
+          %204:u32 = add %41 %203
+          %205:u32 = xor %36 %204
+          %206:u32 = rotr %205 12
+          %207:u32 = add %201 %206
+          %208:u32 = add %207 %81
+          %209:u32 = xor %203 %208
+          %210:u32 = rotr %209 8
+          %211:u32 = add %204 %210
+          %212:u32 = xor %206 %211
+          %213:u32 = rotr %212 7
+          set %31 = %208
+          set %36 = %213
+          set %41 = %211
+          set %42 = %210
+          // Diagonal 2: g(2, 7, 8, 13, m12, m13)
+          %220:u32 = add %32 %37
+          %221:u32 = add %220 %82
+          %222:u32 = xor %43 %221
+          %223:u32 = rotr %222 16
+          %224:u32 = add %38 %223
+          %225:u32 = xor %37 %224
+          %226:u32 = rotr %225 12
+          %227:u32 = add %221 %226
+          %228:u32 = add %227 %83
+          %229:u32 = xor %223 %228
+          %230:u32 = rotr %229 8
+          %231:u32 = add %224 %230
+          %232:u32 = xor %226 %231
+          %233:u32 = rotr %232 7
+          set %32 = %228
+          set %37 = %233
+          set %38 = %231
+          set %43 = %230
+          // Diagonal 3: g(3, 4, 9, 14, m14, m15)
+          %240:u32 = add %33 %34
+          %241:u32 = add %240 %84
+          %242:u32 = xor %44 %241
+          %243:u32 = rotr %242 16
+          %244:u32 = add %39 %243
+          %245:u32 = xor %34 %244
+          %246:u32 = rotr %245 12
+          %247:u32 = add %241 %246
+          %248:u32 = add %247 %85
+          %249:u32 = xor %243 %248
+          %250:u32 = rotr %249 8
+          %251:u32 = add %244 %250
+          %252:u32 = xor %246 %251
+          %253:u32 = rotr %252 7
+          set %33 = %248
+          set %34 = %253
+          set %39 = %251
+          set %44 = %250
+          // Message schedule permutation: [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+          %260:u32 = const %72
+          %261:u32 = const %76
+          %262:u32 = const %73
+          %263:u32 = const %80
+          %264:u32 = const %77
+          %265:u32 = const %70
+          %266:u32 = const %74
+          %267:u32 = const %83
+          %268:u32 = const %71
+          %269:u32 = const %81
+          %270:u32 = const %82
+          %271:u32 = const %75
+          %272:u32 = const %79
+          %273:u32 = const %84
+          %274:u32 = const %85
+          %275:u32 = const %78
+          set %70 = %260
+          set %71 = %261
+          set %72 = %262
+          set %73 = %263
+          set %74 = %264
+          set %75 = %265
+          set %76 = %266
+          set %77 = %267
+          set %78 = %268
+          set %79 = %269
+          set %80 = %270
+          set %81 = %271
+          set %82 = %272
+          set %83 = %273
+          set %84 = %274
+          set %85 = %275
+        end
+        // Final XOR feed-forward
+        %280:u32 = xor %30 %38
+        %281:u32 = xor %31 %39
+        %282:u32 = xor %32 %40
+        %283:u32 = xor %33 %41
+        %284:u32 = xor %34 %42
+        %285:u32 = xor %35 %43
+        %286:u32 = xor %36 %44
+        %287:u32 = xor %37 %45
+        %288:u32 = xor %38 %12
+        %289:u32 = xor %39 %13
+        %290:u32 = xor %40 %14
+        %291:u32 = xor %41 %15
+        %292:u32 = xor %42 %16
+        %293:u32 = xor %43 %17
+        %294:u32 = xor %44 %18
+        %295:u32 = xor %45 %19
+        st %5 0 %280
+        st %5 1 %281
+        st %5 2 %282
+        st %5 3 %283
+        st %5 4 %284
+        st %5 5 %285
+        st %5 6 %286
+        st %5 7 %287
+        st %5 8 %288
+        st %5 9 %289
+        st %5 10 %290
+        st %5 11 %291
+        st %5 12 %292
+        st %5 13 %293
+        st %5 14 %294
+        st %5 15 %295
+        %296:res<usize, u32> = ok 16
+        ret %296
+      end
+    end
+  end
+  %297:res<usize, u32> = err 1
+  ret %297
+end
+
+// Official BLAKE3-256 single-chunk hash for any input `0 <= len(%0) <= 1024`.
+// Writes the 32-byte digest into `%1[0..32]` and returns `ok 32`.
+// Returns `err 1` if `len(%1) < 32`, `err 2` if `len(%0) > 1024`.
+fn blake3_hash_short %0:ro<u8> %1:mut<u8> -> res<usize, u32>
+  %2:usize = len %0
+  %3:usize = len %1
+  %4:bool = lt %3 32
+  if_cond %4
+    %5:res<usize, u32> = err 1
+    ret %5
+  end
+  %6:bool = lt 1024 %2
+  if_cond %6
+    %7:res<usize, u32> = err 2
+    ret %7
+  end
+  // Number of 64-byte blocks to compress: 1 for len=0..=64, ..., 16 for len=961..=1024
+  var %8:usize = 1
+  %9:bool = lt 0 %2
+  if_cond %9
+    %10:usize = sub %2 1
+    %11:usize = shr %10 6
+    %12:usize = add %11 1
+    set %8 = %12
+  end
+  // Initialize chaining value cv[0..8] = BLAKE3 IV
+  var %20:u32 = 0x6A09E667
+  var %21:u32 = 0xBB67AE85
+  var %22:u32 = 0x3C6EF372
+  var %23:u32 = 0xA54FF53A
+  var %24:u32 = 0x510E527F
+  var %25:u32 = 0x9B05688C
+  var %26:u32 = 0x1F83D9AB
+  var %27:u32 = 0x5BE0CD19
+  %28:usize = sub %8 1
+  for_range %29 0 %8
+    %30:usize = mul %29 64
+    %31:usize = sub %2 %30
+    %32:usize = min %31 64
+    %33:u32 = cast u32 %32
+    %34:bool = eq %29 0
+    %35:bool = eq %29 %28
+    %36:u32 = sel %34 1 0
+    %37:u32 = sel %35 10 0
+    %38:u32 = or %36 %37
+    // Load 16 little-endian message words (zero-padded past input len)
+    %40:usize = add %30 0
+    %41:usize = add %30 4
+    %42:usize = add %30 8
+    %43:usize = add %30 12
+    %44:usize = add %30 16
+    %45:usize = add %30 20
+    %46:usize = add %30 24
+    %47:usize = add %30 28
+    %48:usize = add %30 32
+    %49:usize = add %30 36
+    %50:usize = add %30 40
+    %51:usize = add %30 44
+    %52:usize = add %30 48
+    %53:usize = add %30 52
+    %54:usize = add %30 56
+    %55:usize = add %30 60
+    %56:u32 = call blake3_load_le32 %0 %40 %2
+    %57:u32 = call blake3_load_le32 %0 %41 %2
+    %58:u32 = call blake3_load_le32 %0 %42 %2
+    %59:u32 = call blake3_load_le32 %0 %43 %2
+    %60:u32 = call blake3_load_le32 %0 %44 %2
+    %61:u32 = call blake3_load_le32 %0 %45 %2
+    %62:u32 = call blake3_load_le32 %0 %46 %2
+    %63:u32 = call blake3_load_le32 %0 %47 %2
+    %64:u32 = call blake3_load_le32 %0 %48 %2
+    %65:u32 = call blake3_load_le32 %0 %49 %2
+    %66:u32 = call blake3_load_le32 %0 %50 %2
+    %67:u32 = call blake3_load_le32 %0 %51 %2
+    %68:u32 = call blake3_load_le32 %0 %52 %2
+    %69:u32 = call blake3_load_le32 %0 %53 %2
+    %70:u32 = call blake3_load_le32 %0 %54 %2
+    %71:u32 = call blake3_load_le32 %0 %55 %2
+    var %80:u32 = %20
+    var %81:u32 = %21
+    var %82:u32 = %22
+    var %83:u32 = %23
+    var %84:u32 = %24
+    var %85:u32 = %25
+    var %86:u32 = %26
+    var %87:u32 = %27
+    var %88:u32 = 0x6A09E667
+    var %89:u32 = 0xBB67AE85
+    var %90:u32 = 0x3C6EF372
+    var %91:u32 = 0xA54FF53A
+    var %92:u32 = 0
+    var %93:u32 = 0
+    var %94:u32 = %33
+    var %95:u32 = %38
+    var %100:u32 = %56
+    var %101:u32 = %57
+    var %102:u32 = %58
+    var %103:u32 = %59
+    var %104:u32 = %60
+    var %105:u32 = %61
+    var %106:u32 = %62
+    var %107:u32 = %63
+    var %108:u32 = %64
+    var %109:u32 = %65
+    var %110:u32 = %66
+    var %111:u32 = %67
+    var %112:u32 = %68
+    var %113:u32 = %69
+    var %114:u32 = %70
+    var %115:u32 = %71
+    for_range %120 0 7
+      // Column 0: g(0, 4, 8, 12, m0, m1)
+      %130:u32 = add %80 %84
+      %131:u32 = add %130 %100
+      %132:u32 = xor %92 %131
+      %133:u32 = rotr %132 16
+      %134:u32 = add %88 %133
+      %135:u32 = xor %84 %134
+      %136:u32 = rotr %135 12
+      %137:u32 = add %131 %136
+      %138:u32 = add %137 %101
+      %139:u32 = xor %133 %138
+      %140:u32 = rotr %139 8
+      %141:u32 = add %134 %140
+      %142:u32 = xor %136 %141
+      %143:u32 = rotr %142 7
+      set %80 = %138
+      set %84 = %143
+      set %88 = %141
+      set %92 = %140
+      // Column 1: g(1, 5, 9, 13, m2, m3)
+      %150:u32 = add %81 %85
+      %151:u32 = add %150 %102
+      %152:u32 = xor %93 %151
+      %153:u32 = rotr %152 16
+      %154:u32 = add %89 %153
+      %155:u32 = xor %85 %154
+      %156:u32 = rotr %155 12
+      %157:u32 = add %151 %156
+      %158:u32 = add %157 %103
+      %159:u32 = xor %153 %158
+      %160:u32 = rotr %159 8
+      %161:u32 = add %154 %160
+      %162:u32 = xor %156 %161
+      %163:u32 = rotr %162 7
+      set %81 = %158
+      set %85 = %163
+      set %89 = %161
+      set %93 = %160
+      // Column 2: g(2, 6, 10, 14, m4, m5)
+      %170:u32 = add %82 %86
+      %171:u32 = add %170 %104
+      %172:u32 = xor %94 %171
+      %173:u32 = rotr %172 16
+      %174:u32 = add %90 %173
+      %175:u32 = xor %86 %174
+      %176:u32 = rotr %175 12
+      %177:u32 = add %171 %176
+      %178:u32 = add %177 %105
+      %179:u32 = xor %173 %178
+      %180:u32 = rotr %179 8
+      %181:u32 = add %174 %180
+      %182:u32 = xor %176 %181
+      %183:u32 = rotr %182 7
+      set %82 = %178
+      set %86 = %183
+      set %90 = %181
+      set %94 = %180
+      // Column 3: g(3, 7, 11, 15, m6, m7)
+      %190:u32 = add %83 %87
+      %191:u32 = add %190 %106
+      %192:u32 = xor %95 %191
+      %193:u32 = rotr %192 16
+      %194:u32 = add %91 %193
+      %195:u32 = xor %87 %194
+      %196:u32 = rotr %195 12
+      %197:u32 = add %191 %196
+      %198:u32 = add %197 %107
+      %199:u32 = xor %193 %198
+      %200:u32 = rotr %199 8
+      %201:u32 = add %194 %200
+      %202:u32 = xor %196 %201
+      %203:u32 = rotr %202 7
+      set %83 = %198
+      set %87 = %203
+      set %91 = %201
+      set %95 = %200
+      // Diagonal 0: g(0, 5, 10, 15, m8, m9)
+      %210:u32 = add %80 %85
+      %211:u32 = add %210 %108
+      %212:u32 = xor %95 %211
+      %213:u32 = rotr %212 16
+      %214:u32 = add %90 %213
+      %215:u32 = xor %85 %214
+      %216:u32 = rotr %215 12
+      %217:u32 = add %211 %216
+      %218:u32 = add %217 %109
+      %219:u32 = xor %213 %218
+      %220:u32 = rotr %219 8
+      %221:u32 = add %214 %220
+      %222:u32 = xor %216 %221
+      %223:u32 = rotr %222 7
+      set %80 = %218
+      set %85 = %223
+      set %90 = %221
+      set %95 = %220
+      // Diagonal 1: g(1, 6, 11, 12, m10, m11)
+      %230:u32 = add %81 %86
+      %231:u32 = add %230 %110
+      %232:u32 = xor %92 %231
+      %233:u32 = rotr %232 16
+      %234:u32 = add %91 %233
+      %235:u32 = xor %86 %234
+      %236:u32 = rotr %235 12
+      %237:u32 = add %231 %236
+      %238:u32 = add %237 %111
+      %239:u32 = xor %233 %238
+      %240:u32 = rotr %239 8
+      %241:u32 = add %234 %240
+      %242:u32 = xor %236 %241
+      %243:u32 = rotr %242 7
+      set %81 = %238
+      set %86 = %243
+      set %91 = %241
+      set %92 = %240
+      // Diagonal 2: g(2, 7, 8, 13, m12, m13)
+      %250:u32 = add %82 %87
+      %251:u32 = add %250 %112
+      %252:u32 = xor %93 %251
+      %253:u32 = rotr %252 16
+      %254:u32 = add %88 %253
+      %255:u32 = xor %87 %254
+      %256:u32 = rotr %255 12
+      %257:u32 = add %251 %256
+      %258:u32 = add %257 %113
+      %259:u32 = xor %253 %258
+      %260:u32 = rotr %259 8
+      %261:u32 = add %254 %260
+      %262:u32 = xor %256 %261
+      %263:u32 = rotr %262 7
+      set %82 = %258
+      set %87 = %263
+      set %88 = %261
+      set %93 = %260
+      // Diagonal 3: g(3, 4, 9, 14, m14, m15)
+      %270:u32 = add %83 %84
+      %271:u32 = add %270 %114
+      %272:u32 = xor %94 %271
+      %273:u32 = rotr %272 16
+      %274:u32 = add %89 %273
+      %275:u32 = xor %84 %274
+      %276:u32 = rotr %275 12
+      %277:u32 = add %271 %276
+      %278:u32 = add %277 %115
+      %279:u32 = xor %273 %278
+      %280:u32 = rotr %279 8
+      %281:u32 = add %274 %280
+      %282:u32 = xor %276 %281
+      %283:u32 = rotr %282 7
+      set %83 = %278
+      set %84 = %283
+      set %89 = %281
+      set %94 = %280
+      // Message schedule permutation
+      %290:u32 = const %102
+      %291:u32 = const %106
+      %292:u32 = const %103
+      %293:u32 = const %110
+      %294:u32 = const %107
+      %295:u32 = const %100
+      %296:u32 = const %104
+      %297:u32 = const %113
+      %298:u32 = const %101
+      %299:u32 = const %111
+      %300:u32 = const %112
+      %301:u32 = const %105
+      %302:u32 = const %109
+      %303:u32 = const %114
+      %304:u32 = const %115
+      %305:u32 = const %108
+      set %100 = %290
+      set %101 = %291
+      set %102 = %292
+      set %103 = %293
+      set %104 = %294
+      set %105 = %295
+      set %106 = %296
+      set %107 = %297
+      set %108 = %298
+      set %109 = %299
+      set %110 = %300
+      set %111 = %301
+      set %112 = %302
+      set %113 = %303
+      set %114 = %304
+      set %115 = %305
+    end
+    %310:u32 = xor %80 %88
+    %311:u32 = xor %81 %89
+    %312:u32 = xor %82 %90
+    %313:u32 = xor %83 %91
+    %314:u32 = xor %84 %92
+    %315:u32 = xor %85 %93
+    %316:u32 = xor %86 %94
+    %317:u32 = xor %87 %95
+    set %20 = %310
+    set %21 = %311
+    set %22 = %312
+    set %23 = %313
+    set %24 = %314
+    set %25 = %315
+    set %26 = %316
+    set %27 = %317
+  end
+  call blake3_store_le32 %1 0 %20
+  call blake3_store_le32 %1 4 %21
+  call blake3_store_le32 %1 8 %22
+  call blake3_store_le32 %1 12 %23
+  call blake3_store_le32 %1 16 %24
+  call blake3_store_le32 %1 20 %25
+  call blake3_store_le32 %1 24 %26
+  call blake3_store_le32 %1 28 %27
+  %320:res<usize, u32> = ok 32
+  ret %320
+end
