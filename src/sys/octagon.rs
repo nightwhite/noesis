@@ -64,6 +64,17 @@ pub struct CounterexampleWitness {
     pub assignments: BTreeMap<OctVar, i128>,
 }
 
+impl CounterexampleWitness {
+    /// Converts the concrete witness assignments into a deterministic `String -> i128`
+    /// map keyed by canonical variable names (e.g. `"%1"`, `"len(%0)"`).
+    pub fn to_string_map(&self) -> BTreeMap<String, i128> {
+        self.assignments
+            .iter()
+            .map(|(var, &val)| (var.to_string(), val))
+            .collect()
+    }
+}
+
 impl fmt::Display for CounterexampleWitness {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "counterexample violating `{}`: ", self.goal)?;
@@ -1321,6 +1332,182 @@ impl OctagonDomain {
         Some(model)
     }
 
+    /// Checks whether a concrete integer assignment `model` satisfies every finite
+    /// constraint in this Octagon domain (and non-negativity when `non_negative_default`).
+    pub fn check_model(&self, model: &BTreeMap<OctVar, i128>) -> bool {
+        if self.unsat {
+            return false;
+        }
+        if self.non_negative_default && model.values().any(|&v| v < 0) {
+            return false;
+        }
+        let n = self.vars.len();
+        let d = n * 2;
+        let mut node_vals = Vec::with_capacity(d);
+        for &var in &self.vars {
+            let Some(&val) = model.get(&var) else {
+                return false;
+            };
+            let Some(neg_val) = val.checked_neg() else {
+                return false;
+            };
+            node_vals.push(val);
+            node_vals.push(neg_val);
+        }
+        for a in 0..d {
+            for b in 0..d {
+                if let Some(bound) = self.get(a, b).as_finite() {
+                    let Some(diff) = node_vals[b].checked_sub(node_vals[a]) else {
+                        return false;
+                    };
+                    if diff > bound {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Extracts a concrete integer model satisfying every constraint in this octagon,
+    /// steering variables toward `preferred` values, `minimize` (tightest lower bound),
+    /// or `maximize` (tightest finite upper bound) while remaining 100% sound.
+    pub fn find_model_guided(
+        &self,
+        preferred: &[(OctVar, i128)],
+        minimize: &[OctVar],
+        maximize: &[OctVar],
+    ) -> Option<BTreeMap<OctVar, i128>> {
+        if self.unsat {
+            return None;
+        }
+        let mut work = self.clone();
+        for &(v, _) in preferred {
+            work.ensure_var(v);
+        }
+        for &v in minimize {
+            work.ensure_var(v);
+        }
+        for &v in maximize {
+            work.ensure_var(v);
+        }
+        work.close();
+        if work.unsat {
+            return None;
+        }
+
+        let mut model = BTreeMap::new();
+        let fix_var = |w: &mut OctagonDomain,
+                       m: &mut BTreeMap<OctVar, i128>,
+                       v: OctVar,
+                       chosen: i128|
+         -> bool {
+            w.assert_const_range(v, chosen, chosen);
+            if w.unsat {
+                return false;
+            }
+            m.insert(v, chosen);
+            true
+        };
+
+        for &(v, target) in preferred {
+            if model.contains_key(&v) {
+                continue;
+            }
+            let lo = work.lower_bound(v);
+            let hi = work.upper_bound(v);
+            let chosen = match (lo, hi) {
+                (Some(l), Some(h)) => {
+                    if l > h {
+                        return None;
+                    }
+                    target.clamp(l, h)
+                }
+                (Some(l), None) => target.max(l),
+                (None, Some(h)) => target.min(h),
+                (None, None) => target,
+            };
+            if !fix_var(&mut work, &mut model, v, chosen) {
+                return None;
+            }
+        }
+
+        for &v in minimize {
+            if model.contains_key(&v) {
+                continue;
+            }
+            let lo = work.lower_bound(v);
+            let hi = work.upper_bound(v);
+            let chosen = match (lo, hi) {
+                (Some(l), Some(h)) => {
+                    if l > h {
+                        return None;
+                    }
+                    l
+                }
+                (Some(l), None) => l,
+                (None, Some(h)) => h.min(0),
+                (None, None) => 0,
+            };
+            if !fix_var(&mut work, &mut model, v, chosen) {
+                return None;
+            }
+        }
+
+        for &v in maximize {
+            if model.contains_key(&v) {
+                continue;
+            }
+            let lo = work.lower_bound(v);
+            let hi = work.upper_bound(v);
+            let chosen = match (lo, hi) {
+                (Some(l), Some(h)) => {
+                    if l > h {
+                        return None;
+                    }
+                    h
+                }
+                (Some(l), None) => l.max(0),
+                (None, Some(h)) => h,
+                (None, None) => 0,
+            };
+            if !fix_var(&mut work, &mut model, v, chosen) {
+                return None;
+            }
+        }
+
+        let remaining_vars = work.vars.clone();
+        for v in remaining_vars {
+            if model.contains_key(&v) {
+                continue;
+            }
+            let lo = work.lower_bound(v);
+            let hi = work.upper_bound(v);
+            let chosen = match (lo, hi) {
+                (Some(l), Some(h)) => {
+                    if l > h {
+                        return None;
+                    }
+                    if l <= 0 && 0 <= h {
+                        0
+                    } else if l > 0 {
+                        l
+                    } else {
+                        h
+                    }
+                }
+                (Some(l), None) => l.max(0),
+                (None, Some(h)) => h.min(0),
+                (None, None) => 0,
+            };
+            if !fix_var(&mut work, &mut model, v, chosen) {
+                return None;
+            }
+        }
+
+        Some(model)
+    }
+
     /// Attempts to refute $x \le y + \text{offset}$ by asserting its negation
     /// ($y \le x - \text{offset} - 1$) and extracting a concrete integer assignment
     /// that satisfies the current domain while violating the goal.
@@ -1348,6 +1535,18 @@ impl OctagonDomain {
         self.counterexample_le(x, y, -1)
     }
 
+    /// Primary entry point for extracting a concrete violating integer assignment for
+    /// the target linear obligation $a \le b + \text{offset}$.
+    pub fn extract_counterexample(
+        &self,
+        a: OctTerm,
+        b: OctTerm,
+        offset: i128,
+        goal: impl Into<String>,
+    ) -> Option<CounterexampleWitness> {
+        self.counterexample_le_term(a, b, offset, goal.into())
+    }
+
     /// Attempts to refute $a \le b + \text{offset}$ over [`OctTerm`]s and return a
     /// concrete violating integer assignment.
     pub fn counterexample_le_term(
@@ -1361,6 +1560,12 @@ impl OctagonDomain {
             return None;
         }
         let mut refuted = self.clone();
+        if let OctTerm::Var(v) = a {
+            refuted.ensure_var(v);
+        }
+        if let OctTerm::Var(v) = b {
+            refuted.ensure_var(v);
+        }
         // Negate `a <= b + offset`  ==>  `b + offset + 1 <= a`  ==>  `b <= a + (-offset - 1)`
         let neg_off = offset.checked_neg()?.checked_sub(1)?;
         refuted.assert_le_term(b, a, neg_off);
@@ -1372,6 +1577,78 @@ impl OctagonDomain {
     pub fn counterexample_lt_term(&self, a: OctTerm, b: OctTerm) -> Option<CounterexampleWitness> {
         let goal = format!("{a} < {b}");
         self.counterexample_le_term(a, b, -1, goal)
+    }
+
+    /// Extracts a concrete non-power-of-two integer witness (such as `3` or `0`)
+    /// satisfying all constraints in this Octagon while violating `pow2(target)`.
+    pub fn counterexample_not_pow2(&self, target: OctTerm) -> Option<CounterexampleWitness> {
+        fn is_pow2_val(v: i128) -> bool {
+            v >= 1 && (v & (v - 1)) == 0
+        }
+
+        if self.unsat {
+            return None;
+        }
+        match target {
+            OctTerm::Const(c) => {
+                if is_pow2_val(c) {
+                    return None;
+                }
+                let assignments = self.find_model()?;
+                Some(CounterexampleWitness {
+                    goal: format!("pow2({c})"),
+                    assignments,
+                })
+            }
+            OctTerm::Var(v) => {
+                let mut base = self.clone();
+                base.ensure_var(v);
+                base.close();
+                if base.unsat {
+                    return None;
+                }
+                let lo =
+                    base.lower_bound(v)
+                        .unwrap_or(if base.non_negative_default { 0 } else { -1 });
+                let hi = base.upper_bound(v);
+
+                // Prefer canonical small non-power-of-two values (`3`, then `0`),
+                // then scan upward from `max(lo, 0)` within the feasible interval.
+                let mut candidates: Vec<i128> = Vec::with_capacity(16);
+                for &pref in &[3_i128, 0_i128, 5_i128, 6_i128] {
+                    if !is_pow2_val(pref) && pref >= lo && hi.map_or(true, |h| pref <= h) {
+                        candidates.push(pref);
+                    }
+                }
+                let scan_start = lo.max(0);
+                let scan_end = hi
+                    .unwrap_or_else(|| scan_start.saturating_add(128))
+                    .min(scan_start.saturating_add(128));
+                for c in scan_start..=scan_end {
+                    if !is_pow2_val(c) && !candidates.contains(&c) {
+                        candidates.push(c);
+                        if candidates.len() >= 16 {
+                            break;
+                        }
+                    }
+                }
+                if !base.non_negative_default && lo < 0 && !candidates.contains(&lo) {
+                    candidates.push(lo);
+                }
+
+                for cand_val in candidates {
+                    let mut attempt = base.clone();
+                    attempt.assert_const_range(v, cand_val, cand_val);
+                    if let Some(assignments) = attempt.find_model() {
+                        return Some(CounterexampleWitness {
+                            goal: format!("pow2({v})"),
+                            assignments,
+                        });
+                    }
+                }
+                None
+            }
+        }
     }
 }
 
@@ -1401,12 +1678,47 @@ mod tests {
         let witness = oct
             .counterexample_le(a, len, -5)
             .expect("must extract concrete counterexample");
+        assert!(oct.check_model(&witness.assignments));
         let va = witness.assignments[&a];
         let vb = witness.assignments[&b];
         let vc = witness.assignments[&c];
         let vlen = witness.assignments[&len];
         assert!(va <= vb && vb + 4 <= vc && vc <= vlen);
         assert!(va + 4 >= vlen, "witness must violate a + 4 < len");
+    }
+
+    #[test]
+    fn octagon_extract_counterexample_not_pow2_and_guided_model() {
+        let mut oct = OctagonDomain::new_non_negative();
+        let len = OctVar::SliceLen(0);
+        let r = OctVar::Reg(2);
+        oct.assert_eq(r, len, 0);
+        oct.assert_lower_bound(r, 1);
+
+        let w = oct
+            .counterexample_not_pow2(OctTerm::Var(len))
+            .expect("must find non-pow2 counterexample");
+        assert!(oct.check_model(&w.assignments));
+        assert_eq!(w.assignments[&len], 3);
+        assert_eq!(w.assignments[&r], 3);
+
+        // When lower bound is 4, `3` is infeasible so witness picks `5`
+        oct.assert_lower_bound(r, 4);
+        let w2 = oct
+            .counterexample_not_pow2(OctTerm::Var(len))
+            .expect("must find non-pow2 >= 4");
+        assert!(oct.check_model(&w2.assignments));
+        assert_eq!(w2.assignments[&len], 5);
+
+        // Same-variable refutation `x < x` still includes `x` in witness
+        let empty = OctagonDomain::new_non_negative();
+        let x = OctVar::Reg(7);
+        let wx = empty
+            .extract_counterexample(OctTerm::Var(x), OctTerm::Var(x), -1, "%7 < %7")
+            .expect("x < x must refute");
+        assert!(wx.assignments.contains_key(&x));
+        let smap = wx.to_string_map();
+        assert_eq!(smap.get("%7"), Some(&0));
     }
 
     #[test]

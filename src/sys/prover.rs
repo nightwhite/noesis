@@ -14,7 +14,7 @@
 #[path = "octagon.rs"]
 pub mod octagon;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use self::octagon::{CounterexampleWitness, OctTerm, OctVar, OctagonDomain};
 use crate::ir::ReflexCell;
@@ -24,10 +24,204 @@ use crate::sys::ast::{
     SimdBinOp, Stmt, SysModule, SysType, UnaryAluOp,
 };
 
+/// Structural path step locating a statement inside a [`Function`]'s executable body
+/// so diagnostics can resolve exact 1-based source line numbers without modifying `ast.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StmtPathStep {
+    /// Statement index within the current block (`Function::executable_body()` at top level).
+    Stmt(usize),
+    /// Inside `Stmt::ForRange { body, .. }` or `Stmt::WhileLt { body, .. }`.
+    LoopBody,
+    /// Inside `Stmt::If { then_body, .. }`.
+    IfThen,
+    /// Inside `Stmt::If { else_body, .. }`.
+    IfElse,
+    /// Inside `Stmt::Let { rhs: Rhs::Reduce { body, .. }, .. }`.
+    ReduceBody,
+}
+
+/// Memory operation kind for `E3001` slice bounds failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundsOpKind {
+    Load,
+    Store,
+    VLoad,
+    VStore,
+}
+
+/// Symbolic atom representation exposed for diagnostic patch synthesis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagAtom {
+    Reg(u32),
+    Const(u64),
+    SliceLen(u32),
+}
+
+/// Which dimension of a `q8_ld` reflex cell access failed bounds verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Q8Axis {
+    Row,
+    Col,
+}
+
+/// Structured context when a failing index is a 2D affine expression (`row * stride + col`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Affine2dContext {
+    pub row: DiagAtom,
+    pub stride: DiagAtom,
+    pub col: DiagAtom,
+    /// Existing `mul_checked` register matching `(row_bound, stride)` if already present.
+    pub existing_checked_mul: Option<u32>,
+    /// True if `col < stride` is already proven in the prover.
+    pub col_lt_stride_proven: bool,
+}
+
+/// Structured context when a failing slice was created by `split_mut`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitOriginContext {
+    pub src_reg: u32,
+    pub mid: DiagAtom,
+    pub is_left: bool,
+    pub split_stmt_path: Vec<StmtPathStep>,
+    pub src_len_reg: Option<u32>,
+}
+
+/// Substituted contract obligation at a `call`, `ret`, or early-exit guard site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubstContractObligation {
+    Cmp {
+        op: ContractCmp,
+        lhs: DiagAtom,
+        rhs: DiagAtom,
+        lhs_len_reg: Option<u32>,
+        rhs_len_reg: Option<u32>,
+        rhs_ge_one: bool,
+    },
+    Pow2 {
+        target: DiagAtom,
+        known_len_reg: Option<u32>,
+    },
+}
+
+/// Classification of linear `own<T>` ownership violations (`E3006`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnershipViolationKind {
+    LeakAtRet,
+    LeakAtFnExit,
+    LeakInIfThen,
+    LeakInIfElse,
+    LeakInLoop,
+    LeakAtEarlyExit,
+    DoubleFree,
+    UseAfterFree,
+    UseAfterMove,
+    BranchDivergent,
+    LoopConsumption,
+    DanglingBorrow,
+}
+
+/// Structured failure detail attached to [`ProofError`] for v2 JSON diagnostics
+/// and 1-turn automated self-healing patch synthesis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProofFailureDetail {
+    /// `E3001`: Unproven slice bounds on `ld`, `st`, `v_load`, or `v_store`.
+    BoundsSlice {
+        op: BoundsOpKind,
+        slice_reg: u32,
+        index: DiagAtom,
+        lanes: u16,
+        known_len_reg: Option<u32>,
+        missing_pow2: Option<(DiagAtom, u32)>,
+        add_const_base: Option<(DiagAtom, u64)>,
+        affine_2d: Option<Affine2dContext>,
+        split_origin: Option<SplitOriginContext>,
+        len_ge_offset: bool,
+        in_reduce: bool,
+        has_live_owners: bool,
+    },
+    /// `E3001`: Unproven `q8_ld ~cell row col` bounds.
+    BoundsQ8 {
+        cell_id: u16,
+        axis: Q8Axis,
+        row: DiagAtom,
+        col: DiagAtom,
+        rows: u16,
+        cols: u16,
+        row_unproven: bool,
+        col_unproven: bool,
+        in_reduce: bool,
+        has_live_owners: bool,
+    },
+    /// `E3005`: Caller violated one or more `requires` preconditions on `call`.
+    ContractRequires {
+        callee: String,
+        clauses: Vec<SubstContractObligation>,
+        has_live_owners: bool,
+    },
+    /// `E3005`: Callee violated an `ensures` postcondition at `ret` or early-exit guard.
+    ContractEnsures {
+        obligation: SubstContractObligation,
+        is_early_exit: bool,
+        early_exit_op: Option<String>,
+        ret_reg: Option<u32>,
+        ret_const: Option<u64>,
+        ret_is_own: bool,
+        clause: ContractClause,
+    },
+    /// `E3004`: Attempted mutation (`st` / `v_store` / `col_mut`) of read-only slice/table.
+    ReadOnlyMutation { slice_reg: u32, is_soa_table: bool },
+    /// `E3002`: Linear mutable aliasing violation.
+    LinearAlias {
+        callee: Option<String>,
+        aliased_reg: u32,
+        is_call_self_alias: bool,
+    },
+    /// `E3006`: Linear `own<T>` ownership violation.
+    Ownership {
+        kind: OwnershipViolationKind,
+        regs: Vec<u32>,
+        moved_to: Option<u32>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofError {
     pub func: String,
     pub message: String,
+    /// Concrete violating integer assignment extracted by the Octagon/Presburger prover
+    /// (populated for all `E3001` bounds failures and `E3005` contract violations).
+    pub witness: Option<BTreeMap<String, i128>>,
+    /// Structural path to the failing statement inside `Function::executable_body()`.
+    pub stmt_path: Vec<StmtPathStep>,
+    /// Structured failure context used by `src/sys/diag.rs` to synthesize minimal patches.
+    pub detail: Option<Box<ProofFailureDetail>>,
+}
+
+impl ProofError {
+    pub fn new(func: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            func: func.into(),
+            message: message.into(),
+            witness: None,
+            stmt_path: Vec::new(),
+            detail: None,
+        }
+    }
+
+    pub fn with_witness(mut self, witness: BTreeMap<String, i128>) -> Self {
+        self.witness = Some(witness);
+        self
+    }
+
+    pub fn with_path(mut self, stmt_path: Vec<StmtPathStep>) -> Self {
+        self.stmt_path = stmt_path;
+        self
+    }
+
+    pub fn with_detail(mut self, detail: ProofFailureDetail) -> Self {
+        self.detail = Some(Box::new(detail));
+        self
+    }
 }
 
 impl std::fmt::Display for ProofError {
@@ -87,10 +281,7 @@ fn validate_contract_expr(
     expr: &ContractExpr,
     allow_ret: bool,
 ) -> Result<(), ProofError> {
-    let err = |msg: String| ProofError {
-        func: func.name.clone(),
-        message: msg,
-    };
+    let err = |msg: String| ProofError::new(func.name.clone(), msg);
     match expr {
         ContractExpr::Param(r) => {
             let ty = param_map.get(r).ok_or_else(|| {
@@ -166,22 +357,20 @@ fn validate_contract_clause(
                 && !matches!(lhs, ContractExpr::RetVal | ContractExpr::RetLen)
                 && !matches!(rhs, ContractExpr::RetVal | ContractExpr::RetLen)
             {
-                return Err(ProofError {
-                    func: func.name.clone(),
-                    message: format!(
-                        "`ensures` clause `{clause}` must constrain `ret` or `len(ret)`"
-                    ),
-                });
+                return Err(ProofError::new(
+                    func.name.clone(),
+                    format!("`ensures` clause `{clause}` must constrain `ret` or `len(ret)`"),
+                ));
             }
             Ok(())
         }
         ContractClause::Pow2(expr) => {
             validate_contract_expr(func, param_map, expr, is_ensures)?;
             if is_ensures && !matches!(expr, ContractExpr::RetVal | ContractExpr::RetLen) {
-                return Err(ProofError {
-                    func: func.name.clone(),
-                    message: "`ensures pow2` must constrain `ret` or `len(ret)`".to_string(),
-                });
+                return Err(ProofError::new(
+                    func.name.clone(),
+                    "`ensures pow2` must constrain `ret` or `len(ret)`",
+                ));
             }
             Ok(())
         }
@@ -192,47 +381,47 @@ pub fn verify_sys_module(module: &SysModule) -> Result<ProofCertificate, ProofEr
     let mut schemas: HashMap<&str, &SchemaDef> = HashMap::new();
     for s in &module.schemas {
         if !is_valid_ident(&s.name) {
-            return Err(ProofError {
-                func: format!("schema {}", s.name),
-                message: format!("invalid schema identifier `{}`", s.name),
-            });
+            return Err(ProofError::new(
+                format!("schema {}", s.name),
+                format!("invalid schema identifier `{}`", s.name),
+            ));
         }
         if schemas.contains_key(s.name.as_str()) {
-            return Err(ProofError {
-                func: format!("schema {}", s.name),
-                message: format!("duplicate schema definition `{}`", s.name),
-            });
+            return Err(ProofError::new(
+                format!("schema {}", s.name),
+                format!("duplicate schema definition `{}`", s.name),
+            ));
         }
         if let Some(a) = s.align {
             if !is_valid_align(a) {
-                return Err(ProofError {
-                    func: format!("schema {}", s.name),
-                    message: format!(
+                return Err(ProofError::new(
+                    format!("schema {}", s.name),
+                    format!(
                         "unsupported alignment `align({a})` on schema `{}` (supported: 16, 32, 64)",
                         s.name
                     ),
-                });
+                ));
             }
         }
         if s.fields.is_empty() {
-            return Err(ProofError {
-                func: format!("schema {}", s.name),
-                message: format!("schema `{}` must declare at least one field", s.name),
-            });
+            return Err(ProofError::new(
+                format!("schema {}", s.name),
+                format!("schema `{}` must declare at least one field", s.name),
+            ));
         }
         let mut seen_fields = HashSet::new();
         for fld in &s.fields {
             if !is_valid_ident(&fld.name) {
-                return Err(ProofError {
-                    func: format!("schema {}", s.name),
-                    message: format!("invalid field identifier `{}`", fld.name),
-                });
+                return Err(ProofError::new(
+                    format!("schema {}", s.name),
+                    format!("invalid field identifier `{}`", fld.name),
+                ));
             }
             if !seen_fields.insert(fld.name.as_str()) {
-                return Err(ProofError {
-                    func: format!("schema {}", s.name),
-                    message: format!("duplicate field `{}` in schema `{}`", fld.name, s.name),
-                });
+                return Err(ProofError::new(
+                    format!("schema {}", s.name),
+                    format!("duplicate field `{}` in schema `{}`", fld.name, s.name),
+                ));
             }
         }
         schemas.insert(s.name.as_str(), s);
@@ -241,47 +430,47 @@ pub fn verify_sys_module(module: &SysModule) -> Result<ProofCertificate, ProofEr
     let mut fn_sigs: HashMap<&str, FnSig<'_>> = HashMap::new();
     for f in &module.functions {
         if fn_sigs.contains_key(f.name.as_str()) {
-            return Err(ProofError {
-                func: f.name.clone(),
-                message: format!("duplicate function definition `{}`", f.name),
-            });
+            return Err(ProofError::new(
+                f.name.clone(),
+                format!("duplicate function definition `{}`", f.name),
+            ));
         }
         let mut param_map: HashMap<u32, &SysType> = HashMap::new();
         for p in &f.params {
             if param_map.insert(p.reg, &p.ty).is_some() {
-                return Err(ProofError {
-                    func: f.name.clone(),
-                    message: format!("duplicate parameter register `%{}`", p.reg),
-                });
+                return Err(ProofError::new(
+                    f.name.clone(),
+                    format!("duplicate parameter register `%{}`", p.reg),
+                ));
             }
             match &p.ty {
                 SysType::SoaRo(sname) | SysType::SoaMut(sname) => {
                     if !schemas.contains_key(sname.as_str()) {
-                        return Err(ProofError {
-                            func: f.name.clone(),
-                            message: format!(
+                        return Err(ProofError::new(
+                            f.name.clone(),
+                            format!(
                                 "undefined schema `{sname}` in parameter `%{}` (`{}`)",
                                 p.reg,
                                 p.ty.display_name()
                             ),
-                        });
+                        ));
                     }
                 }
                 SysType::Vec(_, _) => {
-                    return Err(ProofError {
-                        func: f.name.clone(),
-                        message: format!(
+                    return Err(ProofError::new(
+                        f.name.clone(),
+                        format!(
                             "parameter `%{}` has SIMD vector type `{}` (SIMD `vec<T, L>` is a local register type; pass `ro<T>`/`mut<T>` slices across function boundaries)",
                             p.reg,
                             p.ty.display_name()
                         ),
-                    });
+                    ));
                 }
                 SysType::Void => {
-                    return Err(ProofError {
-                        func: f.name.clone(),
-                        message: format!("parameter `%{}` cannot have type `void`", p.reg),
-                    });
+                    return Err(ProofError::new(
+                        f.name.clone(),
+                        format!("parameter `%{}` cannot have type `void`", p.reg),
+                    ));
                 }
                 _ => {}
             }
@@ -290,13 +479,13 @@ pub fn verify_sys_module(module: &SysModule) -> Result<ProofCertificate, ProofEr
             f.ret_type,
             SysType::Void | SysType::Scalar(_) | SysType::Res(_, _) | SysType::Own(_)
         ) {
-            return Err(ProofError {
-                func: f.name.clone(),
-                message: format!(
+            return Err(ProofError::new(
+                f.name.clone(),
+                format!(
                     "returning slice/soa/arena/vec type `{}` is forbidden (mutate caller `mut<T>`, `soa_mut<S>`, or `arena`, or return a scalar/`res`/`own<T>` instead)",
                     f.ret_type.display_name()
                 ),
-            });
+            ));
         }
 
         let requires = f.requires_clauses();
@@ -360,6 +549,14 @@ impl Atom {
             Self::Const(_) => None,
         }
     }
+
+    fn to_diag_atom(self) -> DiagAtom {
+        match self {
+            Self::Reg(r) => DiagAtom::Reg(r),
+            Self::Const(c) => DiagAtom::Const(c),
+            Self::SliceLen(r) => DiagAtom::SliceLen(r),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,6 +598,16 @@ impl PairFact {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DagExpr {
+    Add(Atom, Atom),
+    Sub(Atom, Atom),
+    Mul(Atom, Atom),
+    AddConst(Atom, u64),
+    ShlConst(Atom, u64),
+    DivConst(Atom, u64),
+}
+
 #[derive(Debug, Clone)]
 struct ProofFacts {
     /// Primary relational $\mathbb{Z}$-Octagon abstract domain (`non_negative_default = true`).
@@ -420,6 +627,9 @@ struct ProofFacts {
     shl_consts: HashMap<u32, (Atom, u64)>,
     /// Atoms proven to be power-of-two (`x >= 1 && (x & (x - 1)) == 0`).
     pow2_atoms: HashSet<Atom>,
+    /// Maps `%dst -> (cap, mask_reg)` when `%dst = and _ %mask_reg` and `%mask_reg = sub cap 1`
+    /// without `pow2(cap)` proven yet (enables surgical `guard_pow2` diagnostics & patches).
+    unproven_bitmask_pow2: HashMap<u32, (Atom, u32)>,
     /// Maps `%dst -> (base, k)` when `%dst = add base k` (`k >= 0`, including `const` copies with `k == 0`).
     direct_add_const: HashMap<u32, (Atom, u64)>,
     /// Registers created via `add base K` (`K >= 1`) whose overflow-freedom has NOT yet been proven.
@@ -440,6 +650,7 @@ impl Default for ProofFacts {
             div_consts: HashMap::new(),
             shl_consts: HashMap::new(),
             pow2_atoms: HashSet::new(),
+            unproven_bitmask_pow2: HashMap::new(),
             direct_add_const: HashMap::new(),
             unguarded_add_const: HashSet::new(),
         }
@@ -665,6 +876,8 @@ impl ProofFacts {
         self.shl_consts
             .retain(|&k, (base, _)| k != r && !base.mentions_reg(r));
         self.pow2_atoms.retain(|a| !a.mentions_reg(r));
+        self.unproven_bitmask_pow2
+            .retain(|&k, (cap, mask_r)| k != r && *mask_r != r && !cap.mentions_reg(r));
         self.direct_add_const
             .retain(|&k, (base, _)| k != r && !base.mentions_reg(r));
         self.unguarded_add_const.remove(&r);
@@ -1014,17 +1227,503 @@ impl ProofFacts {
         false
     }
 
+    /// Finds an in-scope `usize` register already proven equal to `len(%slice_reg)`.
+    fn find_reg_equal_to_len(
+        &self,
+        slice_reg: u32,
+        reg_types: &HashMap<u32, SysType>,
+    ) -> Option<u32> {
+        let target = Atom::SliceLen(slice_reg);
+        let mut best: Option<u32> = None;
+        for (&r, ty) in reg_types {
+            if *ty == SysType::Scalar(ScalarType::Usize)
+                && self.prove_le(Atom::Reg(r), target)
+                && self.prove_le(target, Atom::Reg(r))
+            {
+                best = Some(best.map_or(r, |b| b.min(r)));
+            }
+        }
+        best
+    }
+
+    /// Detects whether `idx_reg` is a 2D affine index (`row * stride + col` or `row * stride`)
+    /// and returns structured metadata for 1-turn `mul_checked` + `guard <=` patch synthesis.
+    fn detect_affine_2d_context(&self, idx_reg: u32) -> Option<Affine2dContext> {
+        let inspect_mul = |mul_reg: u32, col_atom: Atom| -> Option<Affine2dContext> {
+            let mul_fact = self.muls.get(&mul_reg)?;
+            // Pick ordering where `col < stride` is proven (if either order satisfies it)
+            let pairs = [(mul_fact.lhs, mul_fact.rhs), (mul_fact.rhs, mul_fact.lhs)];
+            let (row_a, stride_a, col_lt_stride_proven) = pairs
+                .iter()
+                .copied()
+                .find(|&(_, s)| self.prove_lt(col_atom, s))
+                .map(|(r, s)| (r, s, true))
+                .unwrap_or((mul_fact.lhs, mul_fact.rhs, false));
+
+            // Check if a `mul_checked` already exists whose factors cover `(row_upper, stride)`
+            let existing_checked_mul = self.checked_muls.iter().find_map(|(&prod_r, pf)| {
+                let matches_fwd = self.prove_le(stride_a, pf.rhs) && self.prove_lt(row_a, pf.lhs);
+                let matches_rev = self.prove_le(stride_a, pf.lhs) && self.prove_lt(row_a, pf.rhs);
+                (matches_fwd || matches_rev).then_some(prod_r)
+            });
+
+            Some(Affine2dContext {
+                row: row_a.to_diag_atom(),
+                stride: stride_a.to_diag_atom(),
+                col: col_atom.to_diag_atom(),
+                existing_checked_mul,
+                col_lt_stride_proven,
+            })
+        };
+
+        if let Some(&add_f) = self.adds.get(&idx_reg) {
+            if let Atom::Reg(mr) = add_f.lhs {
+                if let Some(ctx) = inspect_mul(mr, add_f.rhs) {
+                    return Some(ctx);
+                }
+            }
+            if let Atom::Reg(mr) = add_f.rhs {
+                if let Some(ctx) = inspect_mul(mr, add_f.lhs) {
+                    return Some(ctx);
+                }
+            }
+        }
+        if self.muls.contains_key(&idx_reg) {
+            return inspect_mul(idx_reg, Atom::Const(0));
+        }
+        None
+    }
+
+    fn materialize_add_chain_in_oct(&self, oct: &mut OctagonDomain, a: Atom) {
+        let mut curr = a;
+        for _ in 0..16 {
+            let Atom::Reg(r) = curr else {
+                break;
+            };
+            let Some(&(parent, k)) = self.direct_add_const.get(&r) else {
+                break;
+            };
+            let mut trial = oct.clone();
+            trial.assert_eq_term(
+                OctTerm::Var(OctVar::Reg(r)),
+                parent.to_oct_term(),
+                i128::from(k),
+            );
+            if !trial.is_unsat() {
+                *oct = trial;
+            }
+            curr = parent;
+        }
+    }
+
+    fn has_nonlinear_origin(&self, a: Atom, depth: usize) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let Atom::Reg(r) = a else {
+            return false;
+        };
+        if self.muls.contains_key(&r)
+            || self.checked_muls.contains_key(&r)
+            || self.shl_consts.contains_key(&r)
+            || self.div_consts.contains_key(&r)
+        {
+            return true;
+        }
+        if let Some(&af) = self.adds.get(&r) {
+            if !matches!(af.lhs, Atom::Const(_)) && !matches!(af.rhs, Atom::Const(_)) {
+                return true;
+            }
+            return self.has_nonlinear_origin(af.lhs, depth - 1)
+                || self.has_nonlinear_origin(af.rhs, depth - 1);
+        }
+        if let Some(&sf) = self.subs.get(&r) {
+            if !matches!(sf.rhs, Atom::Const(_)) {
+                return true;
+            }
+            return self.has_nonlinear_origin(sf.lhs, depth - 1);
+        }
+        if let Some(&(base, _)) = self.direct_add_const.get(&r) {
+            return self.has_nonlinear_origin(base, depth - 1);
+        }
+        false
+    }
+
+    fn collect_expr_dag(
+        &self,
+        a: Atom,
+        order: &mut Vec<(u32, DagExpr)>,
+        seen: &mut HashSet<u32>,
+        depth: usize,
+    ) {
+        if depth == 0 {
+            return;
+        }
+        let Atom::Reg(r) = a else {
+            return;
+        };
+        if !seen.insert(r) {
+            return;
+        }
+        if let Some(&(base, k)) = self.direct_add_const.get(&r) {
+            self.collect_expr_dag(base, order, seen, depth - 1);
+            order.push((r, DagExpr::AddConst(base, k)));
+            return;
+        }
+        if let Some(&af) = self.adds.get(&r) {
+            self.collect_expr_dag(af.lhs, order, seen, depth - 1);
+            self.collect_expr_dag(af.rhs, order, seen, depth - 1);
+            order.push((r, DagExpr::Add(af.lhs, af.rhs)));
+            return;
+        }
+        if let Some(&mf) = self.muls.get(&r) {
+            self.collect_expr_dag(mf.lhs, order, seen, depth - 1);
+            self.collect_expr_dag(mf.rhs, order, seen, depth - 1);
+            order.push((r, DagExpr::Mul(mf.lhs, mf.rhs)));
+            return;
+        }
+        if let Some(&cmf) = self.checked_muls.get(&r) {
+            self.collect_expr_dag(cmf.lhs, order, seen, depth - 1);
+            self.collect_expr_dag(cmf.rhs, order, seen, depth - 1);
+            order.push((r, DagExpr::Mul(cmf.lhs, cmf.rhs)));
+            return;
+        }
+        if let Some(&(base, scale)) = self.shl_consts.get(&r) {
+            self.collect_expr_dag(base, order, seen, depth - 1);
+            order.push((r, DagExpr::ShlConst(base, scale)));
+            return;
+        }
+        if let Some(&(num, divisor)) = self.div_consts.get(&r) {
+            self.collect_expr_dag(num, order, seen, depth - 1);
+            order.push((r, DagExpr::DivConst(num, divisor)));
+            return;
+        }
+        if let Some(&sf) = self.subs.get(&r) {
+            self.collect_expr_dag(sf.lhs, order, seen, depth - 1);
+            self.collect_expr_dag(sf.rhs, order, seen, depth - 1);
+            order.push((r, DagExpr::Sub(sf.lhs, sf.rhs)));
+        }
+    }
+
+    fn structural_counterexample_add_le(
+        &self,
+        a: Atom,
+        offset: u64,
+        b: Atom,
+        goal: &str,
+    ) -> Option<CounterexampleWitness> {
+        if self.oct.is_unsat() {
+            return None;
+        }
+        let mut dag_order: Vec<(u32, DagExpr)> = Vec::new();
+        let mut seen = HashSet::new();
+        self.collect_expr_dag(a, &mut dag_order, &mut seen, 8);
+        if dag_order.is_empty() {
+            return None;
+        }
+
+        let derived_set: HashSet<u32> = dag_order.iter().map(|&(r, _)| r).collect();
+        let mut base_vars: Vec<OctVar> = Vec::new();
+        let mut push_base = |at: Atom| {
+            if let Some(v) = at.to_oct_var() {
+                if let OctVar::Reg(r) = v {
+                    if derived_set.contains(&r) {
+                        return;
+                    }
+                }
+                if !base_vars.contains(&v) {
+                    base_vars.push(v);
+                }
+            }
+        };
+        for &(_, expr) in &dag_order {
+            match expr {
+                DagExpr::Add(x, y) | DagExpr::Sub(x, y) | DagExpr::Mul(x, y) => {
+                    push_base(x);
+                    push_base(y);
+                }
+                DagExpr::AddConst(x, _) | DagExpr::ShlConst(x, _) | DagExpr::DivConst(x, _) => {
+                    push_base(x);
+                }
+            }
+        }
+        let b_var = b.to_oct_var();
+        let b_lo = b_var
+            .and_then(|v| self.oct.lower_bound(v))
+            .unwrap_or(0)
+            .max(0);
+
+        let mut bumps = vec![0_i128, 1, 2, 3, 4, 8, 12, 16, 32];
+        if b_lo > 0 && b_lo <= 1_000_000 {
+            bumps.push(b_lo + 1);
+        }
+
+        let eval_atom = |at: Atom, m: &BTreeMap<OctVar, i128>| -> Option<i128> {
+            match at {
+                Atom::Const(c) => Some(i128::from(c)),
+                Atom::Reg(r) => m.get(&OctVar::Reg(r)).copied(),
+                Atom::SliceLen(r) => m.get(&OctVar::SliceLen(r)).copied(),
+            }
+        };
+
+        for &bump in &bumps {
+            for mode in 0..2 {
+                let mut work = self.oct.clone();
+                self.materialize_add_chain_in_oct(&mut work, a);
+                self.materialize_add_chain_in_oct(&mut work, b);
+                if let Some(bv) = b_var {
+                    work.assert_non_negative(bv);
+                }
+                for &v in &base_vars {
+                    work.assert_non_negative(v);
+                }
+
+                let mut preferred: Vec<(OctVar, i128)> = Vec::new();
+                let mut minimize: Vec<OctVar> = Vec::new();
+                let mut maximize: Vec<OctVar> = Vec::new();
+
+                if mode == 1 && !self.div_consts.is_empty() {
+                    // Grow dividend variables to `bump * divisor` so quotient loops can iterate
+                    let mut div_entries: Vec<(u32, Atom, u64)> = self
+                        .div_consts
+                        .iter()
+                        .map(|(&q, &(num, d))| (q, num, d))
+                        .collect();
+                    div_entries.sort_by_key(|&(q, _, _)| q);
+                    for (q_reg, num_a, d) in div_entries {
+                        if let Some(nv) = num_a.to_oct_var() {
+                            let target_num = bump.saturating_mul(i128::from(d)).max(i128::from(d));
+                            let lo = work.lower_bound(nv).unwrap_or(0);
+                            let hi = work.upper_bound(nv);
+                            let chosen_num =
+                                hi.map_or(target_num.max(lo), |h| target_num.clamp(lo, h));
+                            work.assert_const_range(nv, chosen_num, chosen_num);
+                            let q_val = chosen_num / i128::from(d);
+                            work.assert_const_range(OctVar::Reg(q_reg), q_val, q_val);
+                        }
+                    }
+                    if work.is_unsat() {
+                        continue;
+                    }
+                } else if let Some(bv) = b_var {
+                    if !base_vars.contains(&bv) {
+                        minimize.push(bv);
+                    }
+                }
+
+                // Steer base vars of `a` toward finite upper bounds or `bump`
+                for &v in &base_vars {
+                    if work.upper_bound(v).is_some() {
+                        maximize.push(v);
+                    } else {
+                        preferred.push((v, bump));
+                    }
+                }
+
+                // Ensure checked_mul operands are fixed before pinning checked_mul products
+                let mut cm_entries: Vec<(u32, PairFact)> =
+                    self.checked_muls.iter().map(|(&r, &pf)| (r, pf)).collect();
+                cm_entries.sort_by_key(|&(r, _)| r);
+                for &(_, pf) in &cm_entries {
+                    for op_a in [pf.lhs, pf.rhs] {
+                        if let Some(v) = op_a.to_oct_var() {
+                            if !preferred.iter().any(|&(pv, _)| pv == v) && !maximize.contains(&v) {
+                                preferred.push((v, bump.max(1)));
+                            }
+                        }
+                    }
+                }
+
+                // First fix preferred & maximized base vars in `work`
+                let Some(prelim) = work.find_model_guided(&preferred, &[], &maximize) else {
+                    continue;
+                };
+
+                // Enforce exact `checked_mul` and `div_const` equations on `work`
+                let mut exact_work = self.oct.clone();
+                self.materialize_add_chain_in_oct(&mut exact_work, a);
+                self.materialize_add_chain_in_oct(&mut exact_work, b);
+                for &v in &base_vars {
+                    if let Some(&val) = prelim.get(&v) {
+                        exact_work.assert_const_range(v, val, val);
+                    }
+                }
+                for &(cm_r, pf) in &cm_entries {
+                    if let (Some(lv), Some(rv)) =
+                        (eval_atom(pf.lhs, &prelim), eval_atom(pf.rhs, &prelim))
+                    {
+                        if let Some(prod_v) = lv.checked_mul(rv) {
+                            if prod_v <= i128::from(i64::MAX) {
+                                if let Some(v) = pf.lhs.to_oct_var() {
+                                    exact_work.assert_const_range(v, lv, lv);
+                                }
+                                if let Some(v) = pf.rhs.to_oct_var() {
+                                    exact_work.assert_const_range(v, rv, rv);
+                                }
+                                exact_work.assert_const_range(OctVar::Reg(cm_r), prod_v, prod_v);
+                            }
+                        }
+                    }
+                }
+                if mode == 1 {
+                    for (&q_reg, &(num_a, d)) in &self.div_consts {
+                        if let Some(nv_val) = eval_atom(num_a, &prelim) {
+                            if let Some(nv) = num_a.to_oct_var() {
+                                exact_work.assert_const_range(nv, nv_val, nv_val);
+                            }
+                            let qv = nv_val / i128::from(d);
+                            exact_work.assert_const_range(OctVar::Reg(q_reg), qv, qv);
+                        }
+                    }
+                }
+                if exact_work.is_unsat() {
+                    continue;
+                }
+                let Some(mut model) = exact_work.find_model_guided(&[], &minimize, &[]) else {
+                    continue;
+                };
+                // Merge any missing base vars if not in exact_work
+                for (k, v) in prelim {
+                    model.entry(k).or_insert(v);
+                }
+
+                // Recompute derived DAG registers bottom-up
+                let mut eval_ok = true;
+                for &(r, expr) in &dag_order {
+                    let val_opt = match expr {
+                        DagExpr::AddConst(x, k) => {
+                            eval_atom(x, &model).and_then(|xv| xv.checked_add(i128::from(k)))
+                        }
+                        DagExpr::Add(x, y) => eval_atom(x, &model)
+                            .and_then(|xv| eval_atom(y, &model).and_then(|yv| xv.checked_add(yv))),
+                        DagExpr::Sub(x, y) => eval_atom(x, &model)
+                            .and_then(|xv| eval_atom(y, &model).and_then(|yv| xv.checked_sub(yv)))
+                            .filter(|&v| v >= 0),
+                        DagExpr::Mul(x, y) => eval_atom(x, &model)
+                            .and_then(|xv| eval_atom(y, &model).and_then(|yv| xv.checked_mul(yv))),
+                        DagExpr::ShlConst(x, s) => {
+                            eval_atom(x, &model).and_then(|xv| xv.checked_mul(i128::from(s)))
+                        }
+                        DagExpr::DivConst(x, d) => {
+                            eval_atom(x, &model).map(|xv| xv / i128::from(d))
+                        }
+                    };
+                    match val_opt {
+                        Some(v) if (0..=i128::from(i64::MAX)).contains(&v) => {
+                            model.insert(OctVar::Reg(r), v);
+                        }
+                        _ => {
+                            eval_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !eval_ok {
+                    continue;
+                }
+
+                // Verify every single constraint in `self.oct`, `checked_muls`, `div_consts`,
+                // AND strict violation of `a + offset <= b`!
+                if !self.oct.check_model(&model) {
+                    continue;
+                }
+                let cm_ok = self.checked_muls.iter().all(|(&p, &pf)| {
+                    if let Some(&pv) = model.get(&OctVar::Reg(p)) {
+                        match (eval_atom(pf.lhs, &model), eval_atom(pf.rhs, &model)) {
+                            (Some(lv), Some(rv)) => lv.checked_mul(rv) == Some(pv),
+                            _ => true,
+                        }
+                    } else {
+                        true
+                    }
+                });
+                let div_ok = self.div_consts.iter().all(|(&q, &(num, d))| {
+                    if let Some(&qv) = model.get(&OctVar::Reg(q)) {
+                        match eval_atom(num, &model) {
+                            Some(nv) => nv / i128::from(d) == qv,
+                            None => true,
+                        }
+                    } else {
+                        true
+                    }
+                });
+                if !cm_ok || !div_ok {
+                    continue;
+                }
+                if let (Some(av), Some(bv)) = (eval_atom(a, &model), eval_atom(b, &model)) {
+                    if av.saturating_add(i128::from(offset)) > bv {
+                        return Some(CounterexampleWitness {
+                            goal: goal.to_string(),
+                            assignments: model,
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn counterexample_add_le_internal(
+        &self,
+        a: Atom,
+        offset: u64,
+        b: Atom,
+        goal: String,
+    ) -> Option<CounterexampleWitness> {
+        // Special bitmask enrichment: if `a` came from `and _ (cap - 1)` without `guard_pow2(cap)`
+        // and `cap >= 1` is already guarded, prefer a concrete non-power-of-two `cap = 3` witness!
+        if offset == 1 {
+            if let Atom::Reg(idx_r) = a {
+                if let Some(&(cap, _)) = self.unproven_bitmask_pow2.get(&idx_r) {
+                    if let Some(cap_var) = cap.to_oct_var() {
+                        if self.oct.lower_bound(cap_var).is_some_and(|l| l >= 1) {
+                            let mut nonpow2 = self.oct.clone();
+                            nonpow2.assert_const_range(cap_var, 3, 3);
+                            if let Some(w) = nonpow2.extract_counterexample(
+                                a.to_oct_term(),
+                                b.to_oct_term(),
+                                -1,
+                                goal.clone(),
+                            ) {
+                                return Some(w);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.has_nonlinear_origin(a, 6) {
+            if let Some(w) = self.structural_counterexample_add_le(a, offset, b, &goal) {
+                return Some(w);
+            }
+        }
+
+        let mut enriched = self.oct.clone();
+        self.materialize_add_chain_in_oct(&mut enriched, a);
+        self.materialize_add_chain_in_oct(&mut enriched, b);
+        if let Some(w) = enriched.extract_counterexample(
+            a.to_oct_term(),
+            b.to_oct_term(),
+            -i128::from(offset),
+            goal.clone(),
+        ) {
+            return Some(w);
+        }
+        self.oct
+            .extract_counterexample(a.to_oct_term(), b.to_oct_term(), -i128::from(offset), goal)
+    }
+
     /// Extracts a concrete counterexample witness violating `a < b` (if satisfiable).
     fn counterexample_lt(&self, a: Atom, b: Atom) -> Option<CounterexampleWitness> {
-        self.oct
-            .counterexample_lt_term(a.to_oct_term(), b.to_oct_term())
+        let goal = format!("{} < {}", a.to_oct_term(), b.to_oct_term());
+        self.counterexample_add_le_internal(a, 1, b, goal)
     }
 
     /// Extracts a concrete counterexample witness violating `a <= b` (if satisfiable).
     fn counterexample_le(&self, a: Atom, b: Atom) -> Option<CounterexampleWitness> {
         let goal = format!("{} <= {}", a.to_oct_term(), b.to_oct_term());
-        self.oct
-            .counterexample_le_term(a.to_oct_term(), b.to_oct_term(), 0, goal)
+        self.counterexample_add_le_internal(a, 0, b, goal)
     }
 
     /// Extracts a concrete counterexample witness violating `a + offset <= b` (if satisfiable).
@@ -1035,8 +1734,16 @@ impl ProofFacts {
         b: Atom,
     ) -> Option<CounterexampleWitness> {
         let goal = format!("{} + {offset} <= {}", a.to_oct_term(), b.to_oct_term());
-        self.oct
-            .counterexample_le_term(a.to_oct_term(), b.to_oct_term(), -i128::from(offset), goal)
+        self.counterexample_add_le_internal(a, offset, b, goal)
+    }
+
+    /// Extracts a concrete non-power-of-two counterexample witness violating `pow2(a)`.
+    fn counterexample_not_pow2(&self, a: Atom) -> Option<CounterexampleWitness> {
+        let mut enriched = self.oct.clone();
+        self.materialize_add_chain_in_oct(&mut enriched, a);
+        enriched
+            .counterexample_not_pow2(a.to_oct_term())
+            .or_else(|| self.oct.counterexample_not_pow2(a.to_oct_term()))
     }
 
     /// Divide-and-Conquer Midpoint Theorem:
@@ -1829,8 +2536,70 @@ fn check_contract_clause_atoms(
             if facts.is_pow2(a) {
                 Ok(())
             } else {
-                Err(None)
+                Err(facts.counterexample_not_pow2(a))
             }
+        }
+    }
+}
+
+fn sorted_reg_vec(regs: &HashSet<u32>) -> Vec<u32> {
+    let mut v: Vec<u32> = regs.iter().copied().collect();
+    v.sort_unstable();
+    v
+}
+
+fn witness_to_nonempty_map(
+    witness: Option<&CounterexampleWitness>,
+    fallback_entries: &[(&str, i128)],
+) -> BTreeMap<String, i128> {
+    let mut map = witness
+        .map(CounterexampleWitness::to_string_map)
+        .unwrap_or_default();
+    if map.is_empty() {
+        for &(k, v) in fallback_entries {
+            map.insert(k.to_string(), v);
+        }
+    }
+    map
+}
+
+fn build_subst_contract_obligation(
+    facts: &ProofFacts,
+    reg_types: &HashMap<u32, SysType>,
+    clause: &ContractClause,
+    eval: impl Fn(&ContractExpr) -> Option<Atom>,
+) -> Option<SubstContractObligation> {
+    match clause {
+        ContractClause::Cmp { op, lhs, rhs } => {
+            let (a, b) = (eval(lhs)?, eval(rhs)?);
+            let lhs_len_reg = match a {
+                Atom::SliceLen(r) => facts.find_reg_equal_to_len(r, reg_types),
+                _ => None,
+            };
+            let rhs_len_reg = match b {
+                Atom::SliceLen(r) => facts.find_reg_equal_to_len(r, reg_types),
+                _ => None,
+            };
+            let rhs_ge_one = facts.prove_le(Atom::Const(1), b);
+            Some(SubstContractObligation::Cmp {
+                op: *op,
+                lhs: a.to_diag_atom(),
+                rhs: b.to_diag_atom(),
+                lhs_len_reg,
+                rhs_len_reg,
+                rhs_ge_one,
+            })
+        }
+        ContractClause::Pow2(expr) => {
+            let a = eval(expr)?;
+            let known_len_reg = match a {
+                Atom::SliceLen(r) => facts.find_reg_equal_to_len(r, reg_types),
+                _ => None,
+            };
+            Some(SubstContractObligation::Pow2 {
+                target: a.to_diag_atom(),
+                known_len_reg,
+            })
         }
     }
 }
@@ -1881,6 +2650,10 @@ struct FnVerifier<'a> {
     loop_continue_octs: Vec<Vec<OctagonDomain>>,
     /// Octagon snapshots collected at `break_loop` statements for sound post-loop exit joining.
     loop_break_octs: Vec<Vec<OctagonDomain>>,
+    /// Current structural statement path within `Function::executable_body()`.
+    stmt_path: Vec<StmtPathStep>,
+    /// Maps `split_mut` child slice reg -> `(src_reg, mid_atom, is_left, split_stmt_path)`.
+    split_origins: HashMap<u32, (u32, Atom, bool, Vec<StmtPathStep>)>,
 }
 
 fn verify_function<'a>(
@@ -1896,10 +2669,10 @@ fn verify_function<'a>(
 
     for p in &func.params {
         if reg_types.insert(p.reg, p.ty.clone()).is_some() {
-            return Err(ProofError {
-                func: func.name.clone(),
-                message: format!("duplicate parameter register `%{}`", p.reg),
-            });
+            return Err(ProofError::new(
+                func.name.clone(),
+                format!("duplicate parameter register `%{}`", p.reg),
+            ));
         }
         ever_defined_regs.insert(p.reg);
         if matches!(p.ty, SysType::MutSlice(_)) {
@@ -1956,6 +2729,8 @@ fn verify_function<'a>(
         inv_checks: Vec::new(),
         loop_continue_octs: Vec::new(),
         loop_break_octs: Vec::new(),
+        stmt_path: Vec::new(),
+        split_origins: HashMap::new(),
     };
 
     let mut facts = ProofFacts::default();
@@ -1968,23 +2743,28 @@ fn verify_function<'a>(
 
     let flow = verifier.verify_stmts(exec_body, &mut facts)?;
     if !matches!(func.ret_type, SysType::Void) && !flow.always_returns {
-        return Err(ProofError {
-            func: func.name.clone(),
-            message: format!(
+        return Err(ProofError::new(
+            func.name.clone(),
+            format!(
                 "non-void function `{}` (`-> {}`) must end with `ret <val>`",
                 func.name,
                 func.ret_type.display_name()
             ),
-        });
+        ));
     }
     if !flow.always_returns && !verifier.live_owners.is_empty() {
-        return Err(ProofError {
-            func: func.name.clone(),
-            message: format!(
+        return Err(ProofError::new(
+            func.name.clone(),
+            format!(
                 "OWNERSHIP VIOLATION (memory leak): owned buffer(s) {} not consumed before function exit (call `own_free` or transfer ownership)",
                 format_reg_list(&verifier.live_owners)
             ),
-        });
+        )
+        .with_detail(ProofFailureDetail::Ownership {
+            kind: OwnershipViolationKind::LeakAtFnExit,
+            regs: sorted_reg_vec(&verifier.live_owners),
+            moved_to: None,
+        }));
     }
 
     verifier.summary.ssa_regs = verifier.ever_defined_regs.len();
@@ -1993,20 +2773,106 @@ fn verify_function<'a>(
 
 impl<'a> FnVerifier<'a> {
     fn err(&self, msg: impl Into<String>) -> ProofError {
-        ProofError {
-            func: self.func_name.to_string(),
-            message: msg.into(),
+        ProofError::new(self.func_name, msg).with_path(self.stmt_path.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bounds_slice_err(
+        &self,
+        op: BoundsOpKind,
+        slice_reg: u32,
+        idx_atom: Atom,
+        lanes: u16,
+        facts: &ProofFacts,
+        witness: Option<CounterexampleWitness>,
+        msg: String,
+    ) -> ProofError {
+        let slice_len_key = format!("len(%{slice_reg})");
+        let idx_fallback_val = match idx_atom {
+            Atom::Const(c) => i128::from(c),
+            _ => 0,
+        };
+        let mut witness_map = witness_to_nonempty_map(
+            witness.as_ref(),
+            &[(slice_len_key.as_str(), 0), ("index", idx_fallback_val)],
+        );
+        if let Atom::Const(c) = idx_atom {
+            witness_map
+                .entry("index".to_string())
+                .or_insert(i128::from(c));
         }
+
+        let known_len_reg = facts.find_reg_equal_to_len(slice_reg, &self.reg_types);
+        let missing_pow2 = match idx_atom {
+            Atom::Reg(r) => facts
+                .unproven_bitmask_pow2
+                .get(&r)
+                .map(|&(cap, mask_r)| (cap.to_diag_atom(), mask_r)),
+            _ => None,
+        };
+        let add_const_base = facts
+            .decompose_add_const(idx_atom)
+            .into_iter()
+            .skip(1)
+            .find(|&(_, k)| k >= 1)
+            .map(|(base, k)| (base.to_diag_atom(), k));
+        let affine_2d = match idx_atom {
+            Atom::Reg(r) => facts.detect_affine_2d_context(r),
+            _ => None,
+        };
+        let split_origin =
+            self.split_origins
+                .get(&slice_reg)
+                .map(|(src_reg, mid, is_left, path)| SplitOriginContext {
+                    src_reg: *src_reg,
+                    mid: mid.to_diag_atom(),
+                    is_left: *is_left,
+                    split_stmt_path: path.clone(),
+                    src_len_reg: facts.find_reg_equal_to_len(*src_reg, &self.reg_types),
+                });
+        let offset_for_len = add_const_base.map_or(u64::from(lanes), |(_, k)| k);
+        let len_ge_offset = facts.prove_le(Atom::Const(offset_for_len), Atom::SliceLen(slice_reg));
+
+        self.err(msg)
+            .with_witness(witness_map)
+            .with_detail(ProofFailureDetail::BoundsSlice {
+                op,
+                slice_reg,
+                index: idx_atom.to_diag_atom(),
+                lanes,
+                known_len_reg,
+                missing_pow2,
+                add_const_base,
+                affine_2d,
+                split_origin,
+                len_ge_offset,
+                in_reduce: self.in_reduce,
+                has_live_owners: !self.live_owners.is_empty(),
+            })
     }
 
     fn check_slice_live(&mut self, slice_reg: u32) -> Result<(), ProofError> {
         if self.consumed_slices.contains(&slice_reg) {
-            return Err(self.err(format!(
-                "LINEAR ALIAS VIOLATION: slice `%{slice_reg}` was already consumed by `split_mut` and cannot be reused"
-            )));
+            return Err(self
+                .err(format!(
+                    "LINEAR ALIAS VIOLATION: slice `%{slice_reg}` was already consumed by `split_mut` and cannot be reused"
+                ))
+                .with_detail(ProofFailureDetail::LinearAlias {
+                    callee: None,
+                    aliased_reg: slice_reg,
+                    is_call_self_alias: false,
+                }));
         }
         if let Some(reason) = self.revoked_own_slices.get(&slice_reg) {
-            return Err(self.err(reason.clone()));
+            let mut e = self.err(reason.clone());
+            if reason.contains("dangling borrow") {
+                e = e.with_detail(ProofFailureDetail::Ownership {
+                    kind: OwnershipViolationKind::DanglingBorrow,
+                    regs: vec![slice_reg],
+                    moved_to: None,
+                });
+            }
+            return Err(e);
         }
         if let Some(&root) = self.borrow_root.get(&slice_reg) {
             for b in &mut self.own_borrows {
@@ -2020,24 +2886,48 @@ impl<'a> FnVerifier<'a> {
 
     fn check_owner_live(&self, owner_reg: u32, op_name: &str) -> Result<ScalarType, ProofError> {
         if let Some(reason) = self.consumed_owners.get(&owner_reg) {
-            let msg = match (op_name, reason) {
-                ("own_free", OwnConsumeReason::Freed) => format!(
-                    "OWNERSHIP VIOLATION (double-free): owned buffer `%{owner_reg}` was already freed"
+            let (msg, kind, moved_to) = match (op_name, reason) {
+                ("own_free", OwnConsumeReason::Freed) => (
+                    format!(
+                        "OWNERSHIP VIOLATION (double-free): owned buffer `%{owner_reg}` was already freed"
+                    ),
+                    OwnershipViolationKind::DoubleFree,
+                    None,
                 ),
-                (_, OwnConsumeReason::Freed) => format!(
-                    "OWNERSHIP VIOLATION (use-after-free): owned buffer `%{owner_reg}` was already freed and cannot be used in `{op_name}`"
+                (_, OwnConsumeReason::Freed) => (
+                    format!(
+                        "OWNERSHIP VIOLATION (use-after-free): owned buffer `%{owner_reg}` was already freed and cannot be used in `{op_name}`"
+                    ),
+                    OwnershipViolationKind::UseAfterFree,
+                    None,
                 ),
-                (_, OwnConsumeReason::MovedTo(dst)) => format!(
-                    "OWNERSHIP VIOLATION (use-after-move): owned buffer `%{owner_reg}` was already moved to `%{dst}` and cannot be used in `{op_name}`"
+                (_, OwnConsumeReason::MovedTo(dst)) => (
+                    format!(
+                        "OWNERSHIP VIOLATION (use-after-move): owned buffer `%{owner_reg}` was already moved to `%{dst}` and cannot be used in `{op_name}`"
+                    ),
+                    OwnershipViolationKind::UseAfterMove,
+                    Some(*dst),
                 ),
-                (_, OwnConsumeReason::Returned) => format!(
-                    "OWNERSHIP VIOLATION (use-after-move): owned buffer `%{owner_reg}` was already returned"
+                (_, OwnConsumeReason::Returned) => (
+                    format!(
+                        "OWNERSHIP VIOLATION (use-after-move): owned buffer `%{owner_reg}` was already returned"
+                    ),
+                    OwnershipViolationKind::UseAfterMove,
+                    None,
                 ),
-                (_, OwnConsumeReason::PassedToCall(callee)) => format!(
-                    "OWNERSHIP VIOLATION (use-after-move): owned buffer `%{owner_reg}` was already moved into `call {callee}` and cannot be used in `{op_name}`"
+                (_, OwnConsumeReason::PassedToCall(callee)) => (
+                    format!(
+                        "OWNERSHIP VIOLATION (use-after-move): owned buffer `%{owner_reg}` was already moved into `call {callee}` and cannot be used in `{op_name}`"
+                    ),
+                    OwnershipViolationKind::UseAfterMove,
+                    None,
                 ),
             };
-            return Err(self.err(msg));
+            return Err(self.err(msg).with_detail(ProofFailureDetail::Ownership {
+                kind,
+                regs: vec![owner_reg],
+                moved_to,
+            }));
         }
         let ty = self
             .reg_types
@@ -2092,10 +2982,16 @@ impl<'a> FnVerifier<'a> {
             .collect();
         for b in &owner_borrows {
             if self.borrow_used_later(b.slice_reg, remaining) {
-                return Err(self.err(format!(
-                    "OWNERSHIP VIOLATION (dangling borrow): cannot {action} owned buffer `%{owner_reg}` while borrowed slice `%{}` is still used afterward",
-                    b.slice_reg
-                )));
+                return Err(self
+                    .err(format!(
+                        "OWNERSHIP VIOLATION (dangling borrow): cannot {action} owned buffer `%{owner_reg}` while borrowed slice `%{}` is still used afterward",
+                        b.slice_reg
+                    ))
+                    .with_detail(ProofFailureDetail::Ownership {
+                        kind: OwnershipViolationKind::DanglingBorrow,
+                        regs: vec![owner_reg, b.slice_reg],
+                        moved_to: None,
+                    }));
             }
         }
         self.own_borrows.retain(|b| b.owner_reg != owner_reg);
@@ -2113,10 +3009,16 @@ impl<'a> FnVerifier<'a> {
 
     fn check_early_exit_safety(&self, op_name: &str, facts: &ProofFacts) -> Result<(), ProofError> {
         if !self.live_owners.is_empty() {
-            return Err(self.err(format!(
-                "OWNERSHIP VIOLATION (memory leak): early-exit `{op_name}` would leak live owned buffer(s) {} on failure path (place guards before `own_alloc`)",
-                format_reg_list(&self.live_owners)
-            )));
+            return Err(self
+                .err(format!(
+                    "OWNERSHIP VIOLATION (memory leak): early-exit `{op_name}` would leak live owned buffer(s) {} on failure path (place guards before `own_alloc`)",
+                    format_reg_list(&self.live_owners)
+                ))
+                .with_detail(ProofFailureDetail::Ownership {
+                    kind: OwnershipViolationKind::LeakAtEarlyExit,
+                    regs: sorted_reg_vec(&self.live_owners),
+                    moved_to: None,
+                }));
         }
         // If function declares `ensures` on a `usize` return value, an implicit early-exit
         // returns default `0`, so `ensures` must also hold for `ret = 0` under pre-guard facts!
@@ -2128,10 +3030,30 @@ impl<'a> FnVerifier<'a> {
                 if let Err(witness) = check_contract_clause_atoms(facts, clause, |e| {
                     eval_contract_expr_callee(e, Some(Atom::Const(0)), None)
                 }) {
-                    return Err(self.err(format!(
-                        "CONTRACT VIOLATION (ensures): early-exit `{op_name}` returns default `0`, which may violate postcondition `{clause}`{}",
-                        format_witness_suffix(witness)
-                    )));
+                    let mut wmap = witness_to_nonempty_map(witness.as_ref(), &[("ret", 0)]);
+                    wmap.entry("ret".to_string()).or_insert(0);
+                    let mut e = self
+                        .err(format!(
+                            "CONTRACT VIOLATION (ensures): early-exit `{op_name}` returns default `0`, which may violate postcondition `{clause}`{}",
+                            format_witness_suffix(witness)
+                        ))
+                        .with_witness(wmap);
+                    if let Some(obligation) =
+                        build_subst_contract_obligation(facts, &self.reg_types, clause, |ex| {
+                            eval_contract_expr_callee(ex, Some(Atom::Const(0)), None)
+                        })
+                    {
+                        e = e.with_detail(ProofFailureDetail::ContractEnsures {
+                            obligation,
+                            is_early_exit: true,
+                            early_exit_op: Some(op_name.to_string()),
+                            ret_reg: None,
+                            ret_const: Some(0),
+                            ret_is_own: false,
+                            clause: (*clause).clone(),
+                        });
+                    }
+                    return Err(e);
                 }
             }
         }
@@ -2396,6 +3318,7 @@ impl<'a> FnVerifier<'a> {
         let mut flow = BlockFlow::default();
 
         for (stmt_idx, stmt) in stmts.iter().enumerate() {
+            self.stmt_path.push(StmtPathStep::Stmt(stmt_idx));
             let remaining = &stmts[stmt_idx + 1..];
             match stmt {
                 Stmt::Requires(_) | Stmt::Ensures(_) => {
@@ -2712,6 +3635,14 @@ impl<'a> FnVerifier<'a> {
                         self.borrow_root.insert(*left_reg, root);
                         self.borrow_root.insert(*right_reg, root);
                     }
+                    self.split_origins.insert(
+                        *left_reg,
+                        (*src_reg, mid_atom, true, self.stmt_path.clone()),
+                    );
+                    self.split_origins.insert(
+                        *right_reg,
+                        (*src_reg, mid_atom, false, self.stmt_path.clone()),
+                    );
 
                     let src_len = Atom::SliceLen(*src_reg);
                     let left_len = Atom::SliceLen(*left_reg);
@@ -2812,9 +3743,14 @@ impl<'a> FnVerifier<'a> {
                     let schema_name = match &tbl_ty {
                         SysType::SoaMut(s) => s.as_str(),
                         SysType::SoaRo(s) => {
-                            return Err(self.err(format!(
-                                "cannot mutate read-only slice/table `%{table_reg}` (`soa_ro<{s}>`) via `col_mut`"
-                            )));
+                            return Err(self
+                                .err(format!(
+                                    "cannot mutate read-only slice/table `%{table_reg}` (`soa_ro<{s}>`) via `col_mut`"
+                                ))
+                                .with_detail(ProofFailureDetail::ReadOnlyMutation {
+                                    slice_reg: *table_reg,
+                                    is_soa_table: true,
+                                }));
                         }
                         other => {
                             return Err(self.err(format!(
@@ -2924,17 +3860,29 @@ impl<'a> FnVerifier<'a> {
                             let leaked: HashSet<u32> =
                                 self.live_owners.difference(entry_live).copied().collect();
                             if !leaked.is_empty() {
-                                return Err(self.err(format!(
-                                    "OWNERSHIP VIOLATION (memory leak): loop-local owned buffer(s) {} leaked at `break_loop`",
-                                    format_reg_list(&leaked)
-                                )));
+                                return Err(self
+                                    .err(format!(
+                                        "OWNERSHIP VIOLATION (memory leak): loop-local owned buffer(s) {} leaked at `break_loop`",
+                                        format_reg_list(&leaked)
+                                    ))
+                                    .with_detail(ProofFailureDetail::Ownership {
+                                        kind: OwnershipViolationKind::LeakAtRet,
+                                        regs: sorted_reg_vec(&leaked),
+                                        moved_to: None,
+                                    }));
                             }
                             let consumed: HashSet<u32> =
                                 entry_live.difference(&self.live_owners).copied().collect();
-                            return Err(self.err(format!(
-                                "OWNERSHIP VIOLATION (loop consumption): outer owned buffer(s) {} cannot be consumed before `break_loop`",
-                                format_reg_list(&consumed)
-                            )));
+                            return Err(self
+                                .err(format!(
+                                    "OWNERSHIP VIOLATION (loop consumption): outer owned buffer(s) {} cannot be consumed before `break_loop`",
+                                    format_reg_list(&consumed)
+                                ))
+                                .with_detail(ProofFailureDetail::Ownership {
+                                    kind: OwnershipViolationKind::LoopConsumption,
+                                    regs: sorted_reg_vec(&consumed),
+                                    moved_to: None,
+                                }));
                         }
                     }
                     if let Some(breaks) = self.loop_break_octs.last_mut() {
@@ -2958,17 +3906,29 @@ impl<'a> FnVerifier<'a> {
                             let leaked: HashSet<u32> =
                                 self.live_owners.difference(entry_live).copied().collect();
                             if !leaked.is_empty() {
-                                return Err(self.err(format!(
-                                    "OWNERSHIP VIOLATION (memory leak): loop-local owned buffer(s) {} leaked at `continue_loop`",
-                                    format_reg_list(&leaked)
-                                )));
+                                return Err(self
+                                    .err(format!(
+                                        "OWNERSHIP VIOLATION (memory leak): loop-local owned buffer(s) {} leaked at `continue_loop`",
+                                        format_reg_list(&leaked)
+                                    ))
+                                    .with_detail(ProofFailureDetail::Ownership {
+                                        kind: OwnershipViolationKind::LeakAtRet,
+                                        regs: sorted_reg_vec(&leaked),
+                                        moved_to: None,
+                                    }));
                             }
                             let consumed: HashSet<u32> =
                                 entry_live.difference(&self.live_owners).copied().collect();
-                            return Err(self.err(format!(
-                                "OWNERSHIP VIOLATION (loop consumption): outer owned buffer(s) {} cannot be consumed before `continue_loop`",
-                                format_reg_list(&consumed)
-                            )));
+                            return Err(self
+                                .err(format!(
+                                    "OWNERSHIP VIOLATION (loop consumption): outer owned buffer(s) {} cannot be consumed before `continue_loop`",
+                                    format_reg_list(&consumed)
+                                ))
+                                .with_detail(ProofFailureDetail::Ownership {
+                                    kind: OwnershipViolationKind::LoopConsumption,
+                                    regs: sorted_reg_vec(&consumed),
+                                    moved_to: None,
+                                }));
                         }
                     }
                     if let Some(conts) = self.loop_continue_octs.last_mut() {
@@ -3069,10 +4029,15 @@ impl<'a> FnVerifier<'a> {
                     let elem_ty = match slice_ty {
                         SysType::MutSlice(t) => *t,
                         SysType::RoSlice(_) => {
-                            return Err(self.err(format!(
-                                "cannot mutate read-only slice `%{slice_reg}` (`{}`)",
-                                slice_ty.display_name()
-                            )))
+                            return Err(self
+                                .err(format!(
+                                    "cannot mutate read-only slice `%{slice_reg}` (`{}`)",
+                                    slice_ty.display_name()
+                                ))
+                                .with_detail(ProofFailureDetail::ReadOnlyMutation {
+                                    slice_reg: *slice_reg,
+                                    is_soa_table: false,
+                                }))
                         }
                         _ => {
                             return Err(self.err(format!(
@@ -3085,11 +4050,20 @@ impl<'a> FnVerifier<'a> {
 
                     if !self.dry_run && !facts.prove_lt(idx_atom, Atom::SliceLen(*slice_reg)) {
                         let witness = facts.counterexample_lt(idx_atom, Atom::SliceLen(*slice_reg));
-                        return Err(self.err(format!(
+                        let msg = format!(
                             "UNPROVEN BOUNDS on `st %{slice_reg} {:?}`: compiler could not prove `index < len(%{slice_reg})`{} (hint: clamp bound with `min`, `guard <=`, or `for_range`)",
                             index,
-                            format_witness_suffix(witness)
-                        )));
+                            format_witness_suffix(witness.clone())
+                        );
+                        return Err(self.bounds_slice_err(
+                            BoundsOpKind::Store,
+                            *slice_reg,
+                            idx_atom,
+                            1,
+                            facts,
+                            witness,
+                            msg,
+                        ));
                     }
                     self.summary.proven_stores += 1;
                 }
@@ -3111,10 +4085,15 @@ impl<'a> FnVerifier<'a> {
                     let elem_ty = match slice_ty {
                         SysType::MutSlice(t) => *t,
                         SysType::RoSlice(_) => {
-                            return Err(self.err(format!(
-                                "cannot mutate read-only slice `%{slice_reg}` (`{}`) via `v_store`",
-                                slice_ty.display_name()
-                            )));
+                            return Err(self
+                                .err(format!(
+                                    "cannot mutate read-only slice `%{slice_reg}` (`{}`) via `v_store`",
+                                    slice_ty.display_name()
+                                ))
+                                .with_detail(ProofFailureDetail::ReadOnlyMutation {
+                                    slice_reg: *slice_reg,
+                                    is_soa_table: false,
+                                }));
                         }
                         _ => {
                             return Err(self.err(format!(
@@ -3143,11 +4122,20 @@ impl<'a> FnVerifier<'a> {
                             u64::from(lanes),
                             Atom::SliceLen(*slice_reg),
                         );
-                        return Err(self.err(format!(
+                        let msg = format!(
                             "UNPROVEN BOUNDS on `v_store %{slice_reg} {:?}`: compiler could not prove `index + {lanes} <= len(%{slice_reg})`{} (hint: loop over `div len {lanes}` with `mul %k {lanes}`, or guard `idx + {lanes} <= len`)",
                             index,
-                            format_witness_suffix(witness)
-                        )));
+                            format_witness_suffix(witness.clone())
+                        );
+                        return Err(self.bounds_slice_err(
+                            BoundsOpKind::VStore,
+                            *slice_reg,
+                            idx_atom,
+                            lanes,
+                            facts,
+                            witness,
+                            msg,
+                        ));
                     }
                     self.summary.proven_stores += 1;
                 }
@@ -3272,6 +4260,7 @@ impl<'a> FnVerifier<'a> {
                         probe_verifier.dry_run = true;
                         probe_verifier.inv_checks = vec![InvariantCheck::new(&cands)];
                         probe_verifier.loop_depth += 1;
+                        probe_verifier.stmt_path.push(StmtPathStep::LoopBody);
                         probe_verifier.verify_scoped_block(body, &mut probe_facts)?;
                         let check = probe_verifier.inv_checks.pop().unwrap();
                         if !cands.prune(&check) {
@@ -3294,6 +4283,7 @@ impl<'a> FnVerifier<'a> {
                             probe_verifier.loop_depth += 1;
                             probe_verifier.loop_continue_octs.push(Vec::new());
                             probe_verifier.loop_break_octs.push(Vec::new());
+                            probe_verifier.stmt_path.push(StmtPathStep::LoopBody);
                             let bf = probe_verifier.verify_scoped_block(body, &mut probe_facts)?;
                             let conts = probe_verifier.loop_continue_octs.pop().unwrap_or_default();
                             let mut post = OctagonDomain::new_non_negative();
@@ -3321,7 +4311,9 @@ impl<'a> FnVerifier<'a> {
                     self.loop_depth += 1;
                     self.loop_continue_octs.push(Vec::new());
                     self.loop_break_octs.push(Vec::new());
+                    self.stmt_path.push(StmtPathStep::LoopBody);
                     let res = self.verify_scoped_block(body, &mut inner_facts);
+                    self.stmt_path.pop();
                     let _ = self.loop_continue_octs.pop();
                     let break_octs = self.loop_break_octs.pop().unwrap_or_default();
                     self.loop_depth -= 1;
@@ -3337,19 +4329,31 @@ impl<'a> FnVerifier<'a> {
                             .copied()
                             .collect();
                         if !leaked.is_empty() {
-                            return Err(self.err(format!(
-                                "OWNERSHIP VIOLATION (memory leak): owned buffer(s) {} allocated inside `for_range` not freed before end of iteration",
-                                format_reg_list(&leaked)
-                            )));
+                            return Err(self
+                                .err(format!(
+                                    "OWNERSHIP VIOLATION (memory leak): owned buffer(s) {} allocated inside `for_range` not freed before end of iteration",
+                                    format_reg_list(&leaked)
+                                ))
+                                .with_detail(ProofFailureDetail::Ownership {
+                                    kind: OwnershipViolationKind::LeakInLoop,
+                                    regs: sorted_reg_vec(&leaked),
+                                    moved_to: None,
+                                }));
                         }
                         let consumed: HashSet<u32> = pre_live_owners
                             .difference(&self.live_owners)
                             .copied()
                             .collect();
-                        return Err(self.err(format!(
-                            "OWNERSHIP VIOLATION (loop consumption): outer owned buffer(s) {} cannot be consumed inside `for_range`",
-                            format_reg_list(&consumed)
-                        )));
+                        return Err(self
+                            .err(format!(
+                                "OWNERSHIP VIOLATION (loop consumption): outer owned buffer(s) {} cannot be consumed inside `for_range`",
+                                format_reg_list(&consumed)
+                            ))
+                            .with_detail(ProofFailureDetail::Ownership {
+                                kind: OwnershipViolationKind::LoopConsumption,
+                                regs: sorted_reg_vec(&consumed),
+                                moved_to: None,
+                            }));
                     }
                     self.live_owners = pre_live_owners;
 
@@ -3472,6 +4476,7 @@ impl<'a> FnVerifier<'a> {
                         probe_verifier.dry_run = true;
                         probe_verifier.inv_checks = vec![InvariantCheck::new(&cands)];
                         probe_verifier.loop_depth += 1;
+                        probe_verifier.stmt_path.push(StmtPathStep::LoopBody);
                         probe_verifier.verify_scoped_block(body, &mut probe_facts)?;
                         let check = probe_verifier.inv_checks.pop().unwrap();
                         if !cands.prune(&check) {
@@ -3494,6 +4499,7 @@ impl<'a> FnVerifier<'a> {
                             probe_verifier.loop_depth += 1;
                             probe_verifier.loop_continue_octs.push(Vec::new());
                             probe_verifier.loop_break_octs.push(Vec::new());
+                            probe_verifier.stmt_path.push(StmtPathStep::LoopBody);
                             let bf = probe_verifier.verify_scoped_block(body, &mut probe_facts)?;
                             let conts = probe_verifier.loop_continue_octs.pop().unwrap_or_default();
                             let mut post = OctagonDomain::new_non_negative();
@@ -3522,7 +4528,9 @@ impl<'a> FnVerifier<'a> {
                     self.loop_depth += 1;
                     self.loop_continue_octs.push(Vec::new());
                     self.loop_break_octs.push(Vec::new());
+                    self.stmt_path.push(StmtPathStep::LoopBody);
                     let res = self.verify_scoped_block(body, &mut loop_facts);
+                    self.stmt_path.pop();
                     let _ = self.loop_continue_octs.pop();
                     let break_octs = self.loop_break_octs.pop().unwrap_or_default();
                     self.loop_depth -= 1;
@@ -3537,19 +4545,31 @@ impl<'a> FnVerifier<'a> {
                             .copied()
                             .collect();
                         if !leaked.is_empty() {
-                            return Err(self.err(format!(
-                                "OWNERSHIP VIOLATION (memory leak): owned buffer(s) {} allocated inside `while_lt` not freed before end of iteration",
-                                format_reg_list(&leaked)
-                            )));
+                            return Err(self
+                                .err(format!(
+                                    "OWNERSHIP VIOLATION (memory leak): owned buffer(s) {} allocated inside `while_lt` not freed before end of iteration",
+                                    format_reg_list(&leaked)
+                                ))
+                                .with_detail(ProofFailureDetail::Ownership {
+                                    kind: OwnershipViolationKind::LeakInLoop,
+                                    regs: sorted_reg_vec(&leaked),
+                                    moved_to: None,
+                                }));
                         }
                         let consumed: HashSet<u32> = pre_live_owners
                             .difference(&self.live_owners)
                             .copied()
                             .collect();
-                        return Err(self.err(format!(
-                            "OWNERSHIP VIOLATION (loop consumption): outer owned buffer(s) {} cannot be consumed inside `while_lt`",
-                            format_reg_list(&consumed)
-                        )));
+                        return Err(self
+                            .err(format!(
+                                "OWNERSHIP VIOLATION (loop consumption): outer owned buffer(s) {} cannot be consumed inside `while_lt`",
+                                format_reg_list(&consumed)
+                            ))
+                            .with_detail(ProofFailureDetail::Ownership {
+                                kind: OwnershipViolationKind::LoopConsumption,
+                                regs: sorted_reg_vec(&consumed),
+                                moved_to: None,
+                            }));
                     }
                     self.live_owners = pre_live_owners;
 
@@ -3606,7 +4626,9 @@ impl<'a> FnVerifier<'a> {
                             }
                         }
                     }
+                    self.stmt_path.push(StmtPathStep::IfThen);
                     let f1 = self.verify_scoped_block(then_body, &mut then_facts)?;
+                    self.stmt_path.pop();
                     let then_live = self.live_owners.clone();
                     let then_consumed = self.consumed_owners.clone();
                     let then_revoked = self.revoked_own_slices.clone();
@@ -3627,7 +4649,10 @@ impl<'a> FnVerifier<'a> {
                         }
                     }
                     let f2 = if !else_body.is_empty() {
-                        self.verify_scoped_block(else_body, &mut else_facts)?
+                        self.stmt_path.push(StmtPathStep::IfElse);
+                        let res_else = self.verify_scoped_block(else_body, &mut else_facts)?;
+                        self.stmt_path.pop();
+                        res_else
                     } else {
                         BlockFlow::default()
                     };
@@ -3643,20 +4668,32 @@ impl<'a> FnVerifier<'a> {
                         let then_leaked: HashSet<u32> =
                             then_live.difference(&pre_live).copied().collect();
                         if !then_leaked.is_empty() {
-                            return Err(self.err(format!(
-                                "OWNERSHIP VIOLATION (memory leak): owned buffer(s) {} allocated in `if_cond` branch not freed before branch exit",
-                                format_reg_list(&then_leaked)
-                            )));
+                            return Err(self
+                                .err(format!(
+                                    "OWNERSHIP VIOLATION (memory leak): owned buffer(s) {} allocated in `if_cond` branch not freed before branch exit",
+                                    format_reg_list(&then_leaked)
+                                ))
+                                .with_detail(ProofFailureDetail::Ownership {
+                                    kind: OwnershipViolationKind::LeakInIfThen,
+                                    regs: sorted_reg_vec(&then_leaked),
+                                    moved_to: None,
+                                }));
                         }
                     }
                     if !f2.always_exits {
                         let else_leaked: HashSet<u32> =
                             else_live.difference(&pre_live).copied().collect();
                         if !else_leaked.is_empty() {
-                            return Err(self.err(format!(
-                                "OWNERSHIP VIOLATION (memory leak): owned buffer(s) {} allocated in `else_br` branch not freed before branch exit",
-                                format_reg_list(&else_leaked)
-                            )));
+                            return Err(self
+                                .err(format!(
+                                    "OWNERSHIP VIOLATION (memory leak): owned buffer(s) {} allocated in `else_br` branch not freed before branch exit",
+                                    format_reg_list(&else_leaked)
+                                ))
+                                .with_detail(ProofFailureDetail::Ownership {
+                                    kind: OwnershipViolationKind::LeakInIfElse,
+                                    regs: sorted_reg_vec(&else_leaked),
+                                    moved_to: None,
+                                }));
                         }
                     }
 
@@ -3667,10 +4704,16 @@ impl<'a> FnVerifier<'a> {
                                 .symmetric_difference(&else_live)
                                 .copied()
                                 .collect();
-                            return Err(self.err(format!(
-                                "OWNERSHIP VIOLATION (branch-divergent consumption): owned buffer(s) {} consumed in one branch of `if_cond` but not the other",
-                                format_reg_list(&divergent)
-                            )));
+                            return Err(self
+                                .err(format!(
+                                    "OWNERSHIP VIOLATION (branch-divergent consumption): owned buffer(s) {} consumed in one branch of `if_cond` but not the other",
+                                    format_reg_list(&divergent)
+                                ))
+                                .with_detail(ProofFailureDetail::Ownership {
+                                    kind: OwnershipViolationKind::BranchDivergent,
+                                    regs: sorted_reg_vec(&divergent),
+                                    moved_to: None,
+                                }));
                         }
                         self.live_owners = then_live;
                         self.consumed_owners = pre_consumed;
@@ -3740,6 +4783,8 @@ impl<'a> FnVerifier<'a> {
                 Stmt::Return(opt_op) => {
                     let mut ret_val_atom: Option<Atom> = None;
                     let mut ret_len_atom: Option<Atom> = None;
+                    let mut ret_reg_opt: Option<u32> = None;
+                    let mut ret_const_opt: Option<u64> = None;
                     match (self.ret_type, opt_op) {
                         (SysType::Void, None) => {}
                         (SysType::Void, Some(_)) => {
@@ -3748,7 +4793,13 @@ impl<'a> FnVerifier<'a> {
                         (SysType::Scalar(exp), Some(op)) => {
                             self.operand_scalar_type(op, Some(*exp))?;
                             if *exp == ScalarType::Usize {
-                                ret_val_atom = Some(self.operand_to_usize_atom(op)?);
+                                let a = self.operand_to_usize_atom(op)?;
+                                match a {
+                                    Atom::Reg(r) => ret_reg_opt = Some(r),
+                                    Atom::Const(c) => ret_const_opt = Some(c),
+                                    Atom::SliceLen(_) => {}
+                                }
+                                ret_val_atom = Some(a);
                             }
                         }
                         (SysType::Res(_, _), Some(op)) => {
@@ -3773,6 +4824,7 @@ impl<'a> FnVerifier<'a> {
                             self.live_owners.remove(&ret_reg);
                             self.consumed_owners
                                 .insert(ret_reg, OwnConsumeReason::Returned);
+                            ret_reg_opt = Some(ret_reg);
                             ret_len_atom = Some(Atom::SliceLen(ret_reg));
                         }
                         (_, None) => {
@@ -3791,10 +4843,16 @@ impl<'a> FnVerifier<'a> {
 
                     // Enforce zero memory leaks on EVERY `ret` path!
                     if !self.live_owners.is_empty() {
-                        return Err(self.err(format!(
-                            "OWNERSHIP VIOLATION (memory leak): owned buffer(s) {} not consumed before `ret` (call `own_free` or transfer ownership)",
-                            format_reg_list(&self.live_owners)
-                        )));
+                        return Err(self
+                            .err(format!(
+                                "OWNERSHIP VIOLATION (memory leak): owned buffer(s) {} not consumed before `ret` (call `own_free` or transfer ownership)",
+                                format_reg_list(&self.live_owners)
+                            ))
+                            .with_detail(ProofFailureDetail::Ownership {
+                                kind: OwnershipViolationKind::LeakAtRet,
+                                regs: sorted_reg_vec(&self.live_owners),
+                                moved_to: None,
+                            }));
                     }
 
                     // Prove every `ensures` postcondition at this `ret`!
@@ -3803,10 +4861,37 @@ impl<'a> FnVerifier<'a> {
                             if let Err(witness) = check_contract_clause_atoms(facts, clause, |e| {
                                 eval_contract_expr_callee(e, ret_val_atom, ret_len_atom)
                             }) {
-                                return Err(self.err(format!(
-                                    "CONTRACT VIOLATION (ensures): could not prove postcondition `{clause}` at `ret`{}",
-                                    format_witness_suffix(witness)
-                                )));
+                                let fallback_val = ret_const_opt.map_or(0, i128::from);
+                                let mut wmap = witness_to_nonempty_map(
+                                    witness.as_ref(),
+                                    &[("ret", fallback_val)],
+                                );
+                                if let Some(c) = ret_const_opt {
+                                    wmap.entry("ret".to_string()).or_insert(i128::from(c));
+                                }
+                                let mut e = self
+                                    .err(format!(
+                                        "CONTRACT VIOLATION (ensures): could not prove postcondition `{clause}` at `ret`{}",
+                                        format_witness_suffix(witness)
+                                    ))
+                                    .with_witness(wmap);
+                                if let Some(obligation) = build_subst_contract_obligation(
+                                    facts,
+                                    &self.reg_types,
+                                    clause,
+                                    |ex| eval_contract_expr_callee(ex, ret_val_atom, ret_len_atom),
+                                ) {
+                                    e = e.with_detail(ProofFailureDetail::ContractEnsures {
+                                        obligation,
+                                        is_early_exit: false,
+                                        early_exit_op: None,
+                                        ret_reg: ret_reg_opt,
+                                        ret_const: ret_const_opt,
+                                        ret_is_own: ret_len_atom.is_some(),
+                                        clause: (*clause).clone(),
+                                    });
+                                }
+                                return Err(e);
                             }
                         }
                     }
@@ -3825,6 +4910,7 @@ impl<'a> FnVerifier<'a> {
                     self.ever_defined_regs.insert(*reg);
                 }
             }
+            self.stmt_path.pop();
         }
 
         Ok(flow)
@@ -3912,9 +4998,15 @@ impl<'a> FnVerifier<'a> {
                         )));
                     }
                     if mut_slice_regs.contains(&r) {
-                        return Err(self.err(format!(
-                            "LINEAR ALIAS VIOLATION: mutable slice `%{r}` passed twice to `{callee}`"
-                        )));
+                        return Err(self
+                            .err(format!(
+                                "LINEAR ALIAS VIOLATION: mutable slice `%{r}` passed twice to `{callee}`"
+                            ))
+                            .with_detail(ProofFailureDetail::LinearAlias {
+                                callee: Some(callee.to_string()),
+                                aliased_reg: r,
+                                is_call_self_alias: true,
+                            }));
                     }
                     mut_slice_regs.push(r);
                     len_subst.insert(param.reg, Atom::SliceLen(r));
@@ -3924,9 +5016,15 @@ impl<'a> FnVerifier<'a> {
                         .as_reg()
                         .ok_or_else(|| self.err("`own<T>` argument must be a register"))?;
                     if moved_own_regs.contains(&r) {
-                        return Err(self.err(format!(
-                            "OWNERSHIP VIOLATION (use-after-move): owned buffer `%{r}` moved twice in call to `{callee}`"
-                        )));
+                        return Err(self
+                            .err(format!(
+                                "OWNERSHIP VIOLATION (use-after-move): owned buffer `%{r}` moved twice in call to `{callee}`"
+                            ))
+                            .with_detail(ProofFailureDetail::Ownership {
+                                kind: OwnershipViolationKind::UseAfterMove,
+                                regs: vec![r],
+                                moved_to: None,
+                            }));
                     }
                     let actual_elem = self.check_owner_live(r, "call")?;
                     if actual_elem != *elem {
@@ -4022,9 +5120,15 @@ impl<'a> FnVerifier<'a> {
         // Linear non-aliasing checks across slice/SoA/own arguments
         for mr in &mut_slice_regs {
             if ro_slice_regs.contains(mr) {
-                return Err(self.err(format!(
-                    "LINEAR ALIAS VIOLATION: slice `%{mr}` passed as both `mut` and `ro` to `{callee}`"
-                )));
+                return Err(self
+                    .err(format!(
+                        "LINEAR ALIAS VIOLATION: slice `%{mr}` passed as both `mut` and `ro` to `{callee}`"
+                    ))
+                    .with_detail(ProofFailureDetail::LinearAlias {
+                        callee: Some(callee.to_string()),
+                        aliased_reg: *mr,
+                        is_call_self_alias: true,
+                    }));
             }
         }
         for mt in &mut_soa_regs {
@@ -4076,15 +5180,62 @@ impl<'a> FnVerifier<'a> {
 
         // Statically prove EVERY `requires` precondition of `callee` in caller's Octagon domain!
         if !self.dry_run && !sig.requires.is_empty() {
+            let mut first_fail: Option<(&ContractClause, Option<CounterexampleWitness>)> = None;
+            let mut failing_obligations: Vec<SubstContractObligation> = Vec::new();
             for clause in &sig.requires {
                 if let Err(witness) = check_contract_clause_atoms(facts, clause, |e| {
                     eval_contract_expr_caller(e, &param_subst, &len_subst, None, None)
                 }) {
-                    return Err(self.err(format!(
+                    if first_fail.is_none() {
+                        first_fail = Some((clause, witness));
+                    }
+                    if let Some(ob) =
+                        build_subst_contract_obligation(facts, &self.reg_types, clause, |e| {
+                            eval_contract_expr_caller(e, &param_subst, &len_subst, None, None)
+                        })
+                    {
+                        failing_obligations.push(ob);
+                    }
+                }
+            }
+            if let Some((clause, witness)) = first_fail {
+                let mut fallback_entries: Vec<(String, i128)> = Vec::new();
+                if let Some(first_ob) = failing_obligations.first() {
+                    match first_ob {
+                        SubstContractObligation::Cmp { lhs, rhs, .. } => {
+                            if let DiagAtom::Const(c) = lhs {
+                                fallback_entries.push(("lhs".to_string(), i128::from(*c)));
+                            }
+                            if let DiagAtom::Const(c) = rhs {
+                                fallback_entries.push(("rhs".to_string(), i128::from(*c)));
+                            }
+                        }
+                        SubstContractObligation::Pow2 { target, .. } => {
+                            if let DiagAtom::Const(c) = target {
+                                fallback_entries.push(("value".to_string(), i128::from(*c)));
+                            }
+                        }
+                    }
+                }
+                if fallback_entries.is_empty() {
+                    fallback_entries.push(("arg".to_string(), 0));
+                }
+                let fallback_refs: Vec<(&str, i128)> = fallback_entries
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), *v))
+                    .collect();
+                let wmap = witness_to_nonempty_map(witness.as_ref(), &fallback_refs);
+                return Err(self
+                    .err(format!(
                         "CONTRACT VIOLATION (requires): call to `{callee}` could not prove precondition `{clause}`{}",
                         format_witness_suffix(witness)
-                    )));
-                }
+                    ))
+                    .with_witness(wmap)
+                    .with_detail(ProofFailureDetail::ContractRequires {
+                        callee: callee.to_string(),
+                        clauses: failing_obligations,
+                        has_live_owners: !self.live_owners.is_empty(),
+                    }));
             }
         }
 
@@ -4205,11 +5356,20 @@ impl<'a> FnVerifier<'a> {
                         u64::from(lanes),
                         Atom::SliceLen(*slice_reg),
                     );
-                    return Err(self.err(format!(
+                    let msg = format!(
                         "UNPROVEN BOUNDS on `v_load %{slice_reg} {:?}`: compiler could not prove `index + {lanes} <= len(%{slice_reg})`{} (hint: loop over `div len {lanes}` with `mul %k {lanes}`, or guard `idx + {lanes} <= len`)",
                         index,
-                        format_witness_suffix(witness)
-                    )));
+                        format_witness_suffix(witness.clone())
+                    );
+                    return Err(self.bounds_slice_err(
+                        BoundsOpKind::VLoad,
+                        *slice_reg,
+                        idx_atom,
+                        lanes,
+                        facts,
+                        witness,
+                        msg,
+                    ));
                 }
                 self.summary.proven_loads += 1;
                 return Ok(());
@@ -4736,11 +5896,18 @@ impl<'a> FnVerifier<'a> {
                             for mask_atom in [ba, aa] {
                                 if let Atom::Reg(mask_reg) = mask_atom {
                                     if let Some(&sub_fact) = facts.subs.get(&mask_reg) {
-                                        if sub_fact.rhs == Atom::Const(1)
-                                            && facts.is_pow2(sub_fact.lhs)
-                                        {
-                                            facts.add_lt(Atom::Reg(dst_reg), sub_fact.lhs);
-                                            facts.add_le(Atom::Reg(dst_reg), Atom::Reg(mask_reg));
+                                        if sub_fact.rhs == Atom::Const(1) {
+                                            if facts.is_pow2(sub_fact.lhs) {
+                                                facts.add_lt(Atom::Reg(dst_reg), sub_fact.lhs);
+                                                facts.add_le(
+                                                    Atom::Reg(dst_reg),
+                                                    Atom::Reg(mask_reg),
+                                                );
+                                            } else {
+                                                facts
+                                                    .unproven_bitmask_pow2
+                                                    .insert(dst_reg, (sub_fact.lhs, mask_reg));
+                                            }
                                         }
                                     }
                                 }
@@ -4909,11 +6076,20 @@ impl<'a> FnVerifier<'a> {
                 let idx_atom = self.operand_to_usize_atom(index)?;
                 if !self.dry_run && !facts.prove_lt(idx_atom, Atom::SliceLen(*slice_reg)) {
                     let witness = facts.counterexample_lt(idx_atom, Atom::SliceLen(*slice_reg));
-                    return Err(self.err(format!(
+                    let msg = format!(
                         "UNPROVEN BOUNDS on `ld %{slice_reg} {:?}`: compiler could not prove `index < len(%{slice_reg})`{} (hint: clamp bound with `min`, `guard <=`, `guard_pow2`, `for_range`, or `while_lt`)",
                         index,
-                        format_witness_suffix(witness)
-                    )));
+                        format_witness_suffix(witness.clone())
+                    );
+                    return Err(self.bounds_slice_err(
+                        BoundsOpKind::Load,
+                        *slice_reg,
+                        idx_atom,
+                        1,
+                        facts,
+                        witness,
+                        msg,
+                    ));
                 }
                 self.summary.proven_loads += 1;
             }
@@ -4929,23 +6105,69 @@ impl<'a> FnVerifier<'a> {
                 let r_atom = self.operand_to_usize_atom(row)?;
                 let c_atom = self.operand_to_usize_atom(col)?;
                 if !self.dry_run {
-                    if !facts.prove_lt(r_atom, Atom::Const(u64::from(cell.rows))) {
+                    let row_ok = facts.prove_lt(r_atom, Atom::Const(u64::from(cell.rows)));
+                    let col_ok = facts.prove_lt(c_atom, Atom::Const(u64::from(cell.cols)));
+                    if !row_ok {
                         let witness =
                             facts.counterexample_lt(r_atom, Atom::Const(u64::from(cell.rows)));
-                        return Err(self.err(format!(
-                            "UNPROVEN BOUNDS on `q8_ld ~{cell_id}` row: could not prove `row < {}`{}",
-                            cell.rows,
-                            format_witness_suffix(witness)
-                        )));
+                        let r_fallback = match r_atom {
+                            Atom::Const(c) => i128::from(c),
+                            _ => i128::from(cell.rows),
+                        };
+                        let wmap = witness_to_nonempty_map(
+                            witness.as_ref(),
+                            &[("row", r_fallback), ("rows", i128::from(cell.rows))],
+                        );
+                        return Err(self
+                            .err(format!(
+                                "UNPROVEN BOUNDS on `q8_ld ~{cell_id}` row: could not prove `row < {}`{}",
+                                cell.rows,
+                                format_witness_suffix(witness)
+                            ))
+                            .with_witness(wmap)
+                            .with_detail(ProofFailureDetail::BoundsQ8 {
+                                cell_id: *cell_id,
+                                axis: Q8Axis::Row,
+                                row: r_atom.to_diag_atom(),
+                                col: c_atom.to_diag_atom(),
+                                rows: cell.rows,
+                                cols: cell.cols,
+                                row_unproven: true,
+                                col_unproven: !col_ok,
+                                in_reduce: self.in_reduce,
+                                has_live_owners: !self.live_owners.is_empty(),
+                            }));
                     }
-                    if !facts.prove_lt(c_atom, Atom::Const(u64::from(cell.cols))) {
+                    if !col_ok {
                         let witness =
                             facts.counterexample_lt(c_atom, Atom::Const(u64::from(cell.cols)));
-                        return Err(self.err(format!(
-                            "UNPROVEN BOUNDS on `q8_ld ~{cell_id}` col: could not prove `col < {}`{}",
-                            cell.cols,
-                            format_witness_suffix(witness)
-                        )));
+                        let c_fallback = match c_atom {
+                            Atom::Const(c) => i128::from(c),
+                            _ => i128::from(cell.cols),
+                        };
+                        let wmap = witness_to_nonempty_map(
+                            witness.as_ref(),
+                            &[("col", c_fallback), ("cols", i128::from(cell.cols))],
+                        );
+                        return Err(self
+                            .err(format!(
+                                "UNPROVEN BOUNDS on `q8_ld ~{cell_id}` col: could not prove `col < {}`{}",
+                                cell.cols,
+                                format_witness_suffix(witness)
+                            ))
+                            .with_witness(wmap)
+                            .with_detail(ProofFailureDetail::BoundsQ8 {
+                                cell_id: *cell_id,
+                                axis: Q8Axis::Col,
+                                row: r_atom.to_diag_atom(),
+                                col: c_atom.to_diag_atom(),
+                                rows: cell.rows,
+                                cols: cell.cols,
+                                row_unproven: false,
+                                col_unproven: true,
+                                in_reduce: self.in_reduce,
+                                has_live_owners: !self.live_owners.is_empty(),
+                            }));
                     }
                 }
                 self.summary.proven_q8_loads += 1;
@@ -4982,7 +6204,9 @@ impl<'a> FnVerifier<'a> {
                 let prev_loop_depth = self.loop_depth;
                 self.in_reduce = true;
                 self.loop_depth = 0;
+                self.stmt_path.push(StmtPathStep::ReduceBody);
                 let res = self.verify_scoped_block(body, &mut inner_facts);
+                self.stmt_path.pop();
                 self.in_reduce = prev_in_reduce;
                 self.loop_depth = prev_loop_depth;
                 res?;
