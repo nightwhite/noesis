@@ -12,6 +12,8 @@
 //! - `E3002`: Linear mutable slice alias violation
 //! - `E3003`: SSA single-assignment or immutability violation
 //! - `E3004`: Attempted mutation of a read-only `ro<T>` slice
+//! - `E3005`: Function `requires` / `ensures` contract violation
+//! - `E3006`: Linear `own<T>` ownership violation (leak, double-free, use-after-move, dangling borrow)
 
 use std::fmt::Write as _;
 
@@ -284,6 +286,72 @@ impl Diagnostic {
                 fix_template: Some(format!(
                     "// Change parameter `{slice}:ro<T>` to `{slice}:mut<T>` (or write to a separate `mut<T>` output slice)"
                 )),
+            };
+        }
+
+        // E3005: Cross-function `requires` / `ensures` contract violation
+        if msg.contains("CONTRACT VIOLATION") {
+            let (hint, fix_template) = if msg.contains("(requires)") {
+                (
+                    "Caller failed to prove a callee `requires` precondition. Establish the bound with `guard <=`, `guard_pow2`, `min`, or propagate it via the caller's own `requires` header.".to_string(),
+                    Some(
+                        "%len:usize = len %0\nguard <= %idx %len\n// or add `requires < %idx len(%0)` to caller header"
+                            .to_string(),
+                    ),
+                )
+            } else {
+                (
+                    "Callee could not prove an `ensures` postcondition at `ret` (or implicit early-exit guard). Clamp the returned value or strengthen `requires` preconditions.".to_string(),
+                    Some(
+                        "%len:usize = len %0\n%last:usize = sub %len 1\n%clamped:usize = min %idx %last\nret %clamped"
+                            .to_string(),
+                    ),
+                )
+            };
+            return Self {
+                code: "E3005",
+                severity: "error",
+                phase: "prover",
+                func: Some(err.func.clone()),
+                line: None,
+                message: err.message.clone(),
+                hint,
+                fix_template,
+            };
+        }
+
+        // E3006: Linear `own<T>` ownership violation (leak, double-free, use-after-move, branch divergence, dangling borrow)
+        if msg.contains("OWNERSHIP VIOLATION") {
+            let (hint, fix_template) = if msg.contains("memory leak") {
+                (
+                    "Every `own<T>` buffer must be consumed exact-once via `own_free`, `own_move`, `call`, or `ret` on every exit path (and place `guard` checks before `own_alloc`).".to_string(),
+                    Some("own_free %owner\nret".to_string()),
+                )
+            } else if msg.contains("branch-divergent") {
+                (
+                    "Both branches of `if_cond`/`else_br` must leave outer `own<T>` buffers in the same ownership state (consume in both branches or after `end`).".to_string(),
+                    Some("if_cond %c\n  ...\nend\nown_free %owner".to_string()),
+                )
+            } else if msg.contains("double-free") || msg.contains("use-after-") {
+                (
+                    "An `own<T>` buffer is linear (move-only): after `own_move`, `own_free`, `call`, or `ret`, the old register is consumed and cannot be used or freed again.".to_string(),
+                    Some("own_move %dst:own<T> %src\nown_free %dst".to_string()),
+                )
+            } else {
+                (
+                    "Finish all uses of `own_ro`/`own_mut` borrowed slices before moving or freeing their owning `own<T>` buffer.".to_string(),
+                    Some("own_ro %s:ro<T> %own\n%v:T = ld %s 0\nown_free %own".to_string()),
+                )
+            };
+            return Self {
+                code: "E3006",
+                severity: "error",
+                phase: "prover",
+                func: Some(err.func.clone()),
+                line: None,
+                message: err.message.clone(),
+                hint,
+                fix_template,
             };
         }
 

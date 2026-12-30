@@ -7,8 +7,9 @@
 use crate::base85;
 use crate::ir::ReflexCell;
 use crate::sys::ast::{
-    is_valid_ident, BinAluOp, CmpOp, Function, Operand, Param, ReduceKind, Rhs, ScalarType,
-    SchemaDef, SchemaField, Stmt, SysModule, SysType, UnaryAluOp,
+    is_valid_ident, BinAluOp, CmpOp, ContractClause, ContractCmp, ContractExpr, Function, Operand,
+    Param, ReduceKind, Rhs, ScalarType, SchemaDef, SchemaField, Stmt, SysModule, SysType,
+    UnaryAluOp,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -363,12 +364,34 @@ fn parse_function(
     })?;
 
     *pos += 1;
-    let (body, term) = parse_block(lines, pos, &["end"])?;
+    let mut contracts = Vec::new();
+    while *pos < lines.len() {
+        let (c_line, ref c_toks) = lines[*pos];
+        match c_toks[0] {
+            "requires" => {
+                contracts.push(Stmt::Requires(parse_contract_clause(
+                    c_line, c_toks, false,
+                )?));
+                *pos += 1;
+            }
+            "ensures" => {
+                contracts.push(Stmt::Ensures(parse_contract_clause(c_line, c_toks, true)?));
+                *pos += 1;
+            }
+            _ => break,
+        }
+    }
+
+    let (mut body, term) = parse_block(lines, pos, &["end"])?;
     if term != "end" {
         return Err(SysParseError {
             line: line_no,
             message: format!("unclosed function `{name}` (missing `end`)"),
         });
+    }
+    if !contracts.is_empty() {
+        contracts.append(&mut body);
+        body = contracts;
     }
 
     Ok(Function {
@@ -376,6 +399,114 @@ fn parse_function(
         params,
         ret_type,
         body,
+    })
+}
+
+fn parse_contract_clause(
+    line_no: usize,
+    toks: &[&str],
+    is_ensures: bool,
+) -> Result<ContractClause, SysParseError> {
+    let kw = if is_ensures { "ensures" } else { "requires" };
+    if toks.len() == 3 && toks[1] == "pow2" {
+        let expr = parse_contract_expr(line_no, toks[2], is_ensures)?;
+        if is_ensures && !matches!(expr, ContractExpr::RetVal | ContractExpr::RetLen) {
+            return Err(SysParseError {
+                line: line_no,
+                message: "`ensures pow2` must constrain `ret` or `len(ret)`".to_string(),
+            });
+        }
+        return Ok(ContractClause::Pow2(expr));
+    }
+    if toks.len() != 4 {
+        return Err(SysParseError {
+            line: line_no,
+            message: if is_ensures {
+                "syntax: `ensures <=|<|>=|>|== ret|len(ret) <expr>` or `ensures pow2 ret`"
+                    .to_string()
+            } else {
+                "syntax: `requires <=|<|>=|>|== <expr> <expr>` or `requires pow2 <expr>`"
+                    .to_string()
+            },
+        });
+    }
+    let op = match toks[1] {
+        "<=" => ContractCmp::Le,
+        "<" => ContractCmp::Lt,
+        ">=" => ContractCmp::Ge,
+        ">" => ContractCmp::Gt,
+        "==" => ContractCmp::Eq,
+        other => {
+            return Err(SysParseError {
+                line: line_no,
+                message: format!(
+                    "invalid `{kw}` operator `{other}` (expected `<=`, `<`, `>=`, `>`, `==`, or `pow2`)"
+                ),
+            });
+        }
+    };
+    let lhs = parse_contract_expr(line_no, toks[2], is_ensures)?;
+    let rhs = parse_contract_expr(line_no, toks[3], is_ensures)?;
+    if is_ensures {
+        let lhs_is_ret = matches!(lhs, ContractExpr::RetVal | ContractExpr::RetLen);
+        let rhs_is_ret = matches!(rhs, ContractExpr::RetVal | ContractExpr::RetLen);
+        if !lhs_is_ret && !rhs_is_ret {
+            return Err(SysParseError {
+                line: line_no,
+                message: "`ensures` clause must refer to `ret` or `len(ret)`".to_string(),
+            });
+        }
+    }
+    Ok(ContractClause::Cmp { op, lhs, rhs })
+}
+
+fn parse_contract_expr(
+    line_no: usize,
+    tok: &str,
+    allow_ret: bool,
+) -> Result<ContractExpr, SysParseError> {
+    if tok == "ret" {
+        if !allow_ret {
+            return Err(SysParseError {
+                line: line_no,
+                message: "`ret` is only valid in `ensures` clauses, not `requires`".to_string(),
+            });
+        }
+        return Ok(ContractExpr::RetVal);
+    }
+    if tok == "len(ret)" {
+        if !allow_ret {
+            return Err(SysParseError {
+                line: line_no,
+                message: "`len(ret)` is only valid in `ensures` clauses, not `requires`"
+                    .to_string(),
+            });
+        }
+        return Ok(ContractExpr::RetLen);
+    }
+    if let Some(inner) = tok.strip_prefix("len(").and_then(|s| s.strip_suffix(')')) {
+        let reg = parse_reg_id(line_no, inner)?;
+        return Ok(ContractExpr::Len(reg));
+    }
+    if tok.starts_with('%') {
+        let reg = parse_reg_id(line_no, tok)?;
+        return Ok(ContractExpr::Param(reg));
+    }
+    if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+        let v = u64::from_str_radix(hex, 16).map_err(|_| SysParseError {
+            line: line_no,
+            message: format!("invalid unsigned hex contract literal `{tok}`"),
+        })?;
+        return Ok(ContractExpr::IntLit(v));
+    }
+    if let Ok(v) = tok.parse::<u64>() {
+        return Ok(ContractExpr::IntLit(v));
+    }
+    Err(SysParseError {
+        line: line_no,
+        message: format!(
+            "invalid contract expression `{tok}` (expected `%<id>`, non-negative int, `len(%<id>)`, or `ret`)"
+        ),
     })
 }
 
@@ -395,6 +526,170 @@ fn parse_block<'a>(
         }
 
         match head {
+            "requires" | "ensures" => {
+                return Err(SysParseError {
+                    line: line_no,
+                    message: format!(
+                        "`{head}` contract clauses must appear in the function header before any body statements"
+                    ),
+                });
+            }
+            "own_alloc" => {
+                // `own_alloc %dst:own<T> <count_op>`
+                if toks.len() != 3 {
+                    return Err(SysParseError {
+                        line: line_no,
+                        message: "syntax: `own_alloc %dst:own<T> <count_operand>`".to_string(),
+                    });
+                }
+                let (reg_part, ty_part) = toks[1].split_once(':').ok_or_else(|| SysParseError {
+                    line: line_no,
+                    message: format!(
+                        "`own_alloc` target `{}` must declare `%<id>:own<T>`",
+                        toks[1]
+                    ),
+                })?;
+                let dst_reg = parse_reg_id(line_no, reg_part)?;
+                let elem_ty = match SysType::parse(ty_part) {
+                    Some(SysType::Own(t)) => t,
+                    _ => {
+                        return Err(SysParseError {
+                            line: line_no,
+                            message: format!(
+                                "`own_alloc` target type `{ty_part}` must be `own<T>`"
+                            ),
+                        });
+                    }
+                };
+                let count = parse_operand(line_no, toks[2])?;
+                stmts.push(Stmt::OwnAlloc {
+                    dst_reg,
+                    elem_ty,
+                    count,
+                });
+                *pos += 1;
+            }
+            "own_ro" => {
+                // `own_ro %slice:ro<T> %owner`
+                if toks.len() != 3 {
+                    return Err(SysParseError {
+                        line: line_no,
+                        message: "syntax: `own_ro %slice:ro<T> %owner`".to_string(),
+                    });
+                }
+                let (reg_part, ty_part) = toks[1].split_once(':').ok_or_else(|| SysParseError {
+                    line: line_no,
+                    message: format!("`own_ro` target `{}` must declare `%<id>:ro<T>`", toks[1]),
+                })?;
+                let dst_reg = parse_reg_id(line_no, reg_part)?;
+                let elem_ty = match SysType::parse(ty_part) {
+                    Some(SysType::RoSlice(t)) => t,
+                    _ => {
+                        return Err(SysParseError {
+                            line: line_no,
+                            message: format!("`own_ro` target type `{ty_part}` must be `ro<T>`"),
+                        });
+                    }
+                };
+                let owner_reg = parse_reg_id(line_no, toks[2])?;
+                stmts.push(Stmt::OwnRo {
+                    dst_reg,
+                    elem_ty,
+                    owner_reg,
+                });
+                *pos += 1;
+            }
+            "own_mut" => {
+                // `own_mut %slice:mut<T> %owner`
+                if toks.len() != 3 {
+                    return Err(SysParseError {
+                        line: line_no,
+                        message: "syntax: `own_mut %slice:mut<T> %owner`".to_string(),
+                    });
+                }
+                let (reg_part, ty_part) = toks[1].split_once(':').ok_or_else(|| SysParseError {
+                    line: line_no,
+                    message: format!("`own_mut` target `{}` must declare `%<id>:mut<T>`", toks[1]),
+                })?;
+                let dst_reg = parse_reg_id(line_no, reg_part)?;
+                let elem_ty = match SysType::parse(ty_part) {
+                    Some(SysType::MutSlice(t)) => t,
+                    _ => {
+                        return Err(SysParseError {
+                            line: line_no,
+                            message: format!("`own_mut` target type `{ty_part}` must be `mut<T>`"),
+                        });
+                    }
+                };
+                let owner_reg = parse_reg_id(line_no, toks[2])?;
+                stmts.push(Stmt::OwnMut {
+                    dst_reg,
+                    elem_ty,
+                    owner_reg,
+                });
+                *pos += 1;
+            }
+            "own_move" => {
+                // `own_move %dst:own<T> %src`
+                if toks.len() != 3 {
+                    return Err(SysParseError {
+                        line: line_no,
+                        message: "syntax: `own_move %dst:own<T> %src`".to_string(),
+                    });
+                }
+                let (reg_part, ty_part) = toks[1].split_once(':').ok_or_else(|| SysParseError {
+                    line: line_no,
+                    message: format!(
+                        "`own_move` target `{}` must declare `%<id>:own<T>`",
+                        toks[1]
+                    ),
+                })?;
+                let dst_reg = parse_reg_id(line_no, reg_part)?;
+                let elem_ty = match SysType::parse(ty_part) {
+                    Some(SysType::Own(t)) => t,
+                    _ => {
+                        return Err(SysParseError {
+                            line: line_no,
+                            message: format!("`own_move` target type `{ty_part}` must be `own<T>`"),
+                        });
+                    }
+                };
+                let src_reg = parse_reg_id(line_no, toks[2])?;
+                stmts.push(Stmt::OwnMove {
+                    dst_reg,
+                    elem_ty,
+                    src_reg,
+                });
+                *pos += 1;
+            }
+            "own_free" => {
+                // `own_free %owner`
+                if toks.len() != 2 {
+                    return Err(SysParseError {
+                        line: line_no,
+                        message: "syntax: `own_free %owner`".to_string(),
+                    });
+                }
+                let owner_reg = parse_reg_id(line_no, toks[1])?;
+                stmts.push(Stmt::OwnFree { owner_reg });
+                *pos += 1;
+            }
+            "call" => {
+                // Standalone void call: `call <fn_name> [args...]`
+                if toks.len() < 2 {
+                    return Err(SysParseError {
+                        line: line_no,
+                        message: "syntax: `call <fn_name> [args...]`".to_string(),
+                    });
+                }
+                let callee = toks[1].to_string();
+                let mut args = Vec::with_capacity(toks.len() - 2);
+                for &a in &toks[2..] {
+                    args.push(parse_operand(line_no, a)?);
+                }
+                stmts.push(Stmt::CallVoid { callee, args });
+                *pos += 1;
+            }
             "guard" => {
                 // `guard <= <lhs> <rhs>`
                 if toks.len() != 4 || toks[1] != "<=" {
@@ -768,7 +1063,7 @@ fn parse_block<'a>(
                 })?;
                 let reg = parse_reg_id(line_no, reg_part)?;
                 let ty = SysType::parse(ty_part)
-                    .filter(SysType::is_value_type)
+                    .filter(|t| t.is_value_type() || matches!(t, SysType::Own(_)))
                     .ok_or_else(|| SysParseError {
                         line: line_no,
                         message: format!("unknown value type `{ty_part}` in SSA binding"),
@@ -780,6 +1075,15 @@ fn parse_block<'a>(
                     });
                 }
                 let op_toks = &toks[2..];
+                if matches!(ty, SysType::Own(_)) && op_toks[0] != "call" {
+                    return Err(SysParseError {
+                        line: line_no,
+                        message: format!(
+                            "`own<T>` binding via `=` is only valid for `call <fn> ...` (use `own_alloc` or `own_move`, not `{}`)",
+                            op_toks[0]
+                        ),
+                    });
+                }
                 if let Some(reduce_kind) = parse_reduce_kind(op_toks[0]) {
                     // `%dst:T = reduce_add <init> <count> %idx_reg`
                     let SysType::Scalar(acc_type) = ty else {
@@ -851,14 +1155,21 @@ fn parse_reduce_kind(op: &str) -> Option<ReduceKind> {
 
 fn contains_side_effects(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| match s {
-        Stmt::Store { .. }
+        Stmt::Requires(_)
+        | Stmt::Ensures(_)
+        | Stmt::Store { .. }
         | Stmt::Return(_)
         | Stmt::GuardLe { .. }
         | Stmt::GuardPow2 { .. }
         | Stmt::ArenaAlloc { .. }
+        | Stmt::OwnAlloc { .. }
+        | Stmt::OwnMut { .. }
+        | Stmt::OwnMove { .. }
+        | Stmt::OwnFree { .. }
         | Stmt::SplitMut { .. }
         | Stmt::ColMut { .. }
         | Stmt::TryRet { .. }
+        | Stmt::CallVoid { .. }
         | Stmt::Break
         | Stmt::Continue => true,
         Stmt::ForRange { body, .. } | Stmt::WhileLt { body, .. } => contains_side_effects(body),
