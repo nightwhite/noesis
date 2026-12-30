@@ -6,6 +6,7 @@
 pub mod ast;
 pub mod codegen;
 pub mod diag;
+pub mod frontend;
 pub mod lens;
 pub mod mask;
 pub mod parser;
@@ -17,6 +18,13 @@ pub use ast::{
 };
 pub use codegen::{compile_shared_lib, emit_native_sources, NativeBuildArtifacts};
 pub use diag::{check_source_report, escape_json_str, CheckReport, Diagnostic};
+pub use frontend::{
+    compile_frontend_file, compile_frontend_to_sys, compile_frontend_with_loader,
+    lower_frontend_file, lower_frontend_source, lower_frontend_source_with_loader,
+    mangle_generic_name, FrontendError, FrontendErrorKind, FsModuleLoader, MemoryModuleLoader,
+    ModuleLoader, TypeConstraint, UTF8_ERR_BAD_CONT, UTF8_ERR_INVALID_LEAD, UTF8_ERR_OUT_OF_RANGE,
+    UTF8_ERR_OVERLONG, UTF8_ERR_SURROGATE, UTF8_ERR_TRUNCATED,
+};
 pub use lens::render_sys_lens_report;
 pub use mask::{emit_llm_prompt_card, emit_n2_gbnf};
 pub use parser::{parse_sys_noe, SysParseError};
