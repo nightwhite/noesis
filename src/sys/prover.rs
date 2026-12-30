@@ -12,8 +12,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::ir::ReflexCell;
 use crate::sys::ast::{
-    BinAluOp, CmpOp, Function, Operand, ReduceKind, Rhs, ScalarType, Stmt, SysModule, SysType,
-    UnaryAluOp,
+    is_valid_ident, BinAluOp, CmpOp, Function, Operand, Param, ReduceKind, Rhs, ScalarType,
+    SchemaDef, Stmt, SysModule, SysType, UnaryAluOp,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +47,7 @@ pub struct FnProofSummary {
     pub noalias_mut_slices: usize,
     pub arena_allocs: usize,
     pub slice_splits: usize,
+    pub soa_projections: usize,
 }
 
 /// Module-wide formal proof certificate produced by `verify_sys_module`.
@@ -65,7 +66,45 @@ impl ProofCertificate {
 }
 
 pub fn verify_sys_module(module: &SysModule) -> Result<ProofCertificate, ProofError> {
-    let mut fn_sigs: HashMap<&str, (&[crate::sys::ast::Param], SysType)> = HashMap::new();
+    let mut schemas: HashMap<&str, &SchemaDef> = HashMap::new();
+    for s in &module.schemas {
+        if !is_valid_ident(&s.name) {
+            return Err(ProofError {
+                func: format!("schema {}", s.name),
+                message: format!("invalid schema identifier `{}`", s.name),
+            });
+        }
+        if schemas.contains_key(s.name.as_str()) {
+            return Err(ProofError {
+                func: format!("schema {}", s.name),
+                message: format!("duplicate schema definition `{}`", s.name),
+            });
+        }
+        if s.fields.is_empty() {
+            return Err(ProofError {
+                func: format!("schema {}", s.name),
+                message: format!("schema `{}` must declare at least one field", s.name),
+            });
+        }
+        let mut seen_fields = HashSet::new();
+        for fld in &s.fields {
+            if !is_valid_ident(&fld.name) {
+                return Err(ProofError {
+                    func: format!("schema {}", s.name),
+                    message: format!("invalid field identifier `{}`", fld.name),
+                });
+            }
+            if !seen_fields.insert(fld.name.as_str()) {
+                return Err(ProofError {
+                    func: format!("schema {}", s.name),
+                    message: format!("duplicate field `{}` in schema `{}`", fld.name, s.name),
+                });
+            }
+        }
+        schemas.insert(s.name.as_str(), s);
+    }
+
+    let mut fn_sigs: HashMap<&str, (&[Param], &SysType)> = HashMap::new();
     for f in &module.functions {
         if fn_sigs.contains_key(f.name.as_str()) {
             return Err(ProofError {
@@ -73,12 +112,47 @@ pub fn verify_sys_module(module: &SysModule) -> Result<ProofCertificate, ProofEr
                 message: format!("duplicate function definition `{}`", f.name),
             });
         }
-        fn_sigs.insert(f.name.as_str(), (&f.params, f.ret_type));
+        for p in &f.params {
+            match &p.ty {
+                SysType::SoaRo(sname) | SysType::SoaMut(sname) => {
+                    if !schemas.contains_key(sname.as_str()) {
+                        return Err(ProofError {
+                            func: f.name.clone(),
+                            message: format!(
+                                "undefined schema `{sname}` in parameter `%{}` (`{}`)",
+                                p.reg,
+                                p.ty.display_name()
+                            ),
+                        });
+                    }
+                }
+                SysType::Void => {
+                    return Err(ProofError {
+                        func: f.name.clone(),
+                        message: format!("parameter `%{}` cannot have type `void`", p.reg),
+                    });
+                }
+                _ => {}
+            }
+        }
+        if !matches!(
+            f.ret_type,
+            SysType::Void | SysType::Scalar(_) | SysType::Res(_, _)
+        ) {
+            return Err(ProofError {
+                func: f.name.clone(),
+                message: format!(
+                    "returning slice/soa/arena type `{}` is forbidden (mutate caller `mut<T>`, `soa_mut<S>`, or `arena` instead)",
+                    f.ret_type.display_name()
+                ),
+            });
+        }
+        fn_sigs.insert(f.name.as_str(), (&f.params, &f.ret_type));
     }
 
     let mut summaries = Vec::with_capacity(module.functions.len());
     for f in &module.functions {
-        summaries.push(verify_function(f, &module.cells, &fn_sigs)?);
+        summaries.push(verify_function(f, &module.cells, &schemas, &fn_sigs)?);
     }
 
     Ok(ProofCertificate {
@@ -825,7 +899,7 @@ fn check_lagging_body(
         match s {
             Stmt::Let {
                 reg,
-                ty: ScalarType::Usize,
+                ty: SysType::Scalar(ScalarType::Usize),
                 rhs,
             } => match rhs {
                 Rhs::Const(Operand::Reg(r)) => {
@@ -1058,13 +1132,20 @@ struct BlockFlow {
 #[derive(Clone)]
 struct FnVerifier<'a> {
     func_name: &'a str,
-    ret_type: SysType,
+    ret_type: &'a SysType,
     cells: &'a [ReflexCell],
-    fn_sigs: &'a HashMap<&'a str, (&'a [crate::sys::ast::Param], SysType)>,
+    schemas: &'a HashMap<&'a str, &'a SchemaDef>,
+    fn_sigs: &'a HashMap<&'a str, (&'a [Param], &'a SysType)>,
     reg_types: HashMap<u32, SysType>,
     ever_defined_regs: HashSet<u32>,
     mutable_vars: HashSet<u32>,
     consumed_slices: HashSet<u32>,
+    /// Active `(table_reg, field_name)` read-only column projections in the current lexical scope.
+    soa_col_ro_borrows: HashSet<(u32, String)>,
+    /// Active `(table_reg, field_name)` exclusive mutable column projections in the current lexical scope.
+    soa_col_mut_borrows: HashSet<(u32, String)>,
+    /// Maps projected slice registers (and their `split_mut` children) to their origin `(table_reg, field_name)`.
+    slice_origin: HashMap<u32, (u32, String)>,
     scope_slice_stack: Vec<Vec<u32>>,
     loop_depth: usize,
     in_reduce: bool,
@@ -1078,14 +1159,15 @@ struct FnVerifier<'a> {
 fn verify_function<'a>(
     func: &'a Function,
     cells: &'a [ReflexCell],
-    fn_sigs: &'a HashMap<&'a str, (&'a [crate::sys::ast::Param], SysType)>,
+    schemas: &'a HashMap<&'a str, &'a SchemaDef>,
+    fn_sigs: &'a HashMap<&'a str, (&'a [Param], &'a SysType)>,
 ) -> Result<FnProofSummary, ProofError> {
     let mut reg_types = HashMap::new();
     let mut ever_defined_regs = HashSet::new();
     let mut noalias_mut_slices = 0usize;
 
     for p in &func.params {
-        if reg_types.insert(p.reg, p.ty).is_some() {
+        if reg_types.insert(p.reg, p.ty.clone()).is_some() {
             return Err(ProofError {
                 func: func.name.clone(),
                 message: format!("duplicate parameter register `%{}`", p.reg),
@@ -1099,13 +1181,17 @@ fn verify_function<'a>(
 
     let mut verifier = FnVerifier {
         func_name: &func.name,
-        ret_type: func.ret_type,
+        ret_type: &func.ret_type,
         cells,
+        schemas,
         fn_sigs,
         reg_types,
         ever_defined_regs,
         mutable_vars: HashSet::new(),
         consumed_slices: HashSet::new(),
+        soa_col_ro_borrows: HashSet::new(),
+        soa_col_mut_borrows: HashSet::new(),
+        slice_origin: HashMap::new(),
         scope_slice_stack: Vec::new(),
         loop_depth: 0,
         in_reduce: false,
@@ -1120,6 +1206,7 @@ fn verify_function<'a>(
             noalias_mut_slices,
             arena_allocs: 0,
             slice_splits: 0,
+            soa_projections: 0,
         },
         dry_run: false,
         inv_checks: Vec::new(),
@@ -1171,13 +1258,18 @@ impl<'a> FnVerifier<'a> {
         facts: &mut ProofFacts,
     ) -> Result<BlockFlow, ProofError> {
         let prev_consumed = self.consumed_slices.clone();
+        let prev_col_ro = self.soa_col_ro_borrows.clone();
+        let prev_col_mut = self.soa_col_mut_borrows.clone();
         self.scope_slice_stack.push(Vec::new());
         let res = self.verify_stmts(stmts, facts);
         let created_slices = self.scope_slice_stack.pop().unwrap_or_default();
         for sreg in created_slices {
             self.reg_types.remove(&sreg);
+            self.slice_origin.remove(&sreg);
         }
         self.consumed_slices = prev_consumed;
+        self.soa_col_ro_borrows = prev_col_ro;
+        self.soa_col_mut_borrows = prev_col_mut;
         res
     }
 
@@ -1191,12 +1283,11 @@ impl<'a> FnVerifier<'a> {
                 let ty = self
                     .reg_types
                     .get(r)
-                    .copied()
                     .ok_or_else(|| self.err(format!("use of undefined SSA register `%{r}`")))?;
                 match ty {
                     SysType::Scalar(s) => {
                         if let Some(exp) = expected {
-                            if s != exp {
+                            if *s != exp {
                                 return Err(self.err(format!(
                                     "register `%{r}` has type `{}`, expected `{}`",
                                     s.name(),
@@ -1204,7 +1295,7 @@ impl<'a> FnVerifier<'a> {
                                 )));
                             }
                         }
-                        Ok(s)
+                        Ok(*s)
                     }
                     other => Err(self.err(format!(
                         "register `%{r}` has non-scalar type `{}`, expected scalar",
@@ -1263,6 +1354,40 @@ impl<'a> FnVerifier<'a> {
                     Ok(ScalarType::F64)
                 }
             }
+        }
+    }
+
+    fn operand_value_type(&self, op: &Operand, expected: &SysType) -> Result<(), ProofError> {
+        match expected {
+            SysType::Scalar(s) => {
+                self.operand_scalar_type(op, Some(*s))?;
+                Ok(())
+            }
+            SysType::Res(ok_ty, err_ty) => {
+                let r = op.as_reg().ok_or_else(|| {
+                    self.err(format!(
+                        "expected `res<{}, {}>` register operand",
+                        ok_ty.name(),
+                        err_ty.name()
+                    ))
+                })?;
+                let actual = self
+                    .reg_types
+                    .get(&r)
+                    .ok_or_else(|| self.err(format!("use of undefined SSA register `%{r}`")))?;
+                if actual != expected {
+                    return Err(self.err(format!(
+                        "register `%{r}` has type `{}`, expected `{}`",
+                        actual.display_name(),
+                        expected.display_name()
+                    )));
+                }
+                Ok(())
+            }
+            other => Err(self.err(format!(
+                "expected scalar or `res<T, E>` value type, got `{}`",
+                other.display_name()
+            ))),
         }
     }
 
@@ -1352,9 +1477,8 @@ impl<'a> FnVerifier<'a> {
                     let arena_ty = self
                         .reg_types
                         .get(arena_reg)
-                        .copied()
                         .ok_or_else(|| self.err(format!("undefined arena `%{arena_reg}`")))?;
-                    if arena_ty != SysType::Arena {
+                    if *arena_ty != SysType::Arena {
                         return Err(self.err(format!(
                             "`arena_alloc` source `%{arena_reg}` has type `{}`, expected `arena`",
                             arena_ty.display_name()
@@ -1389,10 +1513,9 @@ impl<'a> FnVerifier<'a> {
                     let src_ty = self
                         .reg_types
                         .get(src_reg)
-                        .copied()
                         .ok_or_else(|| self.err(format!("undefined slice `%{src_reg}`")))?;
                     let elem_ty = match src_ty {
-                        SysType::MutSlice(t) => t,
+                        SysType::MutSlice(t) => *t,
                         SysType::RoSlice(_) => {
                             return Err(self.err(format!(
                                 "cannot `split_mut` read-only slice `%{src_reg}` (`{}`)",
@@ -1417,6 +1540,10 @@ impl<'a> FnVerifier<'a> {
                     self.ever_defined_regs.insert(*right_reg);
                     self.record_scoped_slice(*left_reg);
                     self.record_scoped_slice(*right_reg);
+                    if let Some(orig) = self.slice_origin.get(src_reg).cloned() {
+                        self.slice_origin.insert(*left_reg, orig.clone());
+                        self.slice_origin.insert(*right_reg, orig);
+                    }
 
                     let src_len = Atom::SliceLen(*src_reg);
                     let left_len = Atom::SliceLen(*left_reg);
@@ -1438,6 +1565,181 @@ impl<'a> FnVerifier<'a> {
 
                     self.summary.slice_splits += 1;
                     self.summary.noalias_mut_slices += 1;
+                }
+                Stmt::ColRo {
+                    dst_reg,
+                    elem_ty,
+                    table_reg,
+                    field,
+                } => {
+                    if self.ever_defined_regs.contains(dst_reg) {
+                        return Err(self.err(format!(
+                            "SSA single-assignment violation: `%{dst_reg}` assigned more than once"
+                        )));
+                    }
+                    let tbl_ty = self
+                        .reg_types
+                        .get(table_reg)
+                        .ok_or_else(|| self.err(format!("undefined table `%{table_reg}`")))?
+                        .clone();
+                    let schema_name = match &tbl_ty {
+                        SysType::SoaRo(s) | SysType::SoaMut(s) => s.as_str(),
+                        other => {
+                            return Err(self.err(format!(
+                                "`col_ro` source `%{table_reg}` has type `{}`, expected `soa_ro<Schema>` or `soa_mut<Schema>`",
+                                other.display_name()
+                            )));
+                        }
+                    };
+                    let schema = self.schemas.get(schema_name).ok_or_else(|| {
+                        self.err(format!("undefined schema `{schema_name}` in `col_ro`"))
+                    })?;
+                    let sf = schema.field(field).ok_or_else(|| {
+                        self.err(format!(
+                            "schema `{schema_name}` has no field `{field}` in `col_ro`"
+                        ))
+                    })?;
+                    if sf.ty != *elem_ty {
+                        return Err(self.err(format!(
+                            "field `{schema_name}.{field}` has type `{}`, cannot project as `ro<{}>`",
+                            sf.ty.name(),
+                            elem_ty.name()
+                        )));
+                    }
+                    let col_key = (*table_reg, field.clone());
+                    if self.soa_col_mut_borrows.contains(&col_key) {
+                        return Err(self.err(format!(
+                            "LINEAR ALIAS VIOLATION: column `{field}` of table `%{table_reg}` is already mutably projected via `col_mut` and cannot also be projected via `col_ro`"
+                        )));
+                    }
+                    self.soa_col_ro_borrows.insert(col_key.clone());
+                    self.reg_types.insert(*dst_reg, SysType::RoSlice(*elem_ty));
+                    self.ever_defined_regs.insert(*dst_reg);
+                    self.record_scoped_slice(*dst_reg);
+                    self.slice_origin.insert(*dst_reg, col_key);
+                    facts.add_eq(Atom::SliceLen(*dst_reg), Atom::SliceLen(*table_reg));
+                    self.summary.soa_projections += 1;
+                }
+                Stmt::ColMut {
+                    dst_reg,
+                    elem_ty,
+                    table_reg,
+                    field,
+                } => {
+                    if self.in_reduce {
+                        return Err(
+                            self.err("`col_mut` is forbidden inside associative `reduce_*` body")
+                        );
+                    }
+                    if self.ever_defined_regs.contains(dst_reg) {
+                        return Err(self.err(format!(
+                            "SSA single-assignment violation: `%{dst_reg}` assigned more than once"
+                        )));
+                    }
+                    let tbl_ty = self
+                        .reg_types
+                        .get(table_reg)
+                        .ok_or_else(|| self.err(format!("undefined table `%{table_reg}`")))?
+                        .clone();
+                    let schema_name = match &tbl_ty {
+                        SysType::SoaMut(s) => s.as_str(),
+                        SysType::SoaRo(s) => {
+                            return Err(self.err(format!(
+                                "cannot mutate read-only slice/table `%{table_reg}` (`soa_ro<{s}>`) via `col_mut`"
+                            )));
+                        }
+                        other => {
+                            return Err(self.err(format!(
+                                "`col_mut` source `%{table_reg}` has type `{}`, expected `soa_mut<Schema>`",
+                                other.display_name()
+                            )));
+                        }
+                    };
+                    let schema = self.schemas.get(schema_name).ok_or_else(|| {
+                        self.err(format!("undefined schema `{schema_name}` in `col_mut`"))
+                    })?;
+                    let sf = schema.field(field).ok_or_else(|| {
+                        self.err(format!(
+                            "schema `{schema_name}` has no field `{field}` in `col_mut`"
+                        ))
+                    })?;
+                    if sf.ty != *elem_ty {
+                        return Err(self.err(format!(
+                            "field `{schema_name}.{field}` has type `{}`, cannot project as `mut<{}>`",
+                            sf.ty.name(),
+                            elem_ty.name()
+                        )));
+                    }
+                    let col_key = (*table_reg, field.clone());
+                    if self.soa_col_mut_borrows.contains(&col_key) {
+                        return Err(self.err(format!(
+                            "LINEAR ALIAS VIOLATION: column `{field}` of table `%{table_reg}` is already mutably projected via `col_mut`"
+                        )));
+                    }
+                    if self.soa_col_ro_borrows.contains(&col_key) {
+                        return Err(self.err(format!(
+                            "LINEAR ALIAS VIOLATION: column `{field}` of table `%{table_reg}` is already projected via `col_ro` and cannot also be projected via `col_mut`"
+                        )));
+                    }
+                    self.soa_col_mut_borrows.insert(col_key.clone());
+                    self.reg_types.insert(*dst_reg, SysType::MutSlice(*elem_ty));
+                    self.ever_defined_regs.insert(*dst_reg);
+                    self.record_scoped_slice(*dst_reg);
+                    self.slice_origin.insert(*dst_reg, col_key);
+                    facts.add_eq(Atom::SliceLen(*dst_reg), Atom::SliceLen(*table_reg));
+                    self.summary.soa_projections += 1;
+                    self.summary.noalias_mut_slices += 1;
+                }
+                Stmt::TryRet {
+                    dst_reg,
+                    dst_ty,
+                    res_reg,
+                } => {
+                    if self.in_reduce {
+                        return Err(
+                            self.err("`try_ret` is forbidden inside associative `reduce_*` body")
+                        );
+                    }
+                    if self.ever_defined_regs.contains(dst_reg) {
+                        return Err(self.err(format!(
+                            "SSA single-assignment violation: `%{dst_reg}` assigned more than once"
+                        )));
+                    }
+                    let SysType::Res(_, fn_err_ty) = *self.ret_type else {
+                        return Err(self.err(format!(
+                            "`try_ret` is only valid inside a function returning `res<_, E>`, but function returns `{}`",
+                            self.ret_type.display_name()
+                        )));
+                    };
+                    let res_ty = self
+                        .reg_types
+                        .get(res_reg)
+                        .ok_or_else(|| {
+                            self.err(format!("use of undefined SSA register `%{res_reg}`"))
+                        })?
+                        .clone();
+                    let SysType::Res(r_ok_ty, r_err_ty) = res_ty else {
+                        return Err(self.err(format!(
+                            "`try_ret` operand `%{res_reg}` has type `{}`, expected `res<T, E>`",
+                            res_ty.display_name()
+                        )));
+                    };
+                    if r_err_ty != fn_err_ty {
+                        return Err(self.err(format!(
+                            "`try_ret` error type mismatch: `%{res_reg}` has error type `{}`, but function returns error type `{}`",
+                            r_err_ty.name(),
+                            fn_err_ty.name()
+                        )));
+                    }
+                    if r_ok_ty != *dst_ty {
+                        return Err(self.err(format!(
+                            "`try_ret` target `%{dst_reg}` has type `{}`, but `%{res_reg}` yields ok type `{}`",
+                            dst_ty.name(),
+                            r_ok_ty.name()
+                        )));
+                    }
+                    self.reg_types.insert(*dst_reg, SysType::Scalar(*dst_ty));
+                    self.ever_defined_regs.insert(*dst_reg);
                 }
                 Stmt::Break => {
                     if self.in_reduce {
@@ -1469,11 +1771,11 @@ impl<'a> FnVerifier<'a> {
                             self.err(format!("register `%{reg}` already defined before `var`"))
                         );
                     }
-                    self.operand_scalar_type(init, Some(*ty))?;
-                    self.reg_types.insert(*reg, SysType::Scalar(*ty));
+                    self.operand_value_type(init, ty)?;
+                    self.reg_types.insert(*reg, ty.clone());
                     self.ever_defined_regs.insert(*reg);
                     self.mutable_vars.insert(*reg);
-                    if *ty == ScalarType::Usize {
+                    if *ty == SysType::Scalar(ScalarType::Usize) {
                         let a = self.operand_to_usize_atom(init)?;
                         facts.add_eq(Atom::Reg(*reg), a);
                     }
@@ -1484,11 +1786,9 @@ impl<'a> FnVerifier<'a> {
                             "cannot `set %{reg}`: register was not declared as mutable `var`"
                         )));
                     }
-                    let SysType::Scalar(ty) = self.reg_types[reg] else {
-                        unreachable!()
-                    };
-                    self.operand_scalar_type(value, Some(ty))?;
-                    if ty == ScalarType::Usize {
+                    let var_ty = self.reg_types[reg].clone();
+                    self.operand_value_type(value, &var_ty)?;
+                    if var_ty == SysType::Scalar(ScalarType::Usize) {
                         let val_atom = self.operand_to_usize_atom(value)?;
                         for check in &mut self.inv_checks {
                             if let Some(uppers) = check.cand_le.get(reg) {
@@ -1564,10 +1864,9 @@ impl<'a> FnVerifier<'a> {
                     let slice_ty = self
                         .reg_types
                         .get(slice_reg)
-                        .copied()
                         .ok_or_else(|| self.err(format!("undefined slice `%{slice_reg}`")))?;
                     let elem_ty = match slice_ty {
-                        SysType::MutSlice(t) => t,
+                        SysType::MutSlice(t) => *t,
                         SysType::RoSlice(_) => {
                             return Err(self.err(format!(
                                 "cannot mutate read-only slice `%{slice_reg}` (`{}`)",
@@ -1596,7 +1895,6 @@ impl<'a> FnVerifier<'a> {
                     let sty = self
                         .reg_types
                         .get(slice_reg)
-                        .copied()
                         .ok_or_else(|| self.err(format!("undefined slice `%{slice_reg}`")))?;
                     if sty.slice_elem().is_none() {
                         return Err(
@@ -2006,7 +2304,10 @@ impl<'a> FnVerifier<'a> {
                             return Err(self.err("`void` function cannot return a value"));
                         }
                         (SysType::Scalar(exp), Some(op)) => {
-                            self.operand_scalar_type(op, Some(exp))?;
+                            self.operand_scalar_type(op, Some(*exp))?;
+                        }
+                        (SysType::Res(_, _), Some(op)) => {
+                            self.operand_value_type(op, self.ret_type)?;
                         }
                         (_, None) => {
                             return Err(self.err(format!(
@@ -2016,7 +2317,7 @@ impl<'a> FnVerifier<'a> {
                         }
                         (other, _) => {
                             return Err(self.err(format!(
-                                "returning slice/arena type `{}` is forbidden (mutate caller `mut<T>` or `arena` instead)",
+                                "returning slice/soa/arena type `{}` is forbidden (mutate caller `mut<T>`, `soa_mut<S>`, or `arena` instead)",
                                 other.display_name()
                             )));
                         }
@@ -2030,8 +2331,8 @@ impl<'a> FnVerifier<'a> {
                             "SSA single-assignment violation: `%{reg}` assigned more than once"
                         )));
                     }
-                    self.verify_rhs(*reg, *ty, rhs, facts)?;
-                    self.reg_types.insert(*reg, SysType::Scalar(*ty));
+                    self.verify_rhs(*reg, ty, rhs, facts)?;
+                    self.reg_types.insert(*reg, ty.clone());
                     self.ever_defined_regs.insert(*reg);
                 }
             }
@@ -2043,21 +2344,312 @@ impl<'a> FnVerifier<'a> {
     fn verify_rhs(
         &mut self,
         dst_reg: u32,
-        dst_ty: ScalarType,
+        dst_sys_ty: &SysType,
         rhs: &Rhs,
         facts: &mut ProofFacts,
     ) -> Result<(), ProofError> {
         match rhs {
             Rhs::Const(op) => {
-                self.operand_scalar_type(op, Some(dst_ty))?;
-                if dst_ty == ScalarType::Usize {
+                self.operand_value_type(op, dst_sys_ty)?;
+                if *dst_sys_ty == SysType::Scalar(ScalarType::Usize) {
                     let a = self.operand_to_usize_atom(op)?;
                     facts.add_eq(Atom::Reg(dst_reg), a);
                     if let Atom::Reg(sr) = a {
                         facts.direct_add_const.insert(dst_reg, (Atom::Reg(sr), 0));
                     }
                 }
+                return Ok(());
             }
+            Rhs::Ok(val_op) => {
+                let SysType::Res(ok_ty, _) = *dst_sys_ty else {
+                    return Err(self.err(format!(
+                        "`ok` binding must have type `res<T, E>`, got `{}`",
+                        dst_sys_ty.display_name()
+                    )));
+                };
+                self.operand_scalar_type(val_op, Some(ok_ty))?;
+                return Ok(());
+            }
+            Rhs::Err(err_op) => {
+                let SysType::Res(_, err_ty) = *dst_sys_ty else {
+                    return Err(self.err(format!(
+                        "`err` binding must have type `res<T, E>`, got `{}`",
+                        dst_sys_ty.display_name()
+                    )));
+                };
+                self.operand_scalar_type(err_op, Some(err_ty))?;
+                return Ok(());
+            }
+            Rhs::IsOk(res_reg) => {
+                if *dst_sys_ty != SysType::Scalar(ScalarType::Bool) {
+                    return Err(self.err("`is_ok` result must have type `:bool`"));
+                }
+                let rty = self.reg_types.get(res_reg).ok_or_else(|| {
+                    self.err(format!("use of undefined SSA register `%{res_reg}`"))
+                })?;
+                if !matches!(rty, SysType::Res(_, _)) {
+                    return Err(self.err(format!(
+                        "`is_ok` operand `%{res_reg}` has type `{}`, expected `res<T, E>`",
+                        rty.display_name()
+                    )));
+                }
+                return Ok(());
+            }
+            Rhs::UnwrapOk(res_reg) => {
+                let rty = self.reg_types.get(res_reg).ok_or_else(|| {
+                    self.err(format!("use of undefined SSA register `%{res_reg}`"))
+                })?;
+                let SysType::Res(ok_ty, _) = *rty else {
+                    return Err(self.err(format!(
+                        "`unwrap_ok` operand `%{res_reg}` has type `{}`, expected `res<T, E>`",
+                        rty.display_name()
+                    )));
+                };
+                if *dst_sys_ty != SysType::Scalar(ok_ty) {
+                    return Err(self.err(format!(
+                        "`unwrap_ok %{res_reg}` yields `{}`, cannot bind to `{}`",
+                        ok_ty.name(),
+                        dst_sys_ty.display_name()
+                    )));
+                }
+                return Ok(());
+            }
+            Rhs::UnwrapErr(res_reg) => {
+                let rty = self.reg_types.get(res_reg).ok_or_else(|| {
+                    self.err(format!("use of undefined SSA register `%{res_reg}`"))
+                })?;
+                let SysType::Res(_, err_ty) = *rty else {
+                    return Err(self.err(format!(
+                        "`unwrap_err` operand `%{res_reg}` has type `{}`, expected `res<T, E>`",
+                        rty.display_name()
+                    )));
+                };
+                if *dst_sys_ty != SysType::Scalar(err_ty) {
+                    return Err(self.err(format!(
+                        "`unwrap_err %{res_reg}` yields `{}`, cannot bind to `{}`",
+                        err_ty.name(),
+                        dst_sys_ty.display_name()
+                    )));
+                }
+                return Ok(());
+            }
+            Rhs::Select(c, t_op, f_op) => {
+                self.operand_scalar_type(c, Some(ScalarType::Bool))?;
+                self.operand_value_type(t_op, dst_sys_ty)?;
+                self.operand_value_type(f_op, dst_sys_ty)?;
+                if *dst_sys_ty == SysType::Scalar(ScalarType::Usize) {
+                    let ta = self.operand_to_usize_atom(t_op)?;
+                    let fa = self.operand_to_usize_atom(f_op)?;
+                    let all = facts.all_atoms();
+                    for u in all {
+                        if facts.prove_lt(ta, u) && facts.prove_lt(fa, u) {
+                            facts.add_lt(Atom::Reg(dst_reg), u);
+                        } else if facts.prove_le(ta, u) && facts.prove_le(fa, u) {
+                            facts.add_le(Atom::Reg(dst_reg), u);
+                        }
+                        if u != Atom::Const(0) && facts.prove_le(u, ta) && facts.prove_le(u, fa) {
+                            facts.add_le(u, Atom::Reg(dst_reg));
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            Rhs::Call { callee, args } => {
+                let &(params, ret_ty) = self
+                    .fn_sigs
+                    .get(callee.as_str())
+                    .ok_or_else(|| self.err(format!("call to undefined function `{callee}`")))?;
+                if ret_ty != dst_sys_ty {
+                    return Err(self.err(format!(
+                        "callee `{callee}` returns `{}`, expected `{}`",
+                        ret_ty.display_name(),
+                        dst_sys_ty.display_name()
+                    )));
+                }
+                if args.len() != params.len() {
+                    return Err(self.err(format!(
+                        "callee `{callee}` expects {} args, got {}",
+                        params.len(),
+                        args.len()
+                    )));
+                }
+                let mut mut_slice_regs = Vec::new();
+                let mut ro_slice_regs = Vec::new();
+                let mut mut_soa_regs = Vec::new();
+                let mut ro_soa_regs = Vec::new();
+                let mut arena_regs = Vec::new();
+                for (arg, param) in args.iter().zip(params.iter()) {
+                    match &param.ty {
+                        SysType::Scalar(s) => {
+                            self.operand_scalar_type(arg, Some(*s))?;
+                        }
+                        SysType::Res(_, _) => {
+                            self.operand_value_type(arg, &param.ty)?;
+                        }
+                        SysType::RoSlice(elem) => {
+                            let r = arg
+                                .as_reg()
+                                .ok_or_else(|| self.err("slice argument must be a register"))?;
+                            self.check_slice_live(r)?;
+                            let actual = self.reg_types.get(&r).ok_or_else(|| {
+                                self.err(format!("undefined slice register `%{r}`"))
+                            })?;
+                            if actual.slice_elem() != Some(*elem) {
+                                return Err(
+                                    self.err(format!("slice type mismatch in call to `{callee}`"))
+                                );
+                            }
+                            ro_slice_regs.push(r);
+                        }
+                        SysType::MutSlice(elem) => {
+                            let r = arg.as_reg().ok_or_else(|| {
+                                self.err("mutable slice argument must be a register")
+                            })?;
+                            self.check_slice_live(r)?;
+                            let actual = self.reg_types.get(&r).ok_or_else(|| {
+                                self.err(format!("undefined slice register `%{r}`"))
+                            })?;
+                            if *actual != SysType::MutSlice(*elem) {
+                                return Err(self.err(format!(
+                                    "expected `mut<{}>` in call to `{callee}`, got `{}`",
+                                    elem.name(),
+                                    actual.display_name()
+                                )));
+                            }
+                            if mut_slice_regs.contains(&r) {
+                                return Err(self.err(format!(
+                                    "LINEAR ALIAS VIOLATION: mutable slice `%{r}` passed twice to `{callee}`"
+                                )));
+                            }
+                            mut_slice_regs.push(r);
+                        }
+                        SysType::SoaRo(schema) => {
+                            let r = arg
+                                .as_reg()
+                                .ok_or_else(|| self.err("SoA table argument must be a register"))?;
+                            let actual = self.reg_types.get(&r).ok_or_else(|| {
+                                self.err(format!("undefined table register `%{r}`"))
+                            })?;
+                            let matches_schema = match actual {
+                                SysType::SoaRo(s) | SysType::SoaMut(s) => s == schema,
+                                _ => false,
+                            };
+                            if !matches_schema {
+                                return Err(self.err(format!(
+                                    "expected `soa_ro<{schema}>` in call to `{callee}`, got `{}`",
+                                    actual.display_name()
+                                )));
+                            }
+                            if self.soa_col_mut_borrows.iter().any(|(t, _)| *t == r) {
+                                return Err(self.err(format!(
+                                    "LINEAR ALIAS VIOLATION: table `%{r}` has an active `col_mut` projection and cannot be passed as `soa_ro` to `{callee}`"
+                                )));
+                            }
+                            ro_soa_regs.push(r);
+                        }
+                        SysType::SoaMut(schema) => {
+                            let r = arg.as_reg().ok_or_else(|| {
+                                self.err("mutable SoA table argument must be a register")
+                            })?;
+                            let actual = self.reg_types.get(&r).ok_or_else(|| {
+                                self.err(format!("undefined table register `%{r}`"))
+                            })?;
+                            if *actual != SysType::SoaMut(schema.clone()) {
+                                return Err(self.err(format!(
+                                    "expected `soa_mut<{schema}>` in call to `{callee}`, got `{}`",
+                                    actual.display_name()
+                                )));
+                            }
+                            if self.soa_col_mut_borrows.iter().any(|(t, _)| *t == r)
+                                || self.soa_col_ro_borrows.iter().any(|(t, _)| *t == r)
+                            {
+                                return Err(self.err(format!(
+                                    "LINEAR ALIAS VIOLATION: table `%{r}` has active column projections and cannot be passed as `soa_mut` to `{callee}`"
+                                )));
+                            }
+                            if mut_soa_regs.contains(&r) {
+                                return Err(self.err(format!(
+                                    "LINEAR ALIAS VIOLATION: mutable SoA table `%{r}` passed twice to `{callee}`"
+                                )));
+                            }
+                            mut_soa_regs.push(r);
+                        }
+                        SysType::Arena => {
+                            let r = arg
+                                .as_reg()
+                                .ok_or_else(|| self.err("arena argument must be a register"))?;
+                            let actual = self.reg_types.get(&r).ok_or_else(|| {
+                                self.err(format!("undefined arena register `%{r}`"))
+                            })?;
+                            if *actual != SysType::Arena {
+                                return Err(self.err(format!(
+                                    "expected `arena` in call to `{callee}`, got `{}`",
+                                    actual.display_name()
+                                )));
+                            }
+                            if arena_regs.contains(&r) {
+                                return Err(self.err(format!(
+                                    "LINEAR ALIAS VIOLATION: arena `%{r}` passed twice to `{callee}`"
+                                )));
+                            }
+                            arena_regs.push(r);
+                        }
+                        SysType::Void => unreachable!(),
+                    }
+                }
+                for mr in &mut_slice_regs {
+                    if ro_slice_regs.contains(mr) {
+                        return Err(self.err(format!(
+                            "LINEAR ALIAS VIOLATION: slice `%{mr}` passed as both `mut` and `ro` to `{callee}`"
+                        )));
+                    }
+                }
+                for mt in &mut_soa_regs {
+                    if ro_soa_regs.contains(mt) {
+                        return Err(self.err(format!(
+                            "LINEAR ALIAS VIOLATION: table `%{mt}` passed as both `soa_mut` and `soa_ro` to `{callee}`"
+                        )));
+                    }
+                }
+                for sreg in mut_slice_regs.iter().chain(ro_slice_regs.iter()) {
+                    if let Some((orig_tbl, _)) = self.slice_origin.get(sreg) {
+                        if mut_soa_regs.contains(orig_tbl) {
+                            return Err(self.err(format!(
+                                "LINEAR ALIAS VIOLATION: projected column `%{sreg}` aliases `soa_mut` table `%{orig_tbl}` in call to `{callee}`"
+                            )));
+                        }
+                    }
+                }
+                for sreg in &mut_slice_regs {
+                    if let Some((orig_tbl, _)) = self.slice_origin.get(sreg) {
+                        if ro_soa_regs.contains(orig_tbl) {
+                            return Err(self.err(format!(
+                                "LINEAR ALIAS VIOLATION: mutable column `%{sreg}` aliases `soa_ro` table `%{orig_tbl}` in call to `{callee}`"
+                            )));
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        let SysType::Scalar(dst_ty) = *dst_sys_ty else {
+            return Err(self.err(format!(
+                "scalar opcode cannot bind to non-scalar type `{}`",
+                dst_sys_ty.display_name()
+            )));
+        };
+
+        match rhs {
+            Rhs::Const(_)
+            | Rhs::Ok(_)
+            | Rhs::Err(_)
+            | Rhs::IsOk(_)
+            | Rhs::UnwrapOk(_)
+            | Rhs::UnwrapErr(_)
+            | Rhs::Select(_, _, _)
+            | Rhs::Call { .. } => unreachable!(),
             Rhs::Len(slice_reg) => {
                 if dst_ty != ScalarType::Usize {
                     return Err(self.err("`len` result must be bound to `:usize`"));
@@ -2066,10 +2658,11 @@ impl<'a> FnVerifier<'a> {
                 let sty = self
                     .reg_types
                     .get(slice_reg)
-                    .copied()
                     .ok_or_else(|| self.err(format!("undefined register `%{slice_reg}`")))?;
-                if sty.slice_elem().is_none() {
-                    return Err(self.err(format!("`len` operand `%{slice_reg}` is not a slice")));
+                if !sty.has_len() {
+                    return Err(self.err(format!(
+                        "`len` operand `%{slice_reg}` is not a slice or SoA table"
+                    )));
                 }
                 facts.add_eq(Atom::Reg(dst_reg), Atom::SliceLen(*slice_reg));
             }
@@ -2373,26 +2966,6 @@ impl<'a> FnVerifier<'a> {
                     }
                 }
             }
-            Rhs::Select(c, t_op, f_op) => {
-                self.operand_scalar_type(c, Some(ScalarType::Bool))?;
-                self.operand_scalar_type(t_op, Some(dst_ty))?;
-                self.operand_scalar_type(f_op, Some(dst_ty))?;
-                if dst_ty == ScalarType::Usize {
-                    let ta = self.operand_to_usize_atom(t_op)?;
-                    let fa = self.operand_to_usize_atom(f_op)?;
-                    let all = facts.all_atoms();
-                    for u in all {
-                        if facts.prove_lt(ta, u) && facts.prove_lt(fa, u) {
-                            facts.add_lt(Atom::Reg(dst_reg), u);
-                        } else if facts.prove_le(ta, u) && facts.prove_le(fa, u) {
-                            facts.add_le(Atom::Reg(dst_reg), u);
-                        }
-                        if u != Atom::Const(0) && facts.prove_le(u, ta) && facts.prove_le(u, fa) {
-                            facts.add_le(u, Atom::Reg(dst_reg));
-                        }
-                    }
-                }
-            }
             Rhs::Cast(target, src) => {
                 if *target != dst_ty {
                     return Err(self.err(format!(
@@ -2408,7 +2981,6 @@ impl<'a> FnVerifier<'a> {
                 let sty = self
                     .reg_types
                     .get(slice_reg)
-                    .copied()
                     .ok_or_else(|| self.err(format!("undefined slice `%{slice_reg}`")))?;
                 let elem_ty = sty.slice_elem().ok_or_else(|| {
                     self.err(format!("`ld` source `%{slice_reg}` is not a slice"))
@@ -2455,101 +3027,6 @@ impl<'a> FnVerifier<'a> {
                     }
                 }
                 self.summary.proven_q8_loads += 1;
-            }
-            Rhs::Call { callee, args } => {
-                let &(params, ret_ty) = self
-                    .fn_sigs
-                    .get(callee.as_str())
-                    .ok_or_else(|| self.err(format!("call to undefined function `{callee}`")))?;
-                if ret_ty != SysType::Scalar(dst_ty) {
-                    return Err(self.err(format!(
-                        "callee `{callee}` returns `{}`, expected `{}`",
-                        ret_ty.display_name(),
-                        dst_ty.name()
-                    )));
-                }
-                if args.len() != params.len() {
-                    return Err(self.err(format!(
-                        "callee `{callee}` expects {} args, got {}",
-                        params.len(),
-                        args.len()
-                    )));
-                }
-                let mut mut_slice_regs = Vec::new();
-                let mut ro_slice_regs = Vec::new();
-                let mut arena_regs = Vec::new();
-                for (arg, param) in args.iter().zip(params.iter()) {
-                    match param.ty {
-                        SysType::Scalar(s) => {
-                            self.operand_scalar_type(arg, Some(s))?;
-                        }
-                        SysType::RoSlice(elem) => {
-                            let r = arg
-                                .as_reg()
-                                .ok_or_else(|| self.err("slice argument must be a register"))?;
-                            self.check_slice_live(r)?;
-                            let actual = self.reg_types.get(&r).copied().ok_or_else(|| {
-                                self.err(format!("undefined slice register `%{r}`"))
-                            })?;
-                            if actual.slice_elem() != Some(elem) {
-                                return Err(
-                                    self.err(format!("slice type mismatch in call to `{callee}`"))
-                                );
-                            }
-                            ro_slice_regs.push(r);
-                        }
-                        SysType::MutSlice(elem) => {
-                            let r = arg.as_reg().ok_or_else(|| {
-                                self.err("mutable slice argument must be a register")
-                            })?;
-                            self.check_slice_live(r)?;
-                            let actual = self.reg_types.get(&r).copied().ok_or_else(|| {
-                                self.err(format!("undefined slice register `%{r}`"))
-                            })?;
-                            if actual != SysType::MutSlice(elem) {
-                                return Err(self.err(format!(
-                                    "expected `mut<{}>` in call to `{callee}`, got `{}`",
-                                    elem.name(),
-                                    actual.display_name()
-                                )));
-                            }
-                            if mut_slice_regs.contains(&r) {
-                                return Err(self.err(format!(
-                                    "LINEAR ALIAS VIOLATION: mutable slice `%{r}` passed twice to `{callee}`"
-                                )));
-                            }
-                            mut_slice_regs.push(r);
-                        }
-                        SysType::Arena => {
-                            let r = arg
-                                .as_reg()
-                                .ok_or_else(|| self.err("arena argument must be a register"))?;
-                            let actual = self.reg_types.get(&r).copied().ok_or_else(|| {
-                                self.err(format!("undefined arena register `%{r}`"))
-                            })?;
-                            if actual != SysType::Arena {
-                                return Err(self.err(format!(
-                                    "expected `arena` in call to `{callee}`, got `{}`",
-                                    actual.display_name()
-                                )));
-                            }
-                            if arena_regs.contains(&r) {
-                                return Err(self.err(format!(
-                                    "LINEAR ALIAS VIOLATION: arena `%{r}` passed twice to `{callee}`"
-                                )));
-                            }
-                            arena_regs.push(r);
-                        }
-                        SysType::Void => unreachable!(),
-                    }
-                }
-                for mr in &mut_slice_regs {
-                    if ro_slice_regs.contains(mr) {
-                        return Err(self.err(format!(
-                            "LINEAR ALIAS VIOLATION: slice `%{mr}` passed as both `mut` and `ro` to `{callee}`"
-                        )));
-                    }
-                }
             }
             Rhs::Reduce {
                 kind,
