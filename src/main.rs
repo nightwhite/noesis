@@ -1,9 +1,10 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 
+use noesis::bind::{generate_binding_package_from_file, BindOptions, BindTarget};
 use noesis::jit::{JitArg, JitModule};
 use noesis::mcp::{
     apply_tune_overrides, install_skills, parse_dataset_json, parse_json, parse_tune_strategy,
@@ -11,7 +12,13 @@ use noesis::mcp::{
 };
 use noesis::nir::llvm::emit_llvm_ir_detailed;
 use noesis::nir::NirType;
+use noesis::sec_std::csprng;
 use noesis::sys::ast::ScalarType;
+use noesis::sys::lens::v2::{
+    decompile_source_to_pseudocode, generate_audit_certificate_from_bytes, render_certificate_html,
+    render_certificate_json_pretty, render_signed_certificate_html, render_signed_certificate_json,
+    sign_certificate,
+};
 use noesis::sys::mask::MaskEngine;
 use noesis::sys::{
     check_source_report, compile_shared_lib, emit_llm_prompt_card, emit_n2_gbnf,
@@ -19,6 +26,10 @@ use noesis::sys::{
     CheckReport, Diagnostic,
 };
 use noesis::tune::{emit_tuned_n1_noe, emit_tuned_noeb_v2, tune_module, TuneConfig, TuneStrategy};
+use noesis::workspace_tools::{
+    bench_source_suite, compare_against_baseline, discover_noe_files, format_file, load_baseline,
+    run_tests_in_paths, save_baseline, BenchBackend, BenchConfig, TestRunnerConfig,
+};
 use noesis::{
     compile_nir_llvm, decode_binary, decode_noeb_v2, emit_noe, encode_binary, encode_noeb_v2,
     is_sys_dialect, load_module_bytes, load_nir_bytes, lower_n1_module, lower_n2_module,
@@ -57,7 +68,13 @@ fn print_usage() {
          \x20               [--backend llvm|c] [--target x86_64|aarch64|wasm32|no_std]\n\
          \x20               [--crate-type bin|cdylib|staticlib|obj|asm|llvm-ir] [--prefix noesis]\n\
          \x20               [--emit-ll f.ll] [--emit-c f.c] [--emit-h f.h] [--emit-rs f_ffi.rs] [--no-opt]\n\
-         \x20 noesis lens   <module.noe|module.noeb>                       Project formal safety, bounds & math audit certificate\n\
+         \x20 noesis bind   <module.noe|module.noeb> --lang rust|python|node|c|wasm -o <out_dir>\n\
+         \x20               [--name <pkg>] [--version <v>] [--prefix <sym_prefix>]\n\
+         \x20 noesis lens   <module.noe|module.noeb> [--v2] [--format text|json|html|pseudo] [--sign] [-o <out>]\n\
+         \x20 noesis test   [paths...] [--filter <substr>] [--jobs N] [--json]\n\
+         \x20 noesis bench  <module.noe> [--backend jit|llvm] [--warmup N] [--iters N]\n\
+         \x20               [--save-baseline f.json] [--compare f.json] [--json]\n\
+         \x20 noesis fmt    [paths...] [--check]                           Canonical BLAKE3-preserving formatter\n\
          \x20 noesis run    <capsule.noe|capsule.noeb> [--input f0,f1,...] [--trace] [--fuel N]\n\
          \x20 noesis run    --jit <module.noe|module.noeb> [--fn <name>] [--args a,b,...]\n\
          \x20 noesis pack   <input.noe> -o <output.noeb> [--v2|--v1]\n\
@@ -96,7 +113,11 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "nir" => cmd_nir(&args[1..]).map_err(CliError::from),
         "mask" => cmd_mask(&args[1..]),
         "build" => cmd_build(&args[1..]).map_err(CliError::from),
+        "bind" => cmd_bind(&args[1..]).map_err(CliError::from),
         "lens" => cmd_lens(&args[1..]).map_err(CliError::from),
+        "test" => cmd_test(&args[1..]),
+        "bench" => cmd_bench(&args[1..]),
+        "fmt" => cmd_fmt(&args[1..]),
         "run" => cmd_run(&args[1..]).map_err(CliError::from),
         "pack" => cmd_pack(&args[1..]).map_err(CliError::from),
         "unpack" => cmd_unpack(&args[1..]).map_err(CliError::from),
@@ -1185,10 +1206,118 @@ fn cmd_unpack(args: &[String]) -> Result<(), String> {
 
 fn cmd_lens(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        return Err("usage: noesis lens <module.noe|module.noeb>".to_string());
+        return Err(
+            "usage: noesis lens <module.noe|module.noeb> [--v2] [--format text|json|html|pseudo] [--sign] [-o <out>]"
+                .to_string(),
+        );
     }
-    let path = &args[0];
+    let mut path: Option<&str> = None;
+    let mut v2 = false;
+    let mut format = "text";
+    let mut sign = false;
+    let mut out_path: Option<&str> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--v2" => v2 = true,
+            "--sign" => {
+                v2 = true;
+                sign = true;
+            }
+            "--format" | "-f" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    "missing value after --format (expected `text`, `json`, `html`, or `pseudo`)"
+                        .to_string()
+                })?;
+                format = val.as_str();
+                if format != "text" {
+                    v2 = true;
+                }
+            }
+            arg if arg.starts_with("--format=") => {
+                format = &arg["--format=".len()..];
+                if format != "text" {
+                    v2 = true;
+                }
+            }
+            "-o" | "--output" => {
+                i += 1;
+                out_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing path after -o".to_string())?,
+                );
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unrecognized flag `{flag}` for `noesis lens`"));
+            }
+            pos => {
+                if path.is_some() {
+                    return Err(format!("unexpected argument `{pos}`"));
+                }
+                path = Some(pos);
+            }
+        }
+        i += 1;
+    }
+
+    let path =
+        path.ok_or_else(|| "missing <module.noe|module.noeb> for `noesis lens`".to_string())?;
     let raw = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+
+    if v2 {
+        let rendered = match format {
+            "pseudo" | "pseudocode" => {
+                let text = std::str::from_utf8(&raw)
+                    .map_err(|e| format!("pseudocode decompiler requires UTF-8 `.noe`: {e}"))?;
+                decompile_source_to_pseudocode(text).map_err(|e| e.to_string())?
+            }
+            "json" | "text" => {
+                let cert =
+                    generate_audit_certificate_from_bytes(&raw).map_err(|e| e.to_string())?;
+                if sign {
+                    let seed: [u8; 32] = csprng::random_bytes()
+                        .map_err(|e| format!("failed to generate Ed25519 signing seed: {e}"))?;
+                    let signed = sign_certificate(&cert, &seed);
+                    render_signed_certificate_json(&signed)
+                } else {
+                    render_certificate_json_pretty(&cert)
+                }
+            }
+            "html" => {
+                let cert =
+                    generate_audit_certificate_from_bytes(&raw).map_err(|e| e.to_string())?;
+                if sign {
+                    let seed: [u8; 32] = csprng::random_bytes()
+                        .map_err(|e| format!("failed to generate Ed25519 signing seed: {e}"))?;
+                    let signed = sign_certificate(&cert, &seed);
+                    render_signed_certificate_html(&signed)
+                } else {
+                    render_certificate_html(&cert)
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unsupported --format `{other}` (expected `text`, `json`, `html`, or `pseudo`)"
+                ));
+            }
+        };
+        if let Some(dest) = out_path {
+            fs::write(dest, &rendered).map_err(|e| format!("failed to write `{dest}`: {e}"))?;
+            println!(
+                "wrote lens v2 ({format}) -> `{dest}` ({} B)",
+                rendered.len()
+            );
+        } else {
+            print!("{rendered}");
+            if !rendered.ends_with('\n') {
+                println!();
+            }
+        }
+        return Ok(());
+    }
+
     if raw.starts_with(NOEB_V2_MAGIC) {
         let nir = decode_noeb_v2(&raw).map_err(|e| e.to_string())?;
         print!("{}", render_nir_lens_report(&nir));
@@ -1540,6 +1669,334 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
             noeb_bytes.len(),
             blake3
         );
+    }
+    Ok(())
+}
+
+fn cmd_bind(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err(
+            "usage: noesis bind <module.noe|module.noeb> --lang rust|python|node|c|wasm -o <out_dir> [--name <pkg>] [--version <v>] [--prefix <sym_prefix>]"
+                .to_string(),
+        );
+    }
+    let mut input_path: Option<&str> = None;
+    let mut lang: Option<BindTarget> = None;
+    let mut out_dir: Option<&str> = None;
+    let mut pkg_name: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut prefix: Option<String> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                eprintln!(
+                    "usage: noesis bind <module.noe|module.noeb> --lang rust|python|node|c|wasm -o <out_dir> [--name <pkg>] [--version <v>] [--prefix <sym_prefix>]"
+                );
+                return Ok(());
+            }
+            "--lang" | "--target" | "-l" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    "missing value after --lang (expected `rust`, `python`, `node`, `c`, or `wasm`)"
+                        .to_string()
+                })?;
+                lang = Some(BindTarget::parse(val).ok_or_else(|| {
+                    format!(
+                        "unsupported --lang `{val}` (expected `rust`, `python`, `node`, `c`, or `wasm`)"
+                    )
+                })?);
+            }
+            arg if arg.starts_with("--lang=") => {
+                let val = &arg["--lang=".len()..];
+                lang = Some(
+                    BindTarget::parse(val).ok_or_else(|| format!("unsupported --lang `{val}`"))?,
+                );
+            }
+            "-o" | "--out-dir" | "--output" => {
+                i += 1;
+                out_dir = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing directory path after -o".to_string())?,
+                );
+            }
+            "--name" => {
+                i += 1;
+                pkg_name = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing package name after --name".to_string())?
+                        .clone(),
+                );
+            }
+            "--version" => {
+                i += 1;
+                version = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing version after --version".to_string())?
+                        .clone(),
+                );
+            }
+            "--prefix" => {
+                i += 1;
+                prefix = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing prefix after --prefix".to_string())?
+                        .clone(),
+                );
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unrecognized flag `{flag}` for `noesis bind`"));
+            }
+            pos => {
+                if input_path.is_some() {
+                    return Err(format!("unexpected argument `{pos}`"));
+                }
+                input_path = Some(pos);
+            }
+        }
+        i += 1;
+    }
+
+    let input = input_path
+        .ok_or_else(|| "missing <module.noe|module.noeb> for `noesis bind`".to_string())?;
+    let target =
+        lang.ok_or_else(|| "missing required `--lang rust|python|node|c|wasm`".to_string())?;
+    let out_dir = out_dir.ok_or_else(|| "missing required `-o <out_dir>`".to_string())?;
+    let derived_name = pkg_name.unwrap_or_else(|| {
+        Path::new(input)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("noesis_pkg")
+            .to_string()
+    });
+    let mut opts = BindOptions::new(target, derived_name, out_dir);
+    if let Some(v) = version {
+        opts = opts.with_version(v);
+    }
+    if let Some(p) = prefix {
+        opts = opts.with_symbol_prefix(p);
+    }
+    let set =
+        generate_binding_package_from_file(Path::new(input), &opts).map_err(|e| e.to_string())?;
+    println!(
+        "bound `{input}` -> `{}` (target={}, files={}, blake3={})",
+        set.out_dir.display(),
+        set.target,
+        set.files.len(),
+        set.module_blake3_hex
+    );
+    Ok(())
+}
+
+fn cmd_test(args: &[String]) -> Result<(), CliError> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut cfg = TestRunnerConfig::default();
+    let mut emit_json = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                eprintln!("usage: noesis test [paths...] [--filter <substr>] [--jobs N] [--json]");
+                return Ok(());
+            }
+            "--filter" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --filter".to_string())?;
+                cfg.filter = Some(val.clone());
+            }
+            "--jobs" | "-j" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing integer after --jobs".to_string())?;
+                cfg.jobs = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --jobs value `{val}`"))?;
+            }
+            "--json" => emit_json = true,
+            flag if flag.starts_with('-') => {
+                return Err(CliError::Message(format!(
+                    "unrecognized flag `{flag}` for `noesis test`"
+                )));
+            }
+            pos => paths.push(PathBuf::from(pos)),
+        }
+        i += 1;
+    }
+
+    if paths.is_empty() {
+        paths.push(PathBuf::from("."));
+    }
+    let report = run_tests_in_paths(&paths, &cfg).map_err(|e| e.to_string())?;
+    if emit_json {
+        println!("{}", report.to_json_string());
+    } else {
+        print!("{}", report.render_human());
+    }
+    if report.ok {
+        Ok(())
+    } else {
+        Err(CliError::SilentExit(1))
+    }
+}
+
+fn cmd_bench(args: &[String]) -> Result<(), CliError> {
+    if args.is_empty() {
+        return Err(CliError::Message(
+            "usage: noesis bench <module.noe> [--backend jit|llvm] [--warmup N] [--iters N] [--save-baseline f.json] [--compare f.json] [--json]"
+                .to_string(),
+        ));
+    }
+    let mut path: Option<&str> = None;
+    let mut cfg = BenchConfig::default();
+    let mut save_path: Option<&str> = None;
+    let mut compare_path: Option<&str> = None;
+    let mut emit_json = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                eprintln!(
+                    "usage: noesis bench <module.noe> [--backend jit|llvm] [--warmup N] [--iters N] [--save-baseline f.json] [--compare f.json] [--json]"
+                );
+                return Ok(());
+            }
+            "--backend" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --backend (jit|llvm)".to_string())?;
+                cfg.backend = BenchBackend::parse(val).ok_or_else(|| {
+                    format!("invalid --backend `{val}` (expected `jit` or `llvm`)")
+                })?;
+            }
+            "--warmup" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing integer after --warmup".to_string())?;
+                cfg.warmup_iters = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --warmup `{val}`"))?;
+            }
+            "--iters" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing integer after --iters".to_string())?;
+                cfg.sample_iters = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --iters `{val}`"))?;
+            }
+            "--save-baseline" => {
+                i += 1;
+                save_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing path after --save-baseline".to_string())?,
+                );
+            }
+            "--compare" => {
+                i += 1;
+                compare_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing path after --compare".to_string())?,
+                );
+            }
+            "--json" => emit_json = true,
+            flag if flag.starts_with('-') => {
+                return Err(CliError::Message(format!(
+                    "unrecognized flag `{flag}` for `noesis bench`"
+                )));
+            }
+            pos => {
+                if path.is_some() {
+                    return Err(CliError::Message(format!("unexpected argument `{pos}`")));
+                }
+                path = Some(pos);
+            }
+        }
+        i += 1;
+    }
+
+    let path = path.ok_or_else(|| "missing <module.noe> for `noesis bench`".to_string())?;
+    let src = fs::read_to_string(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    let report = bench_source_suite(path, &src, &cfg).map_err(|e| e.to_string())?;
+
+    if let Some(save_dest) = save_path {
+        save_baseline(Path::new(save_dest), &report, path).map_err(|e| e.to_string())?;
+    }
+
+    if let Some(cmp_src) = compare_path {
+        let base = load_baseline(Path::new(cmp_src)).map_err(|e| e.to_string())?;
+        let diff = compare_against_baseline(&report, &base, 5.0);
+        if emit_json {
+            println!("{}", diff.to_json_string());
+        } else {
+            print!("{}", report.render_human());
+            print!("{}", diff.render_human(false));
+        }
+        if diff.has_regressions() {
+            return Err(CliError::SilentExit(1));
+        }
+        return Ok(());
+    }
+
+    if emit_json {
+        println!("{}", report.to_json_string());
+    } else {
+        print!("{}", report.render_human());
+    }
+    Ok(())
+}
+
+fn cmd_fmt(args: &[String]) -> Result<(), CliError> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut check_only = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                eprintln!("usage: noesis fmt [paths...] [--check]");
+                return Ok(());
+            }
+            "--check" => check_only = true,
+            flag if flag.starts_with('-') => {
+                return Err(CliError::Message(format!(
+                    "unrecognized flag `{flag}` for `noesis fmt`"
+                )));
+            }
+            pos => paths.push(PathBuf::from(pos)),
+        }
+    }
+
+    if paths.is_empty() {
+        paths.push(PathBuf::from("."));
+    }
+    let files = discover_noe_files(&paths).map_err(|e| e.to_string())?;
+    let mut unformatted = 0usize;
+    for file in &files {
+        let res = format_file(file, check_only).map_err(|e| e.to_string())?;
+        if res.changed {
+            unformatted += 1;
+            if check_only {
+                eprintln!("needs formatting: {}", file.display());
+            } else {
+                println!(
+                    "formatted {} (BLAKE3 preserved: {})",
+                    file.display(),
+                    res.blake3_hash_hex
+                );
+            }
+        }
+    }
+    if check_only && unformatted > 0 {
+        return Err(CliError::SilentExit(1));
     }
     Ok(())
 }
