@@ -25,13 +25,22 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Run !N1 parity & !N2 native AOT prover tests
         run: cargo test --verbose
-      - name: Verify CLI check, lens, native build & capsule pack
+      - name: Verify CLI check, mask, lens, native build & capsule pack
         run: |
-          cargo run -- check examples/sys/systems_kernels.noe
+          cargo run -- check examples/sys/systems_kernels.noe --diag json
+          cargo run -- check examples/sys/json_parser.noe --diag json
+          cargo run -- check examples/sys/swisstable.noe --diag json
+          cargo run -- check examples/sys/quicksort.noe --diag json
+          cargo run -- mask --format gbnf > /dev/null
+          cargo run -- mask --format prompt > /dev/null
           cargo run -- lens examples/sys/systems_kernels.noe
           cargo run -- build examples/sys/systems_kernels.noe -o /tmp/libkernels.so --emit-rs /tmp/kernels_ffi.rs --emit-h /tmp/kernels.h
           cargo run -- lens examples/dex_pen_spin.noe
           cargo run -- pack examples/dex_pen_spin.noe -o /tmp/dex_pen_spin.noeb
           cargo run -- run /tmp/dex_pen_spin.noeb --input "0,0,0.22,0.707,0.707,0.05" --trace > /dev/null
-      - name: Run head-to-head benchmark vs Safe Rust (rustc -O3)
-        run: RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_vs_rust
+      - name: Run 7-domain head-to-head benchmarks vs Rust (rustc -O3)
+        run: |
+          RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_vs_rust
+          RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_json
+          RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_swisstable
+          RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_sort

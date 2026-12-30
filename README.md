@@ -3,7 +3,7 @@
 > **The First Post-Human General Systems Programming Language.**
 > *Designed for Transformer attention, not human retinas. Zero-shot native to every LLM. Provably memory- and bounds-safe without `unsafe`. Faster than idiomatic Rust.*
 >
-> [English](README.md) | [简体中文](README.zh-CN.md) | [Language Specification v0.2](docs/SPEC.md) | [Roadmap (v0.1 → v1.0)](docs/ROADMAP.md) | [Live Project Board](docs/PROJECT_BOARD.md)
+> [English](README.md) | [简体中文](README.zh-CN.md) | [Language Spec](docs/SPEC.md) | [Roadmap (v0.1 → v1.0)](docs/ROADMAP.md) | [Project Board (#5)](https://github.com/users/nightwhite/projects/5)
 
 ---
 
@@ -16,28 +16,34 @@ When **AI Coding Agents** become the primary authors of systems software, those 
 2. **Human Abstractions Leave 2x–10x Hardware Performance on the Table**: Safe Rust inserts runtime slice bounds checks (`panic_bounds_check`), defaults to sequential IEEE-754 float loops that block SIMD FMA vectorization, and encourages pointer-heavy `AoS` layouts. Eliminating these in Rust requires dropping into `unsafe` and hand-writing ugly multi-cursor state machines humans refuse to maintain.
 
 **Noesis** (*Νόησις* — classical Greek for *pure unmediated rational intuition*) follows **Three Constitutional Premises**:
-1. **Is AI naturally great at it?** Zero arbitrary ciphers; 100% universal single-token CS primitives (`i64`, `u8`, `f32`, `ro<T>`, `mut<T>`, `fma`, `ld`, `st`, `sel`, `reduce_add`, `while_lt`) in explicit, bracket-free typed SSA that **every off-the-shelf LLM (GPT, Claude, Gemini, DeepSeek, Qwen, Llama) understands zero-shot on Day 1**.
-2. **Does it generalize across all systems domains?** Turing-complete general control flow (`var`, `set`, `while_lt`, `for_range`, `if_cond`, multi-function `call`) unified with data-parallel associative reductions and inline `@Q8` quantized Reflex Tables.
-3. **When in doubt, stand on Rust's shoulders—then remove the human tax**: Explicit immutability by default (`%k:T = ...` vs `var`), exclusive linear slice capabilities (`mut<T>` vs `ro<T>` guaranteeing `noalias`/`restrict` without lifetime syntax), and **100% compile-time symbolic bounds proving** (zero runtime bounds checks, zero `unsafe` keyword).
+1. **Is AI naturally great at it?** Zero arbitrary ciphers; 100% universal single-token CS primitives (`i64`, `u8`, `f32`, `ro<T>`, `mut<T>`, `soa_ro<S>`, `arena`, `res<T,E>`, `fma`, `ld`, `st`, `sel`, `reduce_add`, `while_lt`) + `noesis mask` GBNF constrained decoding & `--diag json` counterexample diagnostics.
+2. **Does it generalize across all systems domains?** Turing-complete general control flow, linear `arena` bump regions, `split_mut` disjoint slices, native columnar `schema`/`soa<Schema>`, zero-unwind `res<T,E>`, and inline `@Q8` quantized Reflex Tables.
+3. **When in doubt, stand on Rust's shoulders—then remove the human tax**: Explicit immutability by default, exclusive linear capability slices & columns (`noalias`/`restrict` without lifetime syntax), and **100% compile-time Presburger symbolic bounds proving** (zero runtime bounds checks, zero `unsafe` keyword).
 
 ---
 
-## Live Benchmark: Noesis (`!N2` Native AOT) vs. Safe Rust (`rustc -O3`)
+## Live 7-Domain Benchmark: Noesis `v0.3` (`!N2` Native AOT) vs. Rust (`rustc -O3`)
 
-Reproduce on your machine in one command (both `rustc` and `noesisc` compiled with `-O3` and full native CPU SIMD `-C target-cpu=native` / `-march=native`):
+Reproduce every benchmark on your own hardware (both `rustc` and `noesisc` compiled with `-O3` and `-C target-cpu=native` / `-march=native`):
 
 ```bash
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_vs_rust
+RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_json
+RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_swisstable
+RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_sort
 ```
 
-Measured on Intel Xeon Platinum 8581C (`x86_64`, AVX-512, Clang 18 / `rustc 1.100`), **0 `unsafe` blocks in Noesis**, **22 inner-loop bounds checks statically proven & eliminated at compile time**:
+Measured on Intel Xeon Platinum 8581C (`x86_64`, AVX-512, Clang 18.1.3 vs `rustc 1.100.0`), **0 `unsafe` blocks in Noesis**, **275 inner-loop bounds checks statically proven & eliminated across the 7 benchmark suites**:
 
-| Systems Domain & Workload | Safe Rust (`rustc -O3 -C target-cpu=native`) | Noesis `!N2` Native (`0 unsafe`, `0 bounds-check`) | Speedup vs. Rust | Why Noesis Wins |
+| Systems Domain & Workload | Rust (`rustc -O3 -C target-cpu=native`) | Noesis `!N2` Native (`0 unsafe`, `0 bounds-check`) | Speedup vs. Rust | Key Zero-Unsafe Proof & Mechanism |
 | :--- | :---: | :---: | :---: | :--- |
-| **1. Financial / Telemetry Tick Filter** (`1,048,576` ticks) | `4,575 µs` (AoS iter)<br>`4,353 µs` (SoA loop) | **`467 µs`** | **9.80x** vs AoS<br>**9.32x** vs SoA | `SoA` linear `restrict` slices + associative `reduce_add` unlocking 16-wide AVX-512 `vfmadd` + branchless blend |
-| **2. JSON / Network Byte-Stream Scanner** (`16 MiB` buffer) | `5,703 µs` (`2.94 GB/s`) | **`1,028 µs` (`16.31 GB/s`)** | **5.54x** | Static value-range `[0, 1]` inference auto-strip-mines `u64` reduction into 64-lane `uint8_t` AVX-512BW registers |
-| **3. `@Q8` Vector DB Similarity Rerank** (`4,096 × 256` = 1M weights) | `730 µs` | **`74 µs`** | **9.84x** | Compile-time **2D Affine Bounds Proof** (`r*C + c < R*C <= len`) eliminates 100% of nested-loop bounds checks |
-| **4. Sorted Index Binary Search** (`131,072` queries / `65,536` `u64` keys) | `3,774 µs` (`std::slice::partition_point`*) | **`3,313 µs`** | **1.14x** | 4-way lockstep MLP Shar search (52 SSA regs) proven 0-BC via **Conservation-of-Span** (*beats `libcore`'s handwritten `unsafe`!) |
+| **1. Financial / Telemetry Tick Filter** (`1,048,576` ticks) | `4,575 µs` (AoS iter)<br>`4,353 µs` (SoA loop) | **`467 µs`** | **9.80x** vs AoS<br>**9.32x** vs SoA | `SoA` linear `restrict` slices + associative `reduce_add` unlocking 16-wide AVX-512 `vfmadd` |
+| **2. Raw Delimiter Byte-Stream Scanner** (`16 MiB` buffer) | `5,703 µs` (`2.94 GB/s`) | **`1,028 µs` (`16.31 GB/s`)** | **5.54x** | Value-range `[0, 1]` auto-strip-mining into 64-lane `uint8_t` AVX-512BW accumulators |
+| **3. `@Q8` Vector DB Similarity Rerank** (`4,096 × 256` weights) | `730 µs` | **`74 µs`** | **9.84x** | Compile-time **2D Affine Bounds Proof** (`r*C + c < R*C <= len`) |
+| **4. Sorted Index Binary Search** (`131,072` queries / `65,536` keys) | `3,774 µs` (`std::slice::partition_point`*) | **`3,313 µs`** | **1.14x** | 4-way lockstep MLP Shar search via **Conservation-of-Span** (*beats `libcore` `unsafe`) |
+| **5. Zero-Copy JSON Structural Tape Parser** (`8 MiB`, full escapes) | `10,468 µs` (`0.80 GB/s`)<br>`9,103 µs` (count-only) | **`3,160 µs` (`2.65 GB/s`)**<br>**`2,524 µs` (`3.32 GB/s`)** | **3.31x** (tape)<br>**3.61x** (count) | Branchless quote/escape state machine + lagging-cursor tape proof (`%w <= %i < len`) |
+| **6. Open-Addressing SwissTable Hash Lookup** (`524,288` mixed queries) | `11,855 µs` (`22.61 ns/op`, SipHash)<br>`4,631 µs` (`8.83 ns/op`, Fair FibHash*) | **`3,796 µs` (`7.24 ns/op`)** | **3.12x** vs SipHash<br>**1.22x** vs `hashbrown`* | `guard_pow2` bitmask theorem (`101` BCs eliminated) + SWAR8 ctrl-byte scan + 2-stage prefetch |
+| **7. In-Place Hybrid Quicksort** (`262,144` `u64` — Random / Pipe / Few-Unique) | `4,206 µs` / `4,622 µs` / `968 µs`<br>(`std::slice::sort_unstable`*) | **`3,978 µs` / `4,176 µs` / `884 µs`** | **1.06x – 1.11x** | Zero-heap `arena_alloc` stack + `146` BCs eliminated + 19/60-CAS branchless sorting nets (*beats `libcore` `unsafe`!) |
 
 ---
 

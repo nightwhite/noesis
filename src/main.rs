@@ -26,7 +26,7 @@ impl From<String> for CliError {
 
 fn print_usage() {
     eprintln!(
-        "Noesis (Νόησις) v0.2.0 — Post-Human General Systems Compiler & Runtime\n\
+        "Noesis (Νόησις) v0.3.0 — Post-Human General Systems Compiler & Runtime\n\
          \n\
          USAGE:\n\
          \x20 noesis check <module.noe> [--diag human|json]   Verify types, linear alias & static bounds proofs\n\
