@@ -171,9 +171,14 @@ fn jit_sub_millisecond_compile_latency_across_all_flagship_modules() {
 #[test]
 fn jit_systems_kernels_all_four_kernels_full_parity() {
     let jit = compile_file_jit("examples/sys/systems_kernels.noe");
+    let budget_us = if cfg!(debug_assertions) {
+        20_000
+    } else {
+        2_000
+    };
     assert!(
-        jit.compile_time_us < 2_000,
-        "systems_kernels.noe compile_time_us={} >= 2000",
+        jit.compile_time_us < budget_us,
+        "systems_kernels.noe compile_time_us={} >= {budget_us}",
         jit.compile_time_us
     );
 

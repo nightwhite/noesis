@@ -905,18 +905,19 @@ fn transfer_unary(op: NirUnaryOp, st: ScalarType, a: Interval, tb: Interval) -> 
             tb
         }
         NirUnaryOp::Abs => {
-            let max_abs = a.min.abs().max(a.max.abs());
-            let min_abs = if a.contains(0) {
-                0
-            } else {
-                a.min.abs().min(a.max.abs())
-            };
-            let iv = Interval::new(min_abs, max_abs);
-            if iv.is_within(tb.min, tb.max) {
-                iv
-            } else {
-                tb
+            if let (Some(abs_min), Some(abs_max)) = (a.min.checked_abs(), a.max.checked_abs()) {
+                let max_abs = abs_min.max(abs_max);
+                let min_abs = if a.contains(0) {
+                    0
+                } else {
+                    abs_min.min(abs_max)
+                };
+                let iv = Interval::new(min_abs, max_abs);
+                if iv.is_within(tb.min, tb.max) {
+                    return iv;
+                }
             }
+            tb
         }
         NirUnaryOp::Popcnt => {
             let bits = i128::from(scalar_int_bits(st).unwrap_or(64));

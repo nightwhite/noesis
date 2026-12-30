@@ -27,8 +27,11 @@
 
 ## 核心语言与编译器特性
 
+- **双层原生后端 —— 亚毫秒 `x86_64` JIT 与直出 LLVM 18 IR（零 C 中间层）**：
+  - **Tier-1 原生 `x86_64` JIT (`noesis run --jit`)**：纯 Rust 机器码发射器，**27–79 µs** 将 `NIR` 编译进严格 W^X 保护的可执行内存页，赋能 AI Agent 极速编写-执行-验证闭环。
+  - **Tier-2 直出 LLVM 18 IR 与多目标原生链接器 (`noesis build`)**：跳过 C11 中间层直接从优化后 `NIR` 发射 LLVM 18 不透明指针 IR（`noalias`、`nounwind`、`reassoc contract`、窄通道 SIMD 条带化、`<L x T>` 向量），原生支持 `x86_64`（可执行程序/`.so`/`.a`/`.o`）、`aarch64`、`wasm32-simd128` 与裸机 `no_std`。
 - **编译期形式化安全与边界证明（0 `unsafe`）**：内置 `2N × 2N` 关系型 Octagon/Presburger 求解器，在编译期静态证明切片边界、二维仿射分块、2 的幂次位掩码、跨函数 `requires`/`ensures` 契约、SIMD 向量范围（`idx + Lanes <= len`）以及唯一所有权 `own<T>` 恰好消费一次，零运行时越界检查并输出具体反例见证。
-- **原生列式 `SoA`、扩展数值与可移植 SIMD**：一等 `schema`/`soa_ro`/`soa_mut` 列式数据表、`align(16|32|64)` 缓存行对齐、`i8..i128` / `u8..u128` / `f16` / `bf16` / `f32` / `f64` 完整机器类型、零 UB 位/饱和/高位乘法原语，以及原生降级到 AVX-512 / AVX2 / NEON 的 `vec<T, Lanes>`。
+- **原生列式 `SoA`、扩展数值与可移植 SIMD**：一等 `schema`/`soa_ro`/`soa_mut` 列式数据表、`align(16|32|64)` 缓存行对齐、`i8..i128` / `u8..u128` / `f16` / `bf16` / `f32` / `f64` 完整机器类型、零 UB 位/饱和/高位乘法原语，以及原生降级到 AVX-512 / AVX2 / NEON / WASM SIMD128 的 `vec<T, Lanes>`。
 - **统一 `NIR`、纯 Rust E-Graph 超优化器与无损 `.noeb` v2**：将通用系统模块与紧凑条件反射胶囊统一为显式 CFG/SSA `NIR`，内置纯 Rust BLAKE3-256 语义哈希、无损 `.noeb` v2 二进制编解码、等价饱和 FMA/位掩码/CSE 重写、LICM、Auto-SoA 分析与值域窄 SIMD 条带化规划。
 - **零开销通用前端**：多文件 `use` 模块与 `pub` 可见性/循环依赖检测、编译期单态化泛型与泛型 `SoA`、任意嵌套 `struct` 与 `[T; N]`、多载荷穷尽 `enum`/`match`、`interface`/`impl`、`fn` 指针与显式闭包、运行时 `dyn<Interface>`、`.rodata` 常量表、`cfg(...)` 条件编译，以及零 `unsafe` 的 RFC 3629 UTF-8 `str`。
 - **AI 原生工具链与人类审计透镜**：`noesis mask` GBNF 受限解码与精简规范卡、`noesis check --diag json` 机器反例诊断、自动生成安全 Rust / C FFI 封装，以及 `noesis lens` 形式化安全审计证书。
@@ -70,6 +73,17 @@ cargo test
 cargo run -- check examples/sys/systems_kernels.noe
 cargo run -- check examples/sys/systems_kernels.noe --diag json
 
+# 通过亚毫秒 Tier-1 x86_64 原生 JIT 即刻运行
+cargo run -- run --jit examples/sys/systems_kernels.noe \
+  --fn json_delim_scan --args "[123,34,97,34,58,49,125]"
+
+# 通过直出 LLVM 18 IR（零 C 中间层）交叉编译至多平台产物
+cargo run -- build examples/sys/systems_kernels.noe -o /tmp/libkernels.so \
+  --emit-ll /tmp/kernels.ll --emit-rs /tmp/kernels_ffi.rs --emit-h /tmp/kernels.h
+cargo run -- build examples/sys/systems_kernels.noe --target aarch64 --crate-type obj -o /tmp/kernels_arm64.o
+cargo run -- build examples/sys/systems_kernels.noe --target wasm32 --crate-type obj -o /tmp/kernels_wasm.o
+cargo run -- build examples/sys/systems_kernels.noe --target no_std --crate-type obj -o /tmp/kernels_nostd.o
+
 # 导出大模型受限解码 GBNF 文法或零样本精简规范卡
 cargo run -- mask --format gbnf
 cargo run -- mask --format prompt
@@ -80,12 +94,6 @@ cargo run -- nir examples/sys/systems_kernels.noe --hash
 # 打包无损 .noeb v2 二进制胶囊并输出形式化审计证书
 cargo run -- pack examples/sys/systems_kernels.noe -o /tmp/kernels.noeb
 cargo run -- lens /tmp/kernels.noeb
-
-# 编译为原生动态库 (.so) 并自动生成安全 Rust FFI 封装与 C 头文件
-cargo run -- build examples/sys/systems_kernels.noe \
-  -o /tmp/libkernels.so \
-  --emit-rs /tmp/kernels_ffi.rs \
-  --emit-h  /tmp/kernels.h
 
 # 运行灵巧手转笔条件反射胶囊（227B .noeb v1 / 359B .noeb v2）
 cargo run -- lens examples/dex_pen_spin.noe

@@ -24,8 +24,9 @@ pub use binary::{decode_binary, encode_binary, BinaryError};
 pub use ir::{BinaryOp, Expr, Module, ReflexCell, UnaryOp, Value};
 pub use lens::render_lens_report;
 pub use nir::{
-    blake3_256, decode_noeb_v2, encode_noeb_v2, load_nir_bytes, lower_n1_module, lower_n2_module,
-    lower_source_to_nir, render_nir_lens_report, NirInterp, NirModule, NoebV2Error, NOEB_V2_MAGIC,
+    blake3_256, compile_nir_llvm, decode_noeb_v2, emit_llvm_ir, encode_noeb_v2, load_nir_bytes,
+    lower_n1_module, lower_n2_module, lower_source_to_nir, render_nir_lens_report, CrateType,
+    LlvmBuildOptions, NirInterp, NirModule, NoebV2Error, TargetSpec, TargetTriple, NOEB_V2_MAGIC,
 };
 pub use parser::{emit_noe, emit_topology_only, parse_noe, ParseError};
 pub use vm::{CellTelemetry, ExecTrace, NoesisVm, RegTelemetry, VmError};

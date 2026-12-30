@@ -28,8 +28,11 @@ When **AI Coding Agents** become the primary authors of systems software, those 
 
 ## Key Capabilities
 
+- **Dual Native Backends — Sub-Millisecond JIT & Direct LLVM 18 IR (Zero C Intermediary)**:
+  - **Tier-1 Native `x86_64` JIT (`noesis run --jit`)**: Pure-Rust machine-code emitter compiling `NIR` directly into W^X-protected executable memory in **27–79 µs** for instant AI agent edit-run-verify loops.
+  - **Tier-2 Direct LLVM 18 IR & Multi-Target Linker (`noesis build`)**: Emits LLVM 18 opaque-pointer IR directly from optimized `NIR` (`noalias`, `nounwind`, `reassoc contract`, narrow-lane SIMD strip-mining, `<L x T>` vectors) targeting `x86_64` (`bin`/`.so`/`.a`/`.o`), `aarch64`, `wasm32-simd128`, and freestanding `no_std`.
 - **Formal Memory & Bounds Verification (`0 unsafe`)**: A `2N × 2N` relational Octagon/Presburger solver proves slice bounds, 2D affine indexing, power-of-two bitmasks, cross-function `requires`/`ensures` contracts, SIMD vector ranges (`idx + Lanes <= len`), and exact-once linear `own<T>` ownership at compile time—rejecting memory leaks, double-frees, use-after-move, aliasing, and unproven memory accesses with concrete counterexample witnesses.
-- **Native Columnar `SoA`, Portable SIMD & Extended Numerics**: First-class `schema`/`soa_ro`/`soa_mut` tables, explicit `align(16|32|64)`, `i8..i128` / `u8..u128` / `f16` / `bf16` / `f32` / `f64`, zero-UB bit/saturating/widening intrinsics (`clz`/`ctz`/`bswap`/`bitrev`/`rotl`/`rotr`/`add_sat`/`sub_sat`/`mul_hi`), and portable `vec<T, Lanes>` vectors lowering directly to AVX-512 / AVX2 / NEON.
+- **Native Columnar `SoA`, Portable SIMD & Extended Numerics**: First-class `schema`/`soa_ro`/`soa_mut` tables, explicit `align(16|32|64)`, `i8..i128` / `u8..u128` / `f16` / `bf16` / `f32` / `f64`, zero-UB bit/saturating/widening intrinsics (`clz`/`ctz`/`bswap`/`bitrev`/`rotl`/`rotr`/`add_sat`/`sub_sat`/`mul_hi`), and portable `vec<T, Lanes>` vectors lowering directly to AVX-512 / AVX2 / NEON / WASM SIMD128.
 - **Unified `NIR`, Pure-Rust E-Graph Superoptimizer & `.noeb` v2**: Single canonical typed CFG/SSA IR unifying systems modules and compact reflex capsules, equipped with pure-Rust BLAKE3-256 structural hashing, lossless `.noeb` v2 binary capsules, equality-saturation FMA/bitmask/CSE rewriting, LICM, Auto-SoA analysis, and value-range narrow-lane SIMD strip-mining.
 - **Complete Zero-Overhead Systems Frontend**: Multi-file `use` imports with `pub` visibility & cycle detection, monomorphized generics & generic `SoA`, nested value structs, `[T; N]`, exhaustive `enum`/`match`, `interface`/`impl`, `fn` pointers, explicit-capture closures, runtime `dyn<Interface>`, `.rodata` constant tables, `cfg(...)`, and formally verified RFC 3629 UTF-8 `str`.
 - **AI-Native Toolchain & Human Trust Lens**: Online GBNF grammar & compact LLM spec card (`noesis mask`), machine-repairable JSON diagnostics (`noesis check --diag json`), auto-generated Safe Rust & C FFI wrappers, and formal safety/bounds-elimination audit certificates (`noesis lens`).
@@ -71,6 +74,17 @@ cargo test
 cargo run -- check examples/sys/systems_kernels.noe
 cargo run -- check examples/sys/systems_kernels.noe --diag json
 
+# Execute immediately via the sub-millisecond Tier-1 x86_64 native JIT
+cargo run -- run --jit examples/sys/systems_kernels.noe \
+  --fn json_delim_scan --args "[123,34,97,34,58,49,125]"
+
+# Compile natively via direct LLVM 18 IR (zero C intermediary) across multiple targets
+cargo run -- build examples/sys/systems_kernels.noe -o /tmp/libkernels.so \
+  --emit-ll /tmp/kernels.ll --emit-rs /tmp/kernels_ffi.rs --emit-h /tmp/kernels.h
+cargo run -- build examples/sys/systems_kernels.noe --target aarch64 --crate-type obj -o /tmp/kernels_arm64.o
+cargo run -- build examples/sys/systems_kernels.noe --target wasm32 --crate-type obj -o /tmp/kernels_wasm.o
+cargo run -- build examples/sys/systems_kernels.noe --target no_std --crate-type obj -o /tmp/kernels_nostd.o
+
 # Emit LLM constrained-decoding GBNF grammar or compact specification card
 cargo run -- mask --format gbnf
 cargo run -- mask --format prompt
@@ -81,12 +95,6 @@ cargo run -- nir examples/sys/systems_kernels.noe --hash
 # Pack lossless .noeb v2 capsules & project formal safety audit certificates
 cargo run -- pack examples/sys/systems_kernels.noe -o /tmp/kernels.noeb
 cargo run -- lens /tmp/kernels.noeb
-
-# Compile to native shared library (.so) + auto-generated Safe Rust FFI & C headers
-cargo run -- build examples/sys/systems_kernels.noe \
-  -o /tmp/libkernels.so \
-  --emit-rs /tmp/kernels_ffi.rs \
-  --emit-h  /tmp/kernels.h
 
 # Run the Unitree Dex5-S pen-spinning reflex capsule (227B .noeb v1 / 359B .noeb v2)
 cargo run -- lens examples/dex_pen_spin.noe
@@ -132,18 +140,21 @@ end
 
 ## Architecture & Repository Map
 
-- **`src/nir/` — Unified IR, Binary Codec & Superoptimizer**:
+- **`src/jit/` — Tier-1 Sub-Millisecond Native `x86_64` JIT**:
+  - [`x86_64.rs`](src/jit/x86_64.rs), [`lower.rs`](src/jit/lower.rs), [`abi.rs`](src/jit/abi.rs), [`memory.rs`](src/jit/memory.rs), [`runtime.rs`](src/jit/runtime.rs) — Pure-Rust `x86_64` encoder, System V ABI lowering, strict W^X `mmap`/`mprotect` pages, and dynamic invocation harness.
+- **`src/nir/` — Unified IR, Binary Codec, E-Graph Superoptimizer & Direct LLVM 18 Backend**:
   - [`ir.rs`](src/nir/ir.rs), [`lower_n1.rs`](src/nir/lower_n1.rs), [`lower_n2.rs`](src/nir/lower_n2.rs) — Canonical typed CFG/SSA `NIR` unifying `!N1` and `!N2`.
   - [`hash.rs`](src/nir/hash.rs) & [`codec.rs`](src/nir/codec.rs) — Pure-Rust BLAKE3-256 structural hashing & lossless `.noeb` v2 (`NOE\x02`) codec.
   - [`interp.rs`](src/nir/interp.rs) — Reference `NIR` evaluator.
   - [`opt/`](src/nir/opt/mod.rs) — Pure-Rust E-Graph equality-saturation superoptimizer, value-range narrow-SIMD planner, DCE/LICM, and Auto-SoA analyzer.
+  - [`llvm/`](src/nir/llvm/mod.rs) — Direct `NIR -> LLVM 18 IR` emitter & multi-target native linker (`x86_64`, `aarch64`, `wasm32-simd128`, `no_std`).
 - **`src/sys/frontend/` — General-Purpose Systems Frontend**:
   - [`modules.rs`](src/sys/frontend/modules.rs), [`generics.rs`](src/sys/frontend/generics.rs), [`enums.rs`](src/sys/frontend/enums.rs), [`utf8.rs`](src/sys/frontend/utf8.rs) — Multi-file `use` modules, monomorphized generics & generic SoA, tagged `enum`/`match`, and RFC 3629 UTF-8 `str`.
   - [`structs.rs`](src/sys/frontend/structs.rs), [`closures.rs`](src/sys/frontend/closures.rs), [`cfg_const.rs`](src/sys/frontend/cfg_const.rs) — Nested value structs, `[T; N]`, `interface`/`impl`, `fn` pointers, explicit-capture closures, `dyn<I>`, `.rodata` tables, and `cfg(...)`.
 - **`src/sys/` — Core Compiler, Formal Verifier & AI Toolchain**:
   - [`ast.rs`](src/sys/ast.rs) & [`parser.rs`](src/sys/parser.rs) — Core `!N2` AST & parser (`i8..i128`, `u8..u128`, `f16`/`bf16`/`f32`/`f64`, `ro`/`mut`/`own`/`soa`/`res`/`arena`/`vec<T,L>`, `requires`/`ensures`, `align(N)`).
   - [`prover.rs`](src/sys/prover.rs) & [`octagon.rs`](src/sys/octagon.rs) — `2N × 2N` Octagon/Presburger relational bounds solver, linear capability & `own<T>` ownership checker, cross-function contract verifier, and SIMD bounds prover.
-  - [`codegen.rs`](src/sys/codegen.rs) — Native AOT compiler driver (`-O3 -march=native`), narrow-SIMD strip-miner, portable vector lowering, and Safe Rust / C FFI generator.
+  - [`codegen.rs`](src/sys/codegen.rs) — C11 fallback backend & Safe Rust / C FFI wrapper generator.
   - [`mask.rs`](src/sys/mask.rs), [`diag.rs`](src/sys/diag.rs), [`lens.rs`](src/sys/lens.rs) — GBNF constrained decoding, structured JSON diagnostics, and formal audit certificates.
 - **`src/` — Compact Reflex Capsule Runtime**:
   - [`ir.rs`](src/ir.rs), [`parser.rs`](src/parser.rs), [`binary.rs`](src/binary.rs), [`vm.rs`](src/vm.rs), [`lens.rs`](src/lens.rs) — `!N1` prefix SSA IR, `.noeb` v1 codec, and fuel-metered telemetry VM.
