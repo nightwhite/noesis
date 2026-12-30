@@ -31,11 +31,22 @@ pub mod enums;
 pub mod generics;
 pub mod modules;
 pub mod structs;
+pub mod trusted;
 pub mod utf8;
 
 pub use cfg_const::CfgEnv;
 pub use generics::{mangle_generic_name, TypeConstraint};
 pub use modules::{FsModuleLoader, MemoryModuleLoader, ModuleLoader};
+pub use trusted::{
+    compile_trusted_shared_lib, compile_trusted_shared_lib_named, compute_repr_c_layouts,
+    compute_source_blake3_hex, emit_trusted_c_source, emit_trusted_llvm_ir, enforce_app_iron_law,
+    render_trusted_lens_json, render_trusted_lens_report, scalar_c_abi_size_align,
+    verify_trusted_module, verify_trusted_source, AbiTarget, AsmBlockAudit, ExternImportAudit,
+    MmioAccessAudit, ProofObligation, ReprCFieldLayout, ReprCLayout, TrustedAuditCertificate,
+    TrustedCapability, TrustedError, TrustedErrorKind, TrustedManifestPolicy, TrustedModuleGrant,
+    TrustedNativeArtifacts, TrustedPolicy, TrustedType, VerifiedTrustedModule,
+    ERR_TRUSTED_BOUNDARY,
+};
 pub use utf8::{
     UTF8_ERR_BAD_CONT, UTF8_ERR_INVALID_LEAD, UTF8_ERR_OUT_OF_RANGE, UTF8_ERR_OVERLONG,
     UTF8_ERR_SURROGATE, UTF8_ERR_TRUNCATED,
@@ -68,6 +79,10 @@ pub enum FrontendErrorKind {
     InterfaceViolation,
     FnPtrMismatch,
     ClosureError,
+    TrustedBoundaryViolation,
+    TrustedAbiError,
+    TrustedMmioError,
+    TrustedAsmError,
     SysParseError,
     ProofError,
 }
@@ -168,7 +183,9 @@ pub fn lower_frontend_source_with_loader_and_cfg(
     loader: &dyn ModuleLoader,
     cfg: &CfgEnv,
 ) -> Result<String, FrontendError> {
+    trusted::enforce_app_iron_law(entry_module, src)?;
     let resolved = modules::resolve_modules_with_cfg(entry_module, src, loader, cfg)?;
+    trusted::enforce_app_iron_law(entry_module, &resolved)?;
     let consts_lowered = cfg_const::lower_consts(&resolved)?;
     let monomorphized = generics::monomorphize_source(&consts_lowered)?;
     let closures_lowered = closures::lower_closures_and_interfaces(&monomorphized)?;
