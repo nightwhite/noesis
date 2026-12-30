@@ -19,11 +19,15 @@ pub enum ScalarType {
     I16,
     I32,
     I64,
+    I128,
     U8,
     U16,
     U32,
     U64,
+    U128,
     Usize,
+    F16,
+    BF16,
     F32,
     F64,
     Bool,
@@ -36,11 +40,15 @@ impl ScalarType {
             "i16" => Some(Self::I16),
             "i32" => Some(Self::I32),
             "i64" => Some(Self::I64),
+            "i128" => Some(Self::I128),
             "u8" => Some(Self::U8),
             "u16" => Some(Self::U16),
             "u32" => Some(Self::U32),
             "u64" => Some(Self::U64),
+            "u128" => Some(Self::U128),
             "usize" => Some(Self::Usize),
+            "f16" => Some(Self::F16),
+            "bf16" => Some(Self::BF16),
             "f32" => Some(Self::F32),
             "f64" => Some(Self::F64),
             "bool" => Some(Self::Bool),
@@ -54,11 +62,15 @@ impl ScalarType {
             Self::I16 => "i16",
             Self::I32 => "i32",
             Self::I64 => "i64",
+            Self::I128 => "i128",
             Self::U8 => "u8",
             Self::U16 => "u16",
             Self::U32 => "u32",
             Self::U64 => "u64",
+            Self::U128 => "u128",
             Self::Usize => "usize",
+            Self::F16 => "f16",
+            Self::BF16 => "bf16",
             Self::F32 => "f32",
             Self::F64 => "f64",
             Self::Bool => "bool",
@@ -71,11 +83,15 @@ impl ScalarType {
             Self::I16 => "int16_t",
             Self::I32 => "int32_t",
             Self::I64 => "int64_t",
+            Self::I128 => "__int128",
             Self::U8 => "uint8_t",
             Self::U16 => "uint16_t",
             Self::U32 => "uint32_t",
             Self::U64 => "uint64_t",
+            Self::U128 => "unsigned __int128",
             Self::Usize => "size_t",
+            Self::F16 => "uint16_t",
+            Self::BF16 => "uint16_t",
             Self::F32 => "float",
             Self::F64 => "double",
             Self::Bool => "bool",
@@ -83,14 +99,56 @@ impl ScalarType {
     }
 
     pub fn rust_type(self) -> &'static str {
-        self.name()
+        match self {
+            Self::F16 | Self::BF16 => "u16",
+            _ => self.name(),
+        }
     }
 
     pub fn is_float(self) -> bool {
-        matches!(self, Self::F32 | Self::F64)
+        matches!(self, Self::F16 | Self::BF16 | Self::F32 | Self::F64)
+    }
+
+    pub fn is_soft_float(self) -> bool {
+        matches!(self, Self::F16 | Self::BF16)
     }
 
     pub fn is_integer(self) -> bool {
+        matches!(
+            self,
+            Self::I8
+                | Self::I16
+                | Self::I32
+                | Self::I64
+                | Self::I128
+                | Self::U8
+                | Self::U16
+                | Self::U32
+                | Self::U64
+                | Self::U128
+                | Self::Usize
+        )
+    }
+
+    pub fn is_unsigned(self) -> bool {
+        matches!(
+            self,
+            Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::U128 | Self::Usize
+        )
+    }
+
+    pub fn is_signed_int(self) -> bool {
+        matches!(
+            self,
+            Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::I128
+        )
+    }
+
+    pub fn is_numeric(self) -> bool {
+        self.is_float() || self.is_integer()
+    }
+
+    pub fn is_simd_lane_type(self) -> bool {
         matches!(
             self,
             Self::I8
@@ -101,16 +159,40 @@ impl ScalarType {
                 | Self::U16
                 | Self::U32
                 | Self::U64
-                | Self::Usize
+                | Self::F32
+                | Self::F64
         )
     }
 
-    pub fn is_numeric(self) -> bool {
-        self.is_float() || self.is_integer()
+    /// Returns the signed integer element type matching Clang's vector comparison mask
+    /// semantics for SIMD vectors with element type `self`.
+    pub fn simd_mask_elem(self) -> Option<Self> {
+        match self {
+            Self::I8 | Self::U8 => Some(Self::I8),
+            Self::I16 | Self::U16 => Some(Self::I16),
+            Self::I32 | Self::U32 | Self::F32 => Some(Self::I32),
+            Self::I64 | Self::U64 | Self::F64 => Some(Self::I64),
+            _ => None,
+        }
+    }
+
+    /// Returns the fixed byte width of `self`, or `None` for target-dependent `usize`.
+    pub fn byte_size(self) -> Option<u16> {
+        match self {
+            Self::I8 | Self::U8 | Self::Bool => Some(1),
+            Self::I16 | Self::U16 | Self::F16 | Self::BF16 => Some(2),
+            Self::I32 | Self::U32 | Self::F32 => Some(4),
+            Self::I64 | Self::U64 | Self::F64 => Some(8),
+            Self::I128 | Self::U128 => Some(16),
+            Self::Usize => None,
+        }
     }
 
     pub fn zero_c_literal(self) -> &'static str {
         match self {
+            Self::F16 | Self::BF16 => "((uint16_t)0U)",
+            Self::I128 => "((__int128)0)",
+            Self::U128 => "((unsigned __int128)0)",
             Self::F32 => "0.0f",
             Self::F64 => "0.0",
             Self::Bool => "false",
@@ -120,12 +202,120 @@ impl ScalarType {
 
     pub fn zero_rust_literal(self) -> &'static str {
         match self {
+            Self::F16 | Self::BF16 => "0_u16",
             Self::F32 => "0.0_f32",
             Self::F64 => "0.0_f64",
             Self::Bool => "false",
             _ => "0",
         }
     }
+}
+
+/// Validates an explicit cache-line / SIMD alignment specifier (`align(16|32|64)`).
+pub fn is_valid_align(n: u16) -> bool {
+    matches!(n, 16 | 32 | 64)
+}
+
+/// Validates an explicit portable SIMD lane count (`2, 4, 8, 16, 32, 64`).
+pub fn is_valid_simd_lanes(lanes: u16) -> bool {
+    matches!(lanes, 2 | 4 | 8 | 16 | 32 | 64)
+}
+
+/// Validates a portable SIMD vector specification `vec<elem, lanes>`.
+pub fn is_valid_simd_spec(elem: ScalarType, lanes: u16) -> bool {
+    elem.is_simd_lane_type() && is_valid_simd_lanes(lanes)
+}
+
+/// Converts IEEE-754 `f32` to exact round-to-nearest-even `f16` (binary16) bit pattern.
+pub fn f32_to_f16_bits(f: f32) -> u16 {
+    let u = f.to_bits();
+    let sign = ((u >> 16) & 0x8000) as u16;
+    let exp = (u >> 23) & 0xFF;
+    let frac = u & 0x007F_FFFF;
+    if exp == 0xFF {
+        if frac != 0 {
+            return sign | 0x7E00 | ((frac >> 13) as u16);
+        }
+        return sign | 0x7C00;
+    }
+    let unbiased = (exp as i32) - 127;
+    let mut h_exp = unbiased + 15;
+    if h_exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if h_exp <= 0 {
+        if h_exp < -10 {
+            return sign;
+        }
+        let mant = frac | 0x0080_0000;
+        let shift = (14 - h_exp) as u32;
+        let half_lsb = 1u32 << (shift - 1);
+        let rem_mask = (1u32 << shift) - 1;
+        let rem = mant & rem_mask;
+        let mut res = mant >> shift;
+        if rem > half_lsb || (rem == half_lsb && (res & 1) != 0) {
+            res += 1;
+        }
+        return sign | (res as u16);
+    }
+    let round_bits = frac & 0x1FFF;
+    let mut h_mant = frac >> 13;
+    if round_bits > 0x1000 || (round_bits == 0x1000 && (h_mant & 1) != 0) {
+        h_mant += 1;
+        if h_mant == 0x0400 {
+            h_mant = 0;
+            h_exp += 1;
+            if h_exp >= 31 {
+                return sign | 0x7C00;
+            }
+        }
+    }
+    sign | ((h_exp as u16) << 10) | (h_mant as u16)
+}
+
+/// Converts an IEEE-754 `f16` (binary16) bit pattern to exact `f32`.
+pub fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = u32::from(h & 0x8000) << 16;
+    let exp = u32::from((h >> 10) & 0x1F);
+    let mut frac = u32::from(h & 0x03FF);
+    let u = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut e = 127i32 - 15 + 1;
+            while (frac & 0x0400) == 0 {
+                frac <<= 1;
+                e -= 1;
+            }
+            frac &= 0x03FF;
+            sign | ((e as u32) << 23) | (frac << 13)
+        }
+    } else if exp == 31 {
+        let mut bits = sign | 0x7F80_0000 | (frac << 13);
+        if frac != 0 {
+            bits |= 0x0040_0000;
+        }
+        bits
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
+    };
+    f32::from_bits(u)
+}
+
+/// Converts IEEE-754 `f32` to exact round-to-nearest-even `bf16` (bfloat16) bit pattern.
+pub fn f32_to_bf16_bits(f: f32) -> u16 {
+    let u = f.to_bits();
+    if (u & 0x7F80_0000) == 0x7F80_0000 && (u & 0x007F_FFFF) != 0 {
+        return ((u >> 16) | 0x0040) as u16;
+    }
+    let lsb = (u >> 16) & 1;
+    let rounding_bias = 0x7FFF + lsb;
+    (u.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+/// Converts a `bf16` (bfloat16) bit pattern to exact `f32`.
+pub fn bf16_bits_to_f32(h: u16) -> f32 {
+    f32::from_bits(u32::from(h) << 16)
 }
 
 /// Validates an `!N2` identifier (schema name, field name, or function name).
@@ -145,10 +335,11 @@ pub struct SchemaField {
     pub ty: ScalarType,
 }
 
-/// Top-level columnar data layout schema (`schema Name ... end`).
+/// Top-level columnar data layout schema (`schema [align(N)] Name ... end`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaDef {
     pub name: String,
+    pub align: Option<u16>,
     pub fields: Vec<SchemaField>,
 }
 
@@ -161,6 +352,8 @@ impl SchemaDef {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SysType {
     Scalar(ScalarType),
+    /// Explicit portable fixed-width SIMD vector (`vec<T, Lanes>`), `Lanes in {2, 4, 8, 16, 32, 64}`.
+    Vec(ScalarType, u16),
     /// Immutable linear slice capability (`*const T, len`), guaranteed `noalias` against `MutSlice`.
     RoSlice(ScalarType),
     /// Exclusive mutable linear slice capability (`*mut T, len`), guaranteed `restrict` (`noalias`).
@@ -186,6 +379,15 @@ impl SysType {
         }
         if s == "arena" {
             return Some(Self::Arena);
+        }
+        if let Some(inner) = s.strip_prefix("vec<").and_then(|x| x.strip_suffix('>')) {
+            let (ty_s, lanes_s) = inner.split_once(',')?;
+            let elem = ScalarType::parse(ty_s.trim())?;
+            let lanes: u16 = lanes_s.trim().parse().ok()?;
+            if is_valid_simd_spec(elem, lanes) {
+                return Some(Self::Vec(elem, lanes));
+            }
+            return None;
         }
         if let Some(inner) = s.strip_prefix("ro<").and_then(|x| x.strip_suffix('>')) {
             return ScalarType::parse(inner).map(Self::RoSlice);
@@ -222,6 +424,7 @@ impl SysType {
     pub fn display_name(&self) -> String {
         match self {
             Self::Scalar(s) => s.name().to_string(),
+            Self::Vec(s, lanes) => format!("vec<{}, {lanes}>", s.name()),
             Self::RoSlice(s) => format!("ro<{}>", s.name()),
             Self::MutSlice(s) => format!("mut<{}>", s.name()),
             Self::Own(s) => format!("own<{}>", s.name()),
@@ -230,6 +433,13 @@ impl SysType {
             Self::Res(ok, err) => format!("res<{}, {}>", ok.name(), err.name()),
             Self::Arena => "arena".to_string(),
             Self::Void => "void".to_string(),
+        }
+    }
+
+    pub fn vec_spec(&self) -> Option<(ScalarType, u16)> {
+        match self {
+            Self::Vec(elem, lanes) => Some((*elem, *lanes)),
+            _ => None,
         }
     }
 
@@ -248,7 +458,7 @@ impl SysType {
     }
 
     pub fn is_value_type(&self) -> bool {
-        matches!(self, Self::Scalar(_) | Self::Res(_, _))
+        matches!(self, Self::Scalar(_) | Self::Res(_, _) | Self::Vec(_, _))
     }
 
     pub fn has_len(&self) -> bool {
@@ -264,6 +474,8 @@ impl SysType {
 pub enum Operand {
     Reg(u32),
     IntLit(i128),
+    /// Unsigned integer literal exceeding `i128::MAX` (for full-range `u128` constants).
+    UIntLit(u128),
     FloatLit(f64),
     BoolLit(bool),
 }
@@ -292,6 +504,16 @@ pub enum BinAluOp {
     Shl,
     Shr,
     Atan2,
+    /// Bitwise rotate-left (zero-UB for all shift amounts).
+    Rotl,
+    /// Bitwise rotate-right (zero-UB for all shift amounts).
+    Rotr,
+    /// Saturating integer addition (zero-UB across signed and unsigned widths).
+    AddSat,
+    /// Saturating integer subtraction (zero-UB across signed and unsigned widths).
+    SubSat,
+    /// High half of widening integer multiplication `((2W)a * (2W)b) >> W`.
+    MulHi,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,6 +528,14 @@ pub enum UnaryAluOp {
     Exp,
     Floor,
     Popcnt,
+    /// Count leading zero bits (zero-UB: `clz(0) == bit_width`).
+    Clz,
+    /// Count trailing zero bits (zero-UB: `ctz(0) == bit_width`).
+    Ctz,
+    /// Byte-order swap (`bswap`).
+    Bswap,
+    /// Bit-order reversal (`bitrev`).
+    Bitrev,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,6 +554,74 @@ pub enum ReduceKind {
     Max,
     Min,
     Xor,
+}
+
+/// Elementwise binary SIMD vector operation over `vec<T, Lanes>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SimdBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Min,
+    Max,
+    And,
+    Or,
+    Xor,
+}
+
+impl SimdBinOp {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Add => "v_add",
+            Self::Sub => "v_sub",
+            Self::Mul => "v_mul",
+            Self::Div => "v_div",
+            Self::Min => "v_min",
+            Self::Max => "v_max",
+            Self::And => "v_and",
+            Self::Or => "v_or",
+            Self::Xor => "v_xor",
+        }
+    }
+}
+
+/// Elementwise SIMD comparison producing a same-width signed integer mask vector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SimdCmpOp {
+    Lt,
+    Le,
+    Eq,
+    Gt,
+}
+
+impl SimdCmpOp {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Lt => "v_cmp_lt",
+            Self::Le => "v_cmp_le",
+            Self::Eq => "v_cmp_eq",
+            Self::Gt => "v_cmp_gt",
+        }
+    }
+}
+
+/// Horizontal SIMD vector reduction returning scalar element type `T`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SimdReduceOp {
+    Add,
+    Max,
+    Min,
+}
+
+impl SimdReduceOp {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Add => "v_hadd",
+            Self::Max => "v_hmax",
+            Self::Min => "v_hmin",
+        }
+    }
 }
 
 /// Right-hand side of a pure SSA value binding (`%dst:ty = <Rhs>`).
@@ -357,6 +655,32 @@ pub enum Rhs {
         cell_id: u16,
         row: Operand,
         col: Operand,
+    },
+    /// Broadcast scalar into SIMD vector: `%v:vec<T, L> = v_splat T L <scalar_op>`
+    VSplat {
+        elem_ty: ScalarType,
+        lanes: u16,
+        value: Operand,
+    },
+    /// Proven-in-bounds SIMD vector load: `%v:vec<T, L> = v_load %slice <idx_op>`
+    VLoad { slice_reg: u32, index: Operand },
+    /// Elementwise binary SIMD vector ALU op (`v_add`..`v_xor`)
+    VBinOp(SimdBinOp, Operand, Operand),
+    /// Elementwise SIMD fused multiply-add: `v_fma %a %b %c` (`a * b + c`)
+    VFma(Operand, Operand, Operand),
+    /// Elementwise SIMD comparison: `v_cmp_{lt,le,eq,gt} %a %b` -> mask vector
+    VCmp(SimdCmpOp, Operand, Operand),
+    /// Lane-wise masked SIMD select: `v_select %mask %a %b`
+    VSelect(Operand, Operand, Operand),
+    /// Horizontal SIMD reduction (`v_hadd`, `v_hmax`, `v_hmin`) -> scalar `T`
+    VReduce(SimdReduceOp, Operand),
+    /// Compile-time-checked SIMD lane extraction: `v_extract %v <lane_u16>` -> scalar `T`
+    VExtract { vec: Operand, lane: u16 },
+    /// Compile-time-checked two-vector shuffle: `v_shuffle %a %b <i0,i1,...>` -> `vec<T, L>`
+    VShuffle {
+        lhs: Operand,
+        rhs: Operand,
+        indices: Vec<u16>,
     },
     /// Construct successful `res<T, E>` value: `%r:res<T, E> = ok <val_op>`
     Ok(Operand),
@@ -468,19 +792,21 @@ pub enum Stmt {
     /// returning safe zero/void if violated, and grants the prover `pow2(x)` and `1 <= x`.
     GuardPow2 { op: Operand },
     /// Linear bump allocation from an `arena` capability region:
-    /// `arena_alloc %dst:mut<T> %arena <count_op>`
+    /// `arena_alloc [align(N)] %dst:mut<T> %arena <count_op>`
     ArenaAlloc {
         dst_reg: u32,
         elem_ty: ScalarType,
         arena_reg: u32,
         count: Operand,
+        align: Option<u16>,
     },
     /// Linear heap allocation of a zeroed move-only buffer:
-    /// `own_alloc %dst:own<T> <count_op>`
+    /// `own_alloc [align(N)] %dst:own<T> <count_op>`
     OwnAlloc {
         dst_reg: u32,
         elem_ty: ScalarType,
         count: Operand,
+        align: Option<u16>,
     },
     /// Non-aliasing read-only slice borrow of a live `own<T>`:
     /// `own_ro %slice:ro<T> %owner`
@@ -542,7 +868,7 @@ pub enum Stmt {
     },
     /// Side-effecting call to a `void`-returning internal function: `call <fn_name> [args...]`
     CallVoid { callee: String, args: Vec<Operand> },
-    /// SSA immutable value binding `%reg:ValueType = <Rhs>` (`Scalar`, `Res`, or `Own` from `call`)
+    /// SSA immutable value binding `%reg:ValueType = <Rhs>` (`Scalar`, `Vec`, `Res`, or `Own` from `call`)
     Let { reg: u32, ty: SysType, rhs: Rhs },
     /// Explicit mutable stack binding `var %reg:ValueType = <init_op>` (Rust `let mut` equivalent;
     /// zero heap allocation, promoted to SSA phi registers by LLVM mem2reg).
@@ -555,6 +881,12 @@ pub enum Stmt {
     Set { reg: u32, value: Operand },
     /// Proven-in-bounds mutable slice store `st %mut_slice <idx_op> <val_op>`
     Store {
+        slice_reg: u32,
+        index: Operand,
+        value: Operand,
+    },
+    /// Proven-in-bounds SIMD vector store `v_store %mut_slice <idx_op> %vec`
+    VStore {
         slice_reg: u32,
         index: Operand,
         value: Operand,

@@ -7,9 +7,9 @@
 use crate::base85;
 use crate::ir::ReflexCell;
 use crate::sys::ast::{
-    is_valid_ident, BinAluOp, CmpOp, ContractClause, ContractCmp, ContractExpr, Function, Operand,
-    Param, ReduceKind, Rhs, ScalarType, SchemaDef, SchemaField, Stmt, SysModule, SysType,
-    UnaryAluOp,
+    is_valid_align, is_valid_ident, is_valid_simd_spec, BinAluOp, CmpOp, ContractClause,
+    ContractCmp, ContractExpr, Function, Operand, Param, ReduceKind, Rhs, ScalarType, SchemaDef,
+    SchemaField, SimdBinOp, SimdCmpOp, SimdReduceOp, Stmt, SysModule, SysType, UnaryAluOp,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,8 +30,81 @@ impl std::fmt::Display for SysParseError {
 
 impl std::error::Error for SysParseError {}
 
+fn parse_align_spec(line_no: usize, tok: &str) -> Result<u16, SysParseError> {
+    let Some(inner) = tok.strip_prefix("align(").and_then(|s| s.strip_suffix(')')) else {
+        return Err(SysParseError {
+            line: line_no,
+            message: format!(
+                "invalid alignment specifier `{tok}` (expected `align(16)`, `align(32)`, or `align(64)`)"
+            ),
+        });
+    };
+    let n: u16 = inner.trim().parse().map_err(|_| SysParseError {
+        line: line_no,
+        message: format!(
+            "invalid alignment `{tok}` (expected power-of-2 alignment `align(16)`, `align(32)`, or `align(64)`)"
+        ),
+    })?;
+    if !is_valid_align(n) {
+        return Err(SysParseError {
+            line: line_no,
+            message: format!(
+                "unsupported alignment `align({n})` (supported cache-line/SIMD alignments: `align(16)`, `align(32)`, `align(64)`)"
+            ),
+        });
+    }
+    Ok(n)
+}
+
+fn parse_sys_type_checked(
+    line_no: usize,
+    ty_part: &str,
+    ctx: &str,
+) -> Result<SysType, SysParseError> {
+    if let Some(ty) = SysType::parse(ty_part) {
+        return Ok(ty);
+    }
+    if let Some(inner) = ty_part
+        .strip_prefix("vec<")
+        .and_then(|x| x.strip_suffix('>'))
+    {
+        if let Some((elem_s, lanes_s)) = inner.split_once(',') {
+            let elem = ScalarType::parse(elem_s.trim()).ok_or_else(|| SysParseError {
+                line: line_no,
+                message: format!(
+                    "invalid SIMD element type `{}` in `{ty_part}` ({ctx})",
+                    elem_s.trim()
+                ),
+            })?;
+            let lanes: u16 = lanes_s.trim().parse().map_err(|_| SysParseError {
+                line: line_no,
+                message: format!(
+                    "invalid SIMD lane count `{}` in `{ty_part}` (allowed lanes: 2, 4, 8, 16, 32, 64)",
+                    lanes_s.trim()
+                ),
+            })?;
+            if !is_valid_simd_spec(elem, lanes) {
+                return Err(SysParseError {
+                    line: line_no,
+                    message: format!(
+                        "unsupported SIMD vector type `{ty_part}` (allowed element types: f32/f64/i8..i64/u8..u64; allowed lane counts: 2, 4, 8, 16, 32, 64)"
+                    ),
+                });
+            }
+        }
+        return Err(SysParseError {
+            line: line_no,
+            message: format!("malformed SIMD vector type `{ty_part}` (expected `vec<T, Lanes>`)"),
+        });
+    }
+    Err(SysParseError {
+        line: line_no,
+        message: format!("unknown {ctx} type `{ty_part}`"),
+    })
+}
+
 /// Splits an `!N2` source line on ASCII whitespace while keeping bracketed generic type
-/// expressions (such as `res<u64, u32>`, `soa_ro<Tick>`, `ro<f32>`) as single tokens.
+/// expressions (such as `res<u64, u32>`, `vec<f32, 8>`, `soa_ro<Tick>`, `ro<f32>`) as single tokens.
 /// Standalone comparison operators like `<=` in `guard <= %a %b` remain separate tokens.
 fn tokenize_line(line: &str) -> Vec<&str> {
     let bytes = line.as_bytes();
@@ -143,14 +216,18 @@ fn parse_schema(
     existing: &[SchemaDef],
 ) -> Result<SchemaDef, SysParseError> {
     let (line_no, ref toks) = lines[*pos];
-    if toks.len() != 2 {
+    let (align, name) = if toks.len() == 2 {
+        (None, toks[1].to_string())
+    } else if toks.len() == 3 {
+        let a = parse_align_spec(line_no, toks[1])?;
+        (Some(a), toks[2].to_string())
+    } else {
         return Err(SysParseError {
             line: line_no,
-            message: "syntax: `schema <Name>` followed by `<field>:<ScalarType>` lines and `end`"
+            message: "syntax: `schema [align(16|32|64)] <Name>` followed by `<field>:<ScalarType>` lines and `end`"
                 .to_string(),
         });
-    }
-    let name = toks[1].to_string();
+    };
     if !is_valid_ident(&name)
         || ScalarType::parse(&name).is_some()
         || matches!(name.as_str(), "void" | "arena" | "end" | "fn" | "schema")
@@ -185,7 +262,11 @@ fn parse_schema(
                     message: format!("schema `{name}` must declare at least one field"),
                 });
             }
-            return Ok(SchemaDef { name, fields });
+            return Ok(SchemaDef {
+                name,
+                align,
+                fields,
+            });
         }
         if f_toks.len() != 1 {
             return Err(SysParseError {
@@ -535,20 +616,26 @@ fn parse_block<'a>(
                 });
             }
             "own_alloc" => {
-                // `own_alloc %dst:own<T> <count_op>`
-                if toks.len() != 3 {
+                // `own_alloc [align(16|32|64)] %dst:own<T> <count_op>`
+                let (align, target_tok, count_tok) = if toks.len() == 3 {
+                    (None, toks[1], toks[2])
+                } else if toks.len() == 4 {
+                    (Some(parse_align_spec(line_no, toks[1])?), toks[2], toks[3])
+                } else {
                     return Err(SysParseError {
                         line: line_no,
-                        message: "syntax: `own_alloc %dst:own<T> <count_operand>`".to_string(),
+                        message:
+                            "syntax: `own_alloc [align(16|32|64)] %dst:own<T> <count_operand>`"
+                                .to_string(),
                     });
-                }
-                let (reg_part, ty_part) = toks[1].split_once(':').ok_or_else(|| SysParseError {
-                    line: line_no,
-                    message: format!(
-                        "`own_alloc` target `{}` must declare `%<id>:own<T>`",
-                        toks[1]
-                    ),
-                })?;
+                };
+                let (reg_part, ty_part) =
+                    target_tok.split_once(':').ok_or_else(|| SysParseError {
+                        line: line_no,
+                        message: format!(
+                            "`own_alloc` target `{target_tok}` must declare `%<id>:own<T>`"
+                        ),
+                    })?;
                 let dst_reg = parse_reg_id(line_no, reg_part)?;
                 let elem_ty = match SysType::parse(ty_part) {
                     Some(SysType::Own(t)) => t,
@@ -561,11 +648,12 @@ fn parse_block<'a>(
                         });
                     }
                 };
-                let count = parse_operand(line_no, toks[2])?;
+                let count = parse_operand(line_no, count_tok)?;
                 stmts.push(Stmt::OwnAlloc {
                     dst_reg,
                     elem_ty,
                     count,
+                    align,
                 });
                 *pos += 1;
             }
@@ -716,21 +804,30 @@ fn parse_block<'a>(
                 *pos += 1;
             }
             "arena_alloc" => {
-                // `arena_alloc %dst:mut<T> %arena <count_op>`
-                if toks.len() != 4 {
+                // `arena_alloc [align(16|32|64)] %dst:mut<T> %arena <count_op>`
+                let (align, target_tok, arena_tok, count_tok) = if toks.len() == 4 {
+                    (None, toks[1], toks[2], toks[3])
+                } else if toks.len() == 5 {
+                    (
+                        Some(parse_align_spec(line_no, toks[1])?),
+                        toks[2],
+                        toks[3],
+                        toks[4],
+                    )
+                } else {
                     return Err(SysParseError {
                         line: line_no,
-                        message: "syntax: `arena_alloc %dst:mut<T> %arena <count_operand>`"
+                        message: "syntax: `arena_alloc [align(16|32|64)] %dst:mut<T> %arena <count_operand>`"
                             .to_string(),
                     });
-                }
-                let (reg_part, ty_part) = toks[1].split_once(':').ok_or_else(|| SysParseError {
-                    line: line_no,
-                    message: format!(
-                        "`arena_alloc` target `{}` must declare `%<id>:mut<T>`",
-                        toks[1]
-                    ),
-                })?;
+                };
+                let (reg_part, ty_part) =
+                    target_tok.split_once(':').ok_or_else(|| SysParseError {
+                        line: line_no,
+                        message: format!(
+                            "`arena_alloc` target `{target_tok}` must declare `%<id>:mut<T>`"
+                        ),
+                    })?;
                 let dst_reg = parse_reg_id(line_no, reg_part)?;
                 let elem_ty = match SysType::parse(ty_part) {
                     Some(SysType::MutSlice(t)) => t,
@@ -743,13 +840,14 @@ fn parse_block<'a>(
                         });
                     }
                 };
-                let arena_reg = parse_reg_id(line_no, toks[2])?;
-                let count = parse_operand(line_no, toks[3])?;
+                let arena_reg = parse_reg_id(line_no, arena_tok)?;
+                let count = parse_operand(line_no, count_tok)?;
                 stmts.push(Stmt::ArenaAlloc {
                     dst_reg,
                     elem_ty,
                     arena_reg,
                     count,
+                    align,
                 });
                 *pos += 1;
             }
@@ -896,6 +994,24 @@ fn parse_block<'a>(
                 });
                 *pos += 1;
             }
+            "v_store" => {
+                // `v_store %mut_slice <idx> %vec`
+                if toks.len() != 4 {
+                    return Err(SysParseError {
+                        line: line_no,
+                        message: "syntax: `v_store %mut_slice <index> %vec`".to_string(),
+                    });
+                }
+                let slice_reg = parse_reg_id(line_no, toks[1])?;
+                let index = parse_operand(line_no, toks[2])?;
+                let value = parse_operand(line_no, toks[3])?;
+                stmts.push(Stmt::VStore {
+                    slice_reg,
+                    index,
+                    value,
+                });
+                *pos += 1;
+            }
             "prefetch" => {
                 // `prefetch %slice <idx>`
                 if toks.len() != 3 {
@@ -922,12 +1038,13 @@ fn parse_block<'a>(
                     message: format!("`var` target `{}` must declare `%<id>:<type>`", toks[1]),
                 })?;
                 let reg = parse_reg_id(line_no, reg_part)?;
-                let ty = SysType::parse(ty_part)
-                    .filter(SysType::is_value_type)
-                    .ok_or_else(|| SysParseError {
+                let ty = parse_sys_type_checked(line_no, ty_part, "value")?;
+                if !ty.is_value_type() {
+                    return Err(SysParseError {
                         line: line_no,
-                        message: format!("unknown value type `{ty_part}` in `var`"),
-                    })?;
+                        message: format!("non-value type `{ty_part}` not valid in `var`"),
+                    });
+                }
                 let init = parse_operand(line_no, toks[3])?;
                 stmts.push(Stmt::Var { reg, ty, init });
                 *pos += 1;
@@ -1062,12 +1179,13 @@ fn parse_block<'a>(
                     ),
                 })?;
                 let reg = parse_reg_id(line_no, reg_part)?;
-                let ty = SysType::parse(ty_part)
-                    .filter(|t| t.is_value_type() || matches!(t, SysType::Own(_)))
-                    .ok_or_else(|| SysParseError {
+                let ty = parse_sys_type_checked(line_no, ty_part, "value")?;
+                if !(ty.is_value_type() || matches!(ty, SysType::Own(_))) {
+                    return Err(SysParseError {
                         line: line_no,
                         message: format!("unknown value type `{ty_part}` in SSA binding"),
-                    })?;
+                    });
+                }
                 if toks.len() < 3 || toks[1] != "=" {
                     return Err(SysParseError {
                         line: line_no,
@@ -1158,6 +1276,7 @@ fn contains_side_effects(stmts: &[Stmt]) -> bool {
         Stmt::Requires(_)
         | Stmt::Ensures(_)
         | Stmt::Store { .. }
+        | Stmt::VStore { .. }
         | Stmt::Return(_)
         | Stmt::GuardLe { .. }
         | Stmt::GuardPow2 { .. }
@@ -1204,7 +1323,7 @@ fn parse_reduce_body(
     if contains_side_effects(&body) {
         return Err(SysParseError {
             line: open_line,
-            message: "associative `reduce_*` body must be side-effect-free (`st`, `ret`, `guard`, `guard_pow2`, `arena_alloc`, `split_mut`, `col_mut`, `try_ret`, `break_loop`, `continue_loop` forbidden)"
+            message: "associative `reduce_*` body must be side-effect-free (`st`, `v_store`, `ret`, `guard`, `guard_pow2`, `arena_alloc`, `split_mut`, `col_mut`, `try_ret`, `break_loop`, `continue_loop` forbidden)"
                 .to_string(),
         });
     }
@@ -1242,6 +1361,11 @@ fn parse_rhs(line_no: usize, toks: &[&str]) -> Result<Rhs, SysParseError> {
         "shl" => Some(BinAluOp::Shl),
         "shr" => Some(BinAluOp::Shr),
         "atan2" => Some(BinAluOp::Atan2),
+        "rotl" => Some(BinAluOp::Rotl),
+        "rotr" => Some(BinAluOp::Rotr),
+        "add_sat" => Some(BinAluOp::AddSat),
+        "sub_sat" => Some(BinAluOp::SubSat),
+        "mul_hi" => Some(BinAluOp::MulHi),
         _ => None,
     } {
         check_arity(2)?;
@@ -1263,6 +1387,10 @@ fn parse_rhs(line_no: usize, toks: &[&str]) -> Result<Rhs, SysParseError> {
         "exp" => Some(UnaryAluOp::Exp),
         "floor" => Some(UnaryAluOp::Floor),
         "popcnt" => Some(UnaryAluOp::Popcnt),
+        "clz" => Some(UnaryAluOp::Clz),
+        "ctz" => Some(UnaryAluOp::Ctz),
+        "bswap" => Some(UnaryAluOp::Bswap),
+        "bitrev" => Some(UnaryAluOp::Bitrev),
         _ => None,
     } {
         check_arity(1)?;
@@ -1284,6 +1412,51 @@ fn parse_rhs(line_no: usize, toks: &[&str]) -> Result<Rhs, SysParseError> {
             parse_operand(line_no, toks[1])?,
             parse_operand(line_no, toks[2])?,
         ));
+    }
+
+    if let Some(vbin) = match op {
+        "v_add" => Some(SimdBinOp::Add),
+        "v_sub" => Some(SimdBinOp::Sub),
+        "v_mul" => Some(SimdBinOp::Mul),
+        "v_div" => Some(SimdBinOp::Div),
+        "v_min" => Some(SimdBinOp::Min),
+        "v_max" => Some(SimdBinOp::Max),
+        "v_and" => Some(SimdBinOp::And),
+        "v_or" => Some(SimdBinOp::Or),
+        "v_xor" => Some(SimdBinOp::Xor),
+        _ => None,
+    } {
+        check_arity(2)?;
+        return Ok(Rhs::VBinOp(
+            vbin,
+            parse_operand(line_no, toks[1])?,
+            parse_operand(line_no, toks[2])?,
+        ));
+    }
+
+    if let Some(vcmp) = match op {
+        "v_cmp_lt" => Some(SimdCmpOp::Lt),
+        "v_cmp_le" => Some(SimdCmpOp::Le),
+        "v_cmp_eq" => Some(SimdCmpOp::Eq),
+        "v_cmp_gt" => Some(SimdCmpOp::Gt),
+        _ => None,
+    } {
+        check_arity(2)?;
+        return Ok(Rhs::VCmp(
+            vcmp,
+            parse_operand(line_no, toks[1])?,
+            parse_operand(line_no, toks[2])?,
+        ));
+    }
+
+    if let Some(vred) = match op {
+        "v_hadd" => Some(SimdReduceOp::Add),
+        "v_hmax" => Some(SimdReduceOp::Max),
+        "v_hmin" => Some(SimdReduceOp::Min),
+        _ => None,
+    } {
+        check_arity(1)?;
+        return Ok(Rhs::VReduce(vred, parse_operand(line_no, toks[1])?));
     }
 
     match op {
@@ -1340,6 +1513,105 @@ fn parse_rhs(line_no: usize, toks: &[&str]) -> Result<Rhs, SysParseError> {
                 slice_reg: parse_reg_id(line_no, toks[1])?,
                 index: parse_operand(line_no, toks[2])?,
             })
+        }
+        "v_splat" => {
+            check_arity(3)?;
+            let elem_ty = ScalarType::parse(toks[1]).ok_or_else(|| SysParseError {
+                line: line_no,
+                message: format!("unknown `v_splat` scalar type `{}`", toks[1]),
+            })?;
+            let lanes: u16 = toks[2].parse().map_err(|_| SysParseError {
+                line: line_no,
+                message: format!(
+                    "invalid `v_splat` lane count `{}` (allowed: 2, 4, 8, 16, 32, 64)",
+                    toks[2]
+                ),
+            })?;
+            if !is_valid_simd_spec(elem_ty, lanes) {
+                return Err(SysParseError {
+                    line: line_no,
+                    message: format!(
+                        "unsupported `v_splat` vector spec `vec<{}, {lanes}>` (allowed element types: f32/f64/i8..i64/u8..u64; allowed lanes: 2, 4, 8, 16, 32, 64)",
+                        elem_ty.name()
+                    ),
+                });
+            }
+            Ok(Rhs::VSplat {
+                elem_ty,
+                lanes,
+                value: parse_operand(line_no, toks[3])?,
+            })
+        }
+        "v_load" => {
+            check_arity(2)?;
+            Ok(Rhs::VLoad {
+                slice_reg: parse_reg_id(line_no, toks[1])?,
+                index: parse_operand(line_no, toks[2])?,
+            })
+        }
+        "v_fma" => {
+            check_arity(3)?;
+            Ok(Rhs::VFma(
+                parse_operand(line_no, toks[1])?,
+                parse_operand(line_no, toks[2])?,
+                parse_operand(line_no, toks[3])?,
+            ))
+        }
+        "v_select" => {
+            check_arity(3)?;
+            Ok(Rhs::VSelect(
+                parse_operand(line_no, toks[1])?,
+                parse_operand(line_no, toks[2])?,
+                parse_operand(line_no, toks[3])?,
+            ))
+        }
+        "v_extract" => {
+            check_arity(2)?;
+            let vec = parse_operand(line_no, toks[1])?;
+            let lane: u16 = toks[2].parse().map_err(|_| SysParseError {
+                line: line_no,
+                message: format!(
+                    "invalid `v_extract` lane index `{}` (expected non-negative u16 constant)",
+                    toks[2]
+                ),
+            })?;
+            Ok(Rhs::VExtract { vec, lane })
+        }
+        "v_shuffle" => {
+            if toks.len() < 4 {
+                return Err(SysParseError {
+                    line: line_no,
+                    message: "syntax: `v_shuffle %a %b <i0,i1,...>`".to_string(),
+                });
+            }
+            let lhs = parse_operand(line_no, toks[1])?;
+            let rhs = parse_operand(line_no, toks[2])?;
+            let raw_mask = toks[3..].join("");
+            let mask_str = raw_mask
+                .strip_prefix('<')
+                .and_then(|s| s.strip_suffix('>'))
+                .or_else(|| raw_mask.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+                .unwrap_or(&raw_mask);
+            if mask_str.is_empty() || !mask_str.contains(',') {
+                return Err(SysParseError {
+                    line: line_no,
+                    message: format!(
+                        "invalid `v_shuffle` lane mask `{raw_mask}` (expected comma-separated lane indices `i0,i1,...`)"
+                    ),
+                });
+            }
+            let mut indices = Vec::new();
+            for part in mask_str.split(',') {
+                let p = part.trim();
+                let idx: u16 = p.parse().map_err(|_| SysParseError {
+                    line: line_no,
+                    message: format!(
+                        "invalid `v_shuffle` lane index `{p}` in `{raw_mask}` (expected non-negative u16)"
+                    ),
+                })?;
+                indices.push(idx);
+            }
+            Ok(Rhs::VShuffle { lhs, rhs, indices })
         }
         "q8_ld" => {
             check_arity(3)?;
@@ -1420,15 +1692,23 @@ fn parse_operand(line_no: usize, tok: &str) -> Result<Operand, SysParseError> {
         return Ok(Operand::BoolLit(false));
     }
     if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
-        let v = i128::from_str_radix(hex, 16).map_err(|_| SysParseError {
+        if let Ok(v) = i128::from_str_radix(hex, 16) {
+            return Ok(Operand::IntLit(v));
+        }
+        let uv = u128::from_str_radix(hex, 16).map_err(|_| SysParseError {
             line: line_no,
             message: format!("invalid hex literal `{tok}`"),
         })?;
-        return Ok(Operand::IntLit(v));
+        return Ok(Operand::UIntLit(uv));
     }
     if !tok.contains('.') && !tok.contains('e') && !tok.contains('E') {
         if let Ok(iv) = tok.parse::<i128>() {
             return Ok(Operand::IntLit(iv));
+        }
+        if !tok.starts_with('-') {
+            if let Ok(uv) = tok.parse::<u128>() {
+                return Ok(Operand::UIntLit(uv));
+            }
         }
     }
     if let Ok(fv) = tok.parse::<f64>() {

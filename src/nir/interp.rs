@@ -480,16 +480,26 @@ fn eval_operand(
                 let d = f64::from(v);
                 RtVal::F64(if total_arith { sanitize_f64(d) } else { d })
             }
+            NirConst::F16(bits) => {
+                let d = f64::from(crate::sys::ast::f16_bits_to_f32(bits));
+                RtVal::F64(if total_arith { sanitize_f64(d) } else { d })
+            }
+            NirConst::BF16(bits) => {
+                let d = f64::from(crate::sys::ast::bf16_bits_to_f32(bits));
+                RtVal::F64(if total_arith { sanitize_f64(d) } else { d })
+            }
             NirConst::Usize(v) => RtVal::Usize(v),
             NirConst::Bool(b) => RtVal::Bool(b),
             NirConst::I8(v) => RtVal::F64(f64::from(v)),
             NirConst::I16(v) => RtVal::F64(f64::from(v)),
             NirConst::I32(v) => RtVal::F64(f64::from(v)),
             NirConst::I64(v) => RtVal::F64(v as f64),
+            NirConst::I128(v) => RtVal::F64(v as f64),
             NirConst::U8(v) => RtVal::Usize(u64::from(v)),
             NirConst::U16(v) => RtVal::Usize(u64::from(v)),
             NirConst::U32(v) => RtVal::Usize(u64::from(v)),
             NirConst::U64(v) => RtVal::Usize(v),
+            NirConst::U128(v) => RtVal::Usize(v as u64),
         }),
     }
 }
@@ -517,7 +527,14 @@ fn eval_unary(op: NirUnaryOp, val: RtVal, total_arith: bool) -> Result<RtVal, Ni
                 }
             }
             NirUnaryOp::Floor => x.floor(),
-            NirUnaryOp::ArgMax | NirUnaryOp::Sum | NirUnaryOp::Not | NirUnaryOp::Popcnt => x,
+            NirUnaryOp::ArgMax
+            | NirUnaryOp::Sum
+            | NirUnaryOp::Not
+            | NirUnaryOp::Popcnt
+            | NirUnaryOp::Clz
+            | NirUnaryOp::Ctz
+            | NirUnaryOp::Bswap
+            | NirUnaryOp::Bitrev => x,
         };
         if total_arith {
             sanitize_f64(raw)
@@ -546,6 +563,10 @@ fn eval_unary(op: NirUnaryOp, val: RtVal, total_arith: bool) -> Result<RtVal, Ni
         (NirUnaryOp::Sum, _) => Err(NirInterpError("sum expects Vec operand".to_string())),
         (NirUnaryOp::Not, RtVal::Bool(b)) => Ok(RtVal::Bool(!b)),
         (NirUnaryOp::Popcnt, RtVal::Usize(u)) => Ok(RtVal::Usize(u64::from(u.count_ones()))),
+        (NirUnaryOp::Clz, RtVal::Usize(u)) => Ok(RtVal::Usize(u64::from(u.leading_zeros()))),
+        (NirUnaryOp::Ctz, RtVal::Usize(u)) => Ok(RtVal::Usize(u64::from(u.trailing_zeros()))),
+        (NirUnaryOp::Bswap, RtVal::Usize(u)) => Ok(RtVal::Usize(u.swap_bytes())),
+        (NirUnaryOp::Bitrev, RtVal::Usize(u)) => Ok(RtVal::Usize(u.reverse_bits())),
         (_, RtVal::F64(x)) => Ok(RtVal::F64(apply_f64(x))),
         (_, RtVal::Vec(xs)) => Ok(RtVal::Vec(xs.into_iter().map(apply_f64).collect())),
         _ => Err(NirInterpError(format!(
@@ -588,6 +609,11 @@ fn eval_binary(
             NirBinOp::Xor => a ^ b,
             NirBinOp::Shl => a.wrapping_shl(*b as u32),
             NirBinOp::Shr => a.wrapping_shr(*b as u32),
+            NirBinOp::Rotl => a.rotate_left(*b as u32),
+            NirBinOp::Rotr => a.rotate_right(*b as u32),
+            NirBinOp::AddSat => a.saturating_add(*b),
+            NirBinOp::SubSat => a.saturating_sub(*b),
+            NirBinOp::MulHi => ((u128::from(*a) * u128::from(*b)) >> 64) as u64,
             _ => {
                 return Err(NirInterpError(format!(
                     "unsupported usize binary op `{}`",
@@ -688,6 +714,11 @@ fn eval_binary(
             | NirBinOp::Xor
             | NirBinOp::Shl
             | NirBinOp::Shr
+            | NirBinOp::Rotl
+            | NirBinOp::Rotr
+            | NirBinOp::AddSat
+            | NirBinOp::SubSat
+            | NirBinOp::MulHi
             | NirBinOp::Dot
             | NirBinOp::VecIndex => 0.0,
         };

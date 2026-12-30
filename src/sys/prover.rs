@@ -19,8 +19,9 @@ use std::collections::{HashMap, HashSet};
 use self::octagon::{CounterexampleWitness, OctTerm, OctVar, OctagonDomain};
 use crate::ir::ReflexCell;
 use crate::sys::ast::{
-    is_valid_ident, BinAluOp, CmpOp, ContractClause, ContractCmp, ContractExpr, Function, Operand,
-    Param, ReduceKind, Rhs, ScalarType, SchemaDef, Stmt, SysModule, SysType, UnaryAluOp,
+    is_valid_align, is_valid_ident, is_valid_simd_spec, BinAluOp, CmpOp, ContractClause,
+    ContractCmp, ContractExpr, Function, Operand, Param, ReduceKind, Rhs, ScalarType, SchemaDef,
+    SimdBinOp, Stmt, SysModule, SysType, UnaryAluOp,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +203,17 @@ pub fn verify_sys_module(module: &SysModule) -> Result<ProofCertificate, ProofEr
                 message: format!("duplicate schema definition `{}`", s.name),
             });
         }
+        if let Some(a) = s.align {
+            if !is_valid_align(a) {
+                return Err(ProofError {
+                    func: format!("schema {}", s.name),
+                    message: format!(
+                        "unsupported alignment `align({a})` on schema `{}` (supported: 16, 32, 64)",
+                        s.name
+                    ),
+                });
+            }
+        }
         if s.fields.is_empty() {
             return Err(ProofError {
                 func: format!("schema {}", s.name),
@@ -255,6 +267,16 @@ pub fn verify_sys_module(module: &SysModule) -> Result<ProofCertificate, ProofEr
                         });
                     }
                 }
+                SysType::Vec(_, _) => {
+                    return Err(ProofError {
+                        func: f.name.clone(),
+                        message: format!(
+                            "parameter `%{}` has SIMD vector type `{}` (SIMD `vec<T, L>` is a local register type; pass `ro<T>`/`mut<T>` slices across function boundaries)",
+                            p.reg,
+                            p.ty.display_name()
+                        ),
+                    });
+                }
                 SysType::Void => {
                     return Err(ProofError {
                         func: f.name.clone(),
@@ -271,7 +293,7 @@ pub fn verify_sys_module(module: &SysModule) -> Result<ProofCertificate, ProofEr
             return Err(ProofError {
                 func: f.name.clone(),
                 message: format!(
-                    "returning slice/soa/arena type `{}` is forbidden (mutate caller `mut<T>`, `soa_mut<S>`, or `arena`, or return `own<T>` instead)",
+                    "returning slice/soa/arena/vec type `{}` is forbidden (mutate caller `mut<T>`, `soa_mut<S>`, or `arena`, or return a scalar/`res`/`own<T>` instead)",
                     f.ret_type.display_name()
                 ),
             });
@@ -392,6 +414,10 @@ struct ProofFacts {
     subs: HashMap<u32, PairFact>,
     /// Maps `%half_reg -> %diff_reg` when `%half = %diff >> k` (`k >= 1`) or `%diff / c` (`c >= 2`).
     halves: HashMap<u32, u32>,
+    /// Maps `%q -> (num, d)` when `%q = div num d` (`d >= 1`) or `%q = shr num s` (`d = 1 << s`).
+    div_consts: HashMap<u32, (Atom, u64)>,
+    /// Maps `%p -> (base, s)` when `%p = shl base k` (`s = 1 << k`).
+    shl_consts: HashMap<u32, (Atom, u64)>,
     /// Atoms proven to be power-of-two (`x >= 1 && (x & (x - 1)) == 0`).
     pow2_atoms: HashSet<Atom>,
     /// Maps `%dst -> (base, k)` when `%dst = add base k` (`k >= 0`, including `const` copies with `k == 0`).
@@ -411,6 +437,8 @@ impl Default for ProofFacts {
             adds: HashMap::new(),
             subs: HashMap::new(),
             halves: HashMap::new(),
+            div_consts: HashMap::new(),
+            shl_consts: HashMap::new(),
             pow2_atoms: HashSet::new(),
             direct_add_const: HashMap::new(),
             unguarded_add_const: HashSet::new(),
@@ -632,6 +660,10 @@ impl ProofFacts {
         self.adds.retain(|&k, f| k != r && !f.mentions_reg(r));
         self.subs.retain(|&k, f| k != r && !f.mentions_reg(r));
         self.halves.retain(|&k, v| k != r && *v != r);
+        self.div_consts
+            .retain(|&k, (num, _)| k != r && !num.mentions_reg(r));
+        self.shl_consts
+            .retain(|&k, (base, _)| k != r && !base.mentions_reg(r));
         self.pow2_atoms.retain(|a| !a.mentions_reg(r));
         self.direct_add_const
             .retain(|&k, (base, _)| k != r && !base.mentions_reg(r));
@@ -730,6 +762,86 @@ impl ProofFacts {
         false
     }
 
+    /// Extracts `(k, stride)` when `reg` was computed via `mul(k, stride)` or `shl(k, log2(stride))`.
+    fn extract_strided_mul(&self, reg: u32) -> Option<(Atom, u64)> {
+        if let Some(&mul_f) = self.muls.get(&reg) {
+            match (mul_f.lhs, mul_f.rhs) {
+                (k, Atom::Const(stride)) | (Atom::Const(stride), k) if stride >= 1 => {
+                    return Some((k, stride));
+                }
+                _ => {}
+            }
+        }
+        if let Some(&(k, stride)) = self.shl_consts.get(&reg) {
+            if stride >= 1 {
+                return Some((k, stride));
+            }
+        }
+        None
+    }
+
+    /// Proves `start + offset <= target` with full overflow defense (`usize` non-wraparound)
+    /// for SIMD vector loads/stores (`v_load` / `v_store`).
+    fn prove_add_le(&self, start: Atom, offset: u64, target: Atom) -> bool {
+        if offset == 0 {
+            return self.prove_le(start, target);
+        }
+        let neg_off = -i128::from(offset);
+        if self
+            .oct
+            .prove_le_term(start.to_oct_term(), target.to_oct_term(), neg_off)
+        {
+            return true;
+        }
+
+        // Check `start == base + c` -> `base + (c + offset) <= target` (overflow-free!)
+        for (base, c) in self.decompose_add_const(start) {
+            if c >= 1 {
+                if let Some(tot) = c.checked_add(offset) {
+                    if self.oct.prove_le_term(
+                        base.to_oct_term(),
+                        target.to_oct_term(),
+                        -i128::from(tot),
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Quotient-stride proof for vectorized loops:
+        // `%q = div %num D` (or `shr`), `%k < %q`, `idx = %k * S [+ extra_c]`, `extra_c + offset <= S <= D`,
+        // and `%num <= target`  ==>  `idx + offset <= (k + 1) * S <= q * D <= num <= target` (0 overflow!)
+        for (base, extra_c) in self.decompose_add_const(start) {
+            if let Atom::Reg(base_r) = base {
+                if let Some((k, stride)) = self.extract_strided_mul(base_r) {
+                    if extra_c
+                        .checked_add(offset)
+                        .is_some_and(|need| need <= stride)
+                    {
+                        for (&q_reg, &(num, divisor)) in &self.div_consts {
+                            if divisor >= stride
+                                && self.prove_lt(k, Atom::Reg(q_reg))
+                                && self.prove_le(num, target)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // General 2D/strided affine proof: `start + offset <= target` <=> `start + (offset - 1) < target`
+        if let Atom::Reg(idx_reg) = start {
+            if self.prove_affine_index_offset_lt(idx_reg, i128::from(offset - 1), target) {
+                return true;
+            }
+        }
+
+        false
+    }
+
     /// Extracts an affine linear combination `terms, offset` from an SSA register if possible
     /// (for constant-coefficient `a * i + b * j + c < upper` queries).
     fn extract_const_affine(&self, a: Atom, depth: usize) -> Option<(Vec<(i128, OctVar)>, i128)> {
@@ -777,6 +889,25 @@ impl ProofFacts {
                         _ => {}
                     }
                 }
+                if let Some(&(other, k)) = self.shl_consts.get(&r) {
+                    if let Some((mut terms, off)) = self.extract_const_affine(other, depth - 1) {
+                        let ki = i128::from(k);
+                        let mut ok = true;
+                        for (c, _) in &mut terms {
+                            if let Some(nc) = c.checked_mul(ki) {
+                                *c = nc;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            if let Some(noff) = off.checked_mul(ki) {
+                                return Some((terms, noff));
+                            }
+                        }
+                    }
+                }
                 Some((vec![(1, OctVar::Reg(r))], 0))
             }
         }
@@ -785,6 +916,12 @@ impl ProofFacts {
     /// Discharges 2D matrix indexing (`i * cols + j < len`), strided tiles with constant
     /// offsets (`i * cols + j + c < len`), and general affine combinations (`a*i + b*j + c < len`).
     fn prove_affine_index_lt(&self, idx_reg: u32, upper: Atom) -> bool {
+        self.prove_affine_index_offset_lt(idx_reg, 0, upper)
+    }
+
+    /// Generalization of [`Self::prove_affine_index_lt`] proving `idx_reg + extra_offset < upper`
+    /// (used both for scalar `ld`/`st` with `extra_offset = 0` and SIMD `v_load`/`v_store` with `L - 1`).
+    fn prove_affine_index_offset_lt(&self, idx_reg: u32, extra_offset: i128, upper: Atom) -> bool {
         let upper_t = upper.to_oct_term();
 
         // Case 1: `idx = mul(row, stride)` directly (col == 0)
@@ -793,13 +930,13 @@ impl ProofFacts {
                 mul_f.lhs.to_oct_term(),
                 mul_f.rhs.to_oct_term(),
                 OctTerm::Const(0),
-                0,
+                extra_offset,
                 upper_t,
             ) || self.oct.prove_bilinear_2d_lt(
                 mul_f.rhs.to_oct_term(),
                 mul_f.lhs.to_oct_term(),
                 OctTerm::Const(0),
-                0,
+                extra_offset,
                 upper_t,
             ) {
                 return true;
@@ -808,39 +945,40 @@ impl ProofFacts {
 
         // Case 2: `idx = add(lhs, rhs)` where one side is `mul(row, stride)`
         if let Some(&add_f) = self.adds.get(&idx_reg) {
-            if self.prove_affine_2d(add_f.lhs, add_f.rhs, 0, upper_t)
-                || self.prove_affine_2d(add_f.rhs, add_f.lhs, 0, upper_t)
+            if self.prove_affine_2d(add_f.lhs, add_f.rhs, extra_offset, upper_t)
+                || self.prove_affine_2d(add_f.rhs, add_f.lhs, extra_offset, upper_t)
             {
                 return true;
             }
             // Also check `idx = add(base_2d, Const(c))` where `base_2d = row * stride + col`
             for (base_a, c_a) in [(add_f.lhs, add_f.rhs), (add_f.rhs, add_f.lhs)] {
                 if let (Atom::Reg(base_r), Atom::Const(c)) = (base_a, c_a) {
-                    if let Some(&inner_add) = self.adds.get(&base_r) {
-                        if self.prove_affine_2d(
-                            inner_add.lhs,
-                            inner_add.rhs,
-                            i128::from(c),
-                            upper_t,
-                        ) || self.prove_affine_2d(
-                            inner_add.rhs,
-                            inner_add.lhs,
-                            i128::from(c),
-                            upper_t,
-                        ) {
-                            return true;
+                    if let Some(tot_off) = i128::from(c).checked_add(extra_offset) {
+                        if let Some(&inner_add) = self.adds.get(&base_r) {
+                            if self.prove_affine_2d(inner_add.lhs, inner_add.rhs, tot_off, upper_t)
+                                || self.prove_affine_2d(
+                                    inner_add.rhs,
+                                    inner_add.lhs,
+                                    tot_off,
+                                    upper_t,
+                                )
+                            {
+                                return true;
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Case 3: General constant-coefficient affine expression `a*i + b*j + c < upper`
+        // Case 3: General constant-coefficient affine expression `a*i + b*j + c + extra_offset < upper`
         if let Some((terms, offset)) = self.extract_const_affine(Atom::Reg(idx_reg), 4) {
-            if (terms.len() >= 2 || terms.iter().any(|&(c, _)| c != 1) || offset != 0)
-                && self.oct.prove_affine_lt(&terms, offset, upper_t)
-            {
-                return true;
+            if let Some(tot_off) = offset.checked_add(extra_offset) {
+                if (terms.len() >= 2 || terms.iter().any(|&(c, _)| c != 1) || tot_off != 0)
+                    && self.oct.prove_affine_lt(&terms, tot_off, upper_t)
+                {
+                    return true;
+                }
             }
         }
 
@@ -887,6 +1025,18 @@ impl ProofFacts {
         let goal = format!("{} <= {}", a.to_oct_term(), b.to_oct_term());
         self.oct
             .counterexample_le_term(a.to_oct_term(), b.to_oct_term(), 0, goal)
+    }
+
+    /// Extracts a concrete counterexample witness violating `a + offset <= b` (if satisfiable).
+    fn counterexample_add_le(
+        &self,
+        a: Atom,
+        offset: u64,
+        b: Atom,
+    ) -> Option<CounterexampleWitness> {
+        let goal = format!("{} + {offset} <= {}", a.to_oct_term(), b.to_oct_term());
+        self.oct
+            .counterexample_le_term(a.to_oct_term(), b.to_oct_term(), -i128::from(offset), goal)
     }
 
     /// Divide-and-Conquer Midpoint Theorem:
@@ -1401,22 +1551,38 @@ fn collect_used_regs_in_operand(op: &Operand, out: &mut HashSet<u32>) {
 
 fn collect_used_regs_in_rhs(rhs: &Rhs, out: &mut HashSet<u32>) {
     match rhs {
-        Rhs::Const(a) | Rhs::UnaryOp(_, a) | Rhs::Cast(_, a) | Rhs::Ok(a) | Rhs::Err(a) => {
+        Rhs::Const(a)
+        | Rhs::UnaryOp(_, a)
+        | Rhs::Cast(_, a)
+        | Rhs::Ok(a)
+        | Rhs::Err(a)
+        | Rhs::VSplat { value: a, .. }
+        | Rhs::VReduce(_, a)
+        | Rhs::VExtract { vec: a, .. } => {
             collect_used_regs_in_operand(a, out);
         }
         Rhs::Len(r) | Rhs::IsOk(r) | Rhs::UnwrapOk(r) | Rhs::UnwrapErr(r) => {
             out.insert(*r);
         }
-        Rhs::MulChecked(a, b) | Rhs::BinOp(_, a, b) | Rhs::Cmp(_, a, b) => {
+        Rhs::MulChecked(a, b)
+        | Rhs::BinOp(_, a, b)
+        | Rhs::Cmp(_, a, b)
+        | Rhs::VBinOp(_, a, b)
+        | Rhs::VCmp(_, a, b)
+        | Rhs::VShuffle { lhs: a, rhs: b, .. } => {
             collect_used_regs_in_operand(a, out);
             collect_used_regs_in_operand(b, out);
         }
-        Rhs::Fma(a, b, c) | Rhs::Clamp(a, b, c) | Rhs::Select(a, b, c) => {
+        Rhs::Fma(a, b, c)
+        | Rhs::Clamp(a, b, c)
+        | Rhs::Select(a, b, c)
+        | Rhs::VFma(a, b, c)
+        | Rhs::VSelect(a, b, c) => {
             collect_used_regs_in_operand(a, out);
             collect_used_regs_in_operand(b, out);
             collect_used_regs_in_operand(c, out);
         }
-        Rhs::Load { slice_reg, index } => {
+        Rhs::Load { slice_reg, index } | Rhs::VLoad { slice_reg, index } => {
             out.insert(*slice_reg);
             collect_used_regs_in_operand(index, out);
         }
@@ -1487,6 +1653,11 @@ fn collect_used_regs_in_stmts(stmts: &[Stmt], out: &mut HashSet<u32>) {
             Stmt::Var { init, .. } => collect_used_regs_in_operand(init, out),
             Stmt::Set { value, .. } => collect_used_regs_in_operand(value, out),
             Stmt::Store {
+                slice_reg,
+                index,
+                value,
+            }
+            | Stmt::VStore {
                 slice_reg,
                 index,
                 value,
@@ -2047,23 +2218,30 @@ impl<'a> FnVerifier<'a> {
                             exp.name()
                         )));
                     }
-                    if matches!(
-                        exp,
-                        ScalarType::U8
-                            | ScalarType::U16
-                            | ScalarType::U32
-                            | ScalarType::U64
-                            | ScalarType::Usize
-                    ) && *v < 0
-                    {
+                    if exp.is_unsigned() && *v < 0 {
                         return Err(self.err(format!(
                             "negative literal `{v}` invalid for unsigned type `{}`",
                             exp.name()
                         )));
                     }
                     Ok(exp)
+                } else if *v > i128::from(u64::MAX) || *v < i128::from(i64::MIN) {
+                    Ok(ScalarType::I128)
                 } else {
                     Ok(ScalarType::I64)
+                }
+            }
+            Operand::UIntLit(v) => {
+                if let Some(exp) = expected {
+                    if exp != ScalarType::U128 {
+                        return Err(self.err(format!(
+                            "u128 literal `{v}` exceeds range of `{}`",
+                            exp.name()
+                        )));
+                    }
+                    Ok(ScalarType::U128)
+                } else {
+                    Ok(ScalarType::U128)
                 }
             }
             Operand::FloatLit(_) => {
@@ -2082,10 +2260,52 @@ impl<'a> FnVerifier<'a> {
         }
     }
 
+    fn operand_vec_type(&self, op: &Operand) -> Result<(ScalarType, u16), ProofError> {
+        let r = op
+            .as_reg()
+            .ok_or_else(|| self.err("expected SIMD `vec<T, L>` register operand"))?;
+        let actual = self
+            .reg_types
+            .get(&r)
+            .ok_or_else(|| self.err(format!("use of undefined SSA register `%{r}`")))?;
+        match actual {
+            SysType::Vec(elem, lanes) => {
+                if !is_valid_simd_spec(*elem, *lanes) {
+                    return Err(self.err(format!(
+                        "invalid SIMD vector type `{}` on `%{r}`",
+                        actual.display_name()
+                    )));
+                }
+                Ok((*elem, *lanes))
+            }
+            other => Err(self.err(format!(
+                "register `%{r}` has type `{}`, expected SIMD `vec<T, L>`",
+                other.display_name()
+            ))),
+        }
+    }
+
     fn operand_value_type(&self, op: &Operand, expected: &SysType) -> Result<(), ProofError> {
         match expected {
             SysType::Scalar(s) => {
                 self.operand_scalar_type(op, Some(*s))?;
+                Ok(())
+            }
+            SysType::Vec(elem, lanes) => {
+                if !is_valid_simd_spec(*elem, *lanes) {
+                    return Err(self.err(format!(
+                        "unsupported SIMD vector type `{}` (allowed lanes: 2, 4, 8, 16, 32, 64)",
+                        expected.display_name()
+                    )));
+                }
+                let (actual_elem, actual_lanes) = self.operand_vec_type(op)?;
+                if actual_elem != *elem || actual_lanes != *lanes {
+                    return Err(self.err(format!(
+                        "SIMD operand has type `vec<{}, {actual_lanes}>`, expected `{}`",
+                        actual_elem.name(),
+                        expected.display_name()
+                    )));
+                }
                 Ok(())
             }
             SysType::Res(ok_ty, err_ty) => {
@@ -2110,7 +2330,7 @@ impl<'a> FnVerifier<'a> {
                 Ok(())
             }
             other => Err(self.err(format!(
-                "expected scalar or `res<T, E>` value type, got `{}`",
+                "expected scalar, `vec<T, L>`, or `res<T, E>` value type, got `{}`",
                 other.display_name()
             ))),
         }
@@ -2120,7 +2340,9 @@ impl<'a> FnVerifier<'a> {
         self.operand_scalar_type(op, Some(ScalarType::Usize))?;
         match op {
             Operand::Reg(r) => Ok(Atom::Reg(*r)),
-            Operand::IntLit(v) if *v >= 0 => Ok(Atom::Const(*v as u64)),
+            Operand::IntLit(v) if *v >= 0 && *v <= i128::from(u64::MAX) => {
+                Ok(Atom::Const(*v as u64))
+            }
             _ => Err(self.err("invalid `usize` bound operand")),
         }
     }
@@ -2199,8 +2421,16 @@ impl<'a> FnVerifier<'a> {
                     elem_ty,
                     arena_reg,
                     count,
+                    align,
                 } => {
                     self.check_early_exit_safety("arena_alloc", facts)?;
+                    if let Some(a) = align {
+                        if !is_valid_align(*a) {
+                            return Err(self.err(format!(
+                                "unsupported alignment `align({a})` in `arena_alloc` (supported: 16, 32, 64)"
+                            )));
+                        }
+                    }
                     if self.ever_defined_regs.contains(dst_reg) {
                         return Err(self.err(format!(
                             "SSA single-assignment violation: `%{dst_reg}` assigned more than once"
@@ -2229,11 +2459,19 @@ impl<'a> FnVerifier<'a> {
                     dst_reg,
                     elem_ty,
                     count,
+                    align,
                 } => {
                     if self.in_reduce {
                         return Err(
                             self.err("`own_alloc` is forbidden inside associative `reduce_*` body")
                         );
+                    }
+                    if let Some(a) = align {
+                        if !is_valid_align(*a) {
+                            return Err(self.err(format!(
+                                "unsupported alignment `align({a})` in `own_alloc` (supported: 16, 32, 64)"
+                            )));
+                        }
                     }
                     if self.ever_defined_regs.contains(dst_reg) {
                         return Err(self.err(format!(
@@ -2849,6 +3087,64 @@ impl<'a> FnVerifier<'a> {
                         let witness = facts.counterexample_lt(idx_atom, Atom::SliceLen(*slice_reg));
                         return Err(self.err(format!(
                             "UNPROVEN BOUNDS on `st %{slice_reg} {:?}`: compiler could not prove `index < len(%{slice_reg})`{} (hint: clamp bound with `min`, `guard <=`, or `for_range`)",
+                            index,
+                            format_witness_suffix(witness)
+                        )));
+                    }
+                    self.summary.proven_stores += 1;
+                }
+                Stmt::VStore {
+                    slice_reg,
+                    index,
+                    value,
+                } => {
+                    if self.in_reduce {
+                        return Err(
+                            self.err("`v_store` is forbidden inside associative `reduce_*` body")
+                        );
+                    }
+                    self.check_slice_live(*slice_reg)?;
+                    let slice_ty = self
+                        .reg_types
+                        .get(slice_reg)
+                        .ok_or_else(|| self.err(format!("undefined slice `%{slice_reg}`")))?;
+                    let elem_ty = match slice_ty {
+                        SysType::MutSlice(t) => *t,
+                        SysType::RoSlice(_) => {
+                            return Err(self.err(format!(
+                                "cannot mutate read-only slice `%{slice_reg}` (`{}`) via `v_store`",
+                                slice_ty.display_name()
+                            )));
+                        }
+                        _ => {
+                            return Err(self.err(format!(
+                                "`v_store` target `%{slice_reg}` is not a `mut<T>` slice"
+                            )));
+                        }
+                    };
+                    let idx_atom = self.operand_to_usize_atom(index)?;
+                    let (vec_elem, lanes) = self.operand_vec_type(value)?;
+                    if vec_elem != elem_ty {
+                        return Err(self.err(format!(
+                            "`v_store` type mismatch: slice `%{slice_reg}` has element type `{}`, cannot store `vec<{}, {lanes}>`",
+                            elem_ty.name(),
+                            vec_elem.name()
+                        )));
+                    }
+                    if !self.dry_run
+                        && !facts.prove_add_le(
+                            idx_atom,
+                            u64::from(lanes),
+                            Atom::SliceLen(*slice_reg),
+                        )
+                    {
+                        let witness = facts.counterexample_add_le(
+                            idx_atom,
+                            u64::from(lanes),
+                            Atom::SliceLen(*slice_reg),
+                        );
+                        return Err(self.err(format!(
+                            "UNPROVEN BOUNDS on `v_store %{slice_reg} {:?}`: compiler could not prove `index + {lanes} <= len(%{slice_reg})`{} (hint: loop over `div len {lanes}` with `mul %k {lanes}`, or guard `idx + {lanes} <= len`)",
                             index,
                             format_witness_suffix(witness)
                         )));
@@ -3719,7 +4015,7 @@ impl<'a> FnVerifier<'a> {
                     }
                     arena_regs.push(r);
                 }
-                SysType::Void => unreachable!(),
+                SysType::Vec(_, _) | SysType::Void => unreachable!(),
             }
         }
 
@@ -3834,6 +4130,15 @@ impl<'a> FnVerifier<'a> {
         facts: &mut ProofFacts,
         remaining: &[Stmt],
     ) -> Result<(), ProofError> {
+        if let SysType::Vec(elem, lanes) = *dst_sys_ty {
+            if !is_valid_simd_spec(elem, lanes) {
+                return Err(self.err(format!(
+                    "unsupported SIMD vector type `vec<{}, {lanes}>` (allowed element types: f32/f64/i8..i64/u8..u64; allowed lanes: 2, 4, 8, 16, 32, 64)",
+                    elem.name()
+                )));
+            }
+        }
+
         match rhs {
             Rhs::Const(op) => {
                 self.operand_value_type(op, dst_sys_ty)?;
@@ -3842,6 +4147,206 @@ impl<'a> FnVerifier<'a> {
                     facts.add_eq(Atom::Reg(dst_reg), a);
                     if let Atom::Reg(sr) = a {
                         facts.direct_add_const.insert(dst_reg, (Atom::Reg(sr), 0));
+                    }
+                }
+                return Ok(());
+            }
+            Rhs::VSplat {
+                elem_ty,
+                lanes,
+                value,
+            } => {
+                if !is_valid_simd_spec(*elem_ty, *lanes) {
+                    return Err(self.err(format!(
+                        "unsupported `v_splat` vector spec `vec<{}, {lanes}>` (allowed lanes: 2, 4, 8, 16, 32, 64)",
+                        elem_ty.name()
+                    )));
+                }
+                let expected = SysType::Vec(*elem_ty, *lanes);
+                if *dst_sys_ty != expected {
+                    return Err(self.err(format!(
+                        "`v_splat {} {lanes}` produces `{}`, cannot bind to `{}`",
+                        elem_ty.name(),
+                        expected.display_name(),
+                        dst_sys_ty.display_name()
+                    )));
+                }
+                self.operand_scalar_type(value, Some(*elem_ty))?;
+                return Ok(());
+            }
+            Rhs::VLoad { slice_reg, index } => {
+                let Some((dst_elem, lanes)) = dst_sys_ty.vec_spec() else {
+                    return Err(self.err(format!(
+                        "`v_load` target must have SIMD type `vec<T, L>`, got `{}`",
+                        dst_sys_ty.display_name()
+                    )));
+                };
+                self.check_slice_live(*slice_reg)?;
+                let sty = self
+                    .reg_types
+                    .get(slice_reg)
+                    .ok_or_else(|| self.err(format!("undefined slice `%{slice_reg}`")))?;
+                let elem_ty = sty.slice_elem().ok_or_else(|| {
+                    self.err(format!("`v_load` source `%{slice_reg}` is not a slice"))
+                })?;
+                if elem_ty != dst_elem {
+                    return Err(self.err(format!(
+                        "`v_load %{slice_reg}` has slice element type `{}`, cannot load `vec<{}, {lanes}>`",
+                        elem_ty.name(),
+                        dst_elem.name()
+                    )));
+                }
+                let idx_atom = self.operand_to_usize_atom(index)?;
+                if !self.dry_run
+                    && !facts.prove_add_le(idx_atom, u64::from(lanes), Atom::SliceLen(*slice_reg))
+                {
+                    let witness = facts.counterexample_add_le(
+                        idx_atom,
+                        u64::from(lanes),
+                        Atom::SliceLen(*slice_reg),
+                    );
+                    return Err(self.err(format!(
+                        "UNPROVEN BOUNDS on `v_load %{slice_reg} {:?}`: compiler could not prove `index + {lanes} <= len(%{slice_reg})`{} (hint: loop over `div len {lanes}` with `mul %k {lanes}`, or guard `idx + {lanes} <= len`)",
+                        index,
+                        format_witness_suffix(witness)
+                    )));
+                }
+                self.summary.proven_loads += 1;
+                return Ok(());
+            }
+            Rhs::VBinOp(op, a, b) => {
+                let Some((elem, lanes)) = dst_sys_ty.vec_spec() else {
+                    return Err(self.err(format!(
+                        "`{}` target must have SIMD type `vec<T, L>`, got `{}`",
+                        op.name(),
+                        dst_sys_ty.display_name()
+                    )));
+                };
+                if matches!(op, SimdBinOp::And | SimdBinOp::Or | SimdBinOp::Xor)
+                    && !elem.is_integer()
+                {
+                    return Err(self.err(format!(
+                        "bitwise SIMD op `{}` requires integer vector lanes, got `vec<{}, {lanes}>`",
+                        op.name(),
+                        elem.name()
+                    )));
+                }
+                self.operand_value_type(a, dst_sys_ty)?;
+                self.operand_value_type(b, dst_sys_ty)?;
+                return Ok(());
+            }
+            Rhs::VFma(a, b, c) => {
+                let Some((elem, lanes)) = dst_sys_ty.vec_spec() else {
+                    return Err(self.err(format!(
+                        "`v_fma` target must have SIMD type `vec<f32|f64, L>`, got `{}`",
+                        dst_sys_ty.display_name()
+                    )));
+                };
+                if !elem.is_float() {
+                    return Err(self.err(format!(
+                        "`v_fma` requires floating-point vector (`f32` or `f64`), got `vec<{}, {lanes}>`",
+                        elem.name()
+                    )));
+                }
+                self.operand_value_type(a, dst_sys_ty)?;
+                self.operand_value_type(b, dst_sys_ty)?;
+                self.operand_value_type(c, dst_sys_ty)?;
+                return Ok(());
+            }
+            Rhs::VCmp(op, a, b) => {
+                let (elem, lanes) = self.operand_vec_type(a)?;
+                self.operand_value_type(b, &SysType::Vec(elem, lanes))?;
+                let mask_elem = elem.simd_mask_elem().ok_or_else(|| {
+                    self.err(format!(
+                        "`{}` unsupported for vector element type `{}`",
+                        op.name(),
+                        elem.name()
+                    ))
+                })?;
+                let expected = SysType::Vec(mask_elem, lanes);
+                if *dst_sys_ty != expected {
+                    return Err(self.err(format!(
+                        "`{}` on `vec<{}, {lanes}>` produces mask `{}`, cannot bind to `{}`",
+                        op.name(),
+                        elem.name(),
+                        expected.display_name(),
+                        dst_sys_ty.display_name()
+                    )));
+                }
+                return Ok(());
+            }
+            Rhs::VSelect(mask, a, b) => {
+                let Some((elem, lanes)) = dst_sys_ty.vec_spec() else {
+                    return Err(self.err(format!(
+                        "`v_select` target must have SIMD type `vec<T, L>`, got `{}`",
+                        dst_sys_ty.display_name()
+                    )));
+                };
+                let mask_elem = elem.simd_mask_elem().ok_or_else(|| {
+                    self.err(format!(
+                        "`v_select` unsupported for vector element type `{}`",
+                        elem.name()
+                    ))
+                })?;
+                self.operand_value_type(mask, &SysType::Vec(mask_elem, lanes))?;
+                self.operand_value_type(a, dst_sys_ty)?;
+                self.operand_value_type(b, dst_sys_ty)?;
+                return Ok(());
+            }
+            Rhs::VReduce(op, vec_op) => {
+                let (elem, lanes) = self.operand_vec_type(vec_op)?;
+                if *dst_sys_ty != SysType::Scalar(elem) {
+                    return Err(self.err(format!(
+                        "`{}` on `vec<{}, {lanes}>` yields scalar `{}`, cannot bind to `{}`",
+                        op.name(),
+                        elem.name(),
+                        elem.name(),
+                        dst_sys_ty.display_name()
+                    )));
+                }
+                return Ok(());
+            }
+            Rhs::VExtract { vec, lane } => {
+                let (elem, lanes) = self.operand_vec_type(vec)?;
+                if *lane >= lanes {
+                    return Err(self.err(format!(
+                        "out-of-range `v_extract` lane index {lane} for `vec<{}, {lanes}>` (must be < {lanes})",
+                        elem.name()
+                    )));
+                }
+                if *dst_sys_ty != SysType::Scalar(elem) {
+                    return Err(self.err(format!(
+                        "`v_extract` on `vec<{}, {lanes}>` yields `{}`, cannot bind to `{}`",
+                        elem.name(),
+                        elem.name(),
+                        dst_sys_ty.display_name()
+                    )));
+                }
+                return Ok(());
+            }
+            Rhs::VShuffle { lhs, rhs, indices } => {
+                let Some((dst_elem, dst_lanes)) = dst_sys_ty.vec_spec() else {
+                    return Err(self.err(format!(
+                        "`v_shuffle` target must have SIMD type `vec<T, L>`, got `{}`",
+                        dst_sys_ty.display_name()
+                    )));
+                };
+                self.operand_value_type(lhs, dst_sys_ty)?;
+                self.operand_value_type(rhs, dst_sys_ty)?;
+                if indices.len() != usize::from(dst_lanes) {
+                    return Err(self.err(format!(
+                        "`v_shuffle` lane count mismatch: got {} indices for `vec<{}, {dst_lanes}>`",
+                        indices.len(),
+                        dst_elem.name()
+                    )));
+                }
+                let max_idx = dst_lanes * 2;
+                for &idx in indices {
+                    if idx >= max_idx {
+                        return Err(self.err(format!(
+                            "out-of-range `v_shuffle` lane index {idx} for `vec<{}, {dst_lanes}>` (must be < {max_idx})",
+                            dst_elem.name()
+                        )));
                     }
                 }
                 return Ok(());
@@ -3957,6 +4462,15 @@ impl<'a> FnVerifier<'a> {
 
         match rhs {
             Rhs::Const(_)
+            | Rhs::VSplat { .. }
+            | Rhs::VLoad { .. }
+            | Rhs::VBinOp(_, _, _)
+            | Rhs::VFma(_, _, _)
+            | Rhs::VCmp(_, _, _)
+            | Rhs::VSelect(_, _, _)
+            | Rhs::VReduce(_, _)
+            | Rhs::VExtract { .. }
+            | Rhs::VShuffle { .. }
             | Rhs::Ok(_)
             | Rhs::Err(_)
             | Rhs::IsOk(_)
@@ -4008,14 +4522,23 @@ impl<'a> FnVerifier<'a> {
                                 .err(format!("bitwise op incompatible with `{}`", dst_ty.name())));
                         }
                     }
-                    BinAluOp::Shl | BinAluOp::Shr => {
+                    BinAluOp::Shl
+                    | BinAluOp::Shr
+                    | BinAluOp::Rotl
+                    | BinAluOp::Rotr
+                    | BinAluOp::AddSat
+                    | BinAluOp::SubSat
+                    | BinAluOp::MulHi => {
                         if !dst_ty.is_integer() {
-                            return Err(self.err("shift op requires integer type"));
+                            return Err(self.err(format!(
+                                "integer bit/arithmetic op incompatible with `{}`",
+                                dst_ty.name()
+                            )));
                         }
                     }
                     BinAluOp::Atan2 => {
                         if !dst_ty.is_float() {
-                            return Err(self.err("`atan2` requires `f32` or `f64`"));
+                            return Err(self.err("`atan2` requires a floating-point type"));
                         }
                     }
                     _ => {
@@ -4149,23 +4672,47 @@ impl<'a> FnVerifier<'a> {
                                 }
                             }
                         }
+                        BinAluOp::Shl => {
+                            if let Atom::Const(shift) = ba {
+                                if shift == 0 {
+                                    facts.add_eq(Atom::Reg(dst_reg), aa);
+                                } else if shift < 64 {
+                                    facts.shl_consts.insert(dst_reg, (aa, 1u64 << shift));
+                                }
+                            }
+                        }
                         BinAluOp::Shr => {
                             facts.add_le(Atom::Reg(dst_reg), aa);
-                            if let (Atom::Reg(src_r), Atom::Const(shift)) = (aa, ba) {
+                            if let Atom::Const(shift) = ba {
                                 if shift == 0 {
-                                    facts.add_eq(Atom::Reg(dst_reg), Atom::Reg(src_r));
+                                    facts.add_eq(Atom::Reg(dst_reg), aa);
                                 } else if (1..64).contains(&shift) {
-                                    facts.halves.insert(dst_reg, src_r);
+                                    facts.div_consts.insert(dst_reg, (aa, 1u64 << shift));
+                                    if let Atom::Reg(src_r) = aa {
+                                        facts.halves.insert(dst_reg, src_r);
+                                    }
                                 }
                             }
                         }
                         BinAluOp::Div => {
                             facts.add_le(Atom::Reg(dst_reg), aa);
-                            if let (Atom::Reg(src_r), Atom::Const(divisor)) = (aa, ba) {
-                                if divisor >= 2 {
-                                    facts.halves.insert(dst_reg, src_r);
+                            if let Atom::Const(divisor) = ba {
+                                if divisor >= 1 {
+                                    facts.div_consts.insert(dst_reg, (aa, divisor));
+                                }
+                                if let Atom::Reg(src_r) = aa {
+                                    if divisor >= 2 {
+                                        facts.halves.insert(dst_reg, src_r);
+                                    }
                                 }
                             }
+                        }
+                        BinAluOp::AddSat => {
+                            facts.add_le(aa, Atom::Reg(dst_reg));
+                            facts.add_le(ba, Atom::Reg(dst_reg));
+                        }
+                        BinAluOp::SubSat => {
+                            facts.add_le(Atom::Reg(dst_reg), aa);
                         }
                         BinAluOp::Rem => {
                             if let Atom::Const(c) = ba {
@@ -4205,7 +4752,7 @@ impl<'a> FnVerifier<'a> {
             }
             Rhs::Fma(a, b, c) => {
                 if !dst_ty.is_float() {
-                    return Err(self.err("`fma` requires `f32` or `f64`"));
+                    return Err(self.err("`fma` requires a floating-point type"));
                 }
                 self.operand_scalar_type(a, Some(dst_ty))?;
                 self.operand_scalar_type(b, Some(dst_ty))?;
@@ -4250,6 +4797,24 @@ impl<'a> FnVerifier<'a> {
                         return Err(self.err("`popcnt` operand must be integer"));
                     }
                 }
+                UnaryAluOp::Clz | UnaryAluOp::Ctz => {
+                    if !dst_ty.is_integer() {
+                        return Err(self.err("`clz`/`ctz` result must be an integer type"));
+                    }
+                    let src_t = match a {
+                        Operand::Reg(_) => self.operand_scalar_type(a, None)?,
+                        _ => self.operand_scalar_type(a, Some(dst_ty))?,
+                    };
+                    if !src_t.is_integer() {
+                        return Err(self.err("`clz`/`ctz` operand must be an integer type"));
+                    }
+                }
+                UnaryAluOp::Bswap | UnaryAluOp::Bitrev => {
+                    if !dst_ty.is_integer() {
+                        return Err(self.err("`bswap`/`bitrev` requires an integer type"));
+                    }
+                    self.operand_scalar_type(a, Some(dst_ty))?;
+                }
                 UnaryAluOp::Sqrt
                 | UnaryAluOp::Sin
                 | UnaryAluOp::Cos
@@ -4257,7 +4822,9 @@ impl<'a> FnVerifier<'a> {
                 | UnaryAluOp::Exp
                 | UnaryAluOp::Floor => {
                     if !dst_ty.is_float() {
-                        return Err(self.err("transcendental math op requires `f32` or `f64`"));
+                        return Err(
+                            self.err("transcendental math op requires a floating-point type")
+                        );
                     }
                     self.operand_scalar_type(a, Some(dst_ty))?;
                 }
@@ -4275,11 +4842,13 @@ impl<'a> FnVerifier<'a> {
                 let ta = match a {
                     Operand::Reg(r) => Some(self.operand_scalar_type(&Operand::Reg(*r), None)?),
                     Operand::BoolLit(_) => Some(ScalarType::Bool),
+                    Operand::UIntLit(_) => Some(ScalarType::U128),
                     _ => None,
                 };
                 let tb = match b {
                     Operand::Reg(r) => Some(self.operand_scalar_type(&Operand::Reg(*r), None)?),
                     Operand::BoolLit(_) => Some(ScalarType::Bool),
+                    Operand::UIntLit(_) => Some(ScalarType::U128),
                     _ => None,
                 };
                 let common = ta.or(tb).unwrap_or(ScalarType::I64);
