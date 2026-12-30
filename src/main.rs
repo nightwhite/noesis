@@ -1,17 +1,24 @@
 use std::env;
 use std::fs;
+use std::io::{self, Read};
 use std::path::Path;
 use std::process;
 
 use noesis::jit::{JitArg, JitModule};
+use noesis::mcp::{
+    apply_tune_overrides, install_skills, parse_dataset_json, parse_json, parse_tune_strategy,
+    render_skills, run_stdio_server, JsonValue, SkillAgent, SkillFormat,
+};
 use noesis::nir::llvm::emit_llvm_ir_detailed;
 use noesis::nir::NirType;
 use noesis::sys::ast::ScalarType;
+use noesis::sys::mask::MaskEngine;
 use noesis::sys::{
     check_source_report, compile_shared_lib, emit_llm_prompt_card, emit_n2_gbnf,
     emit_native_sources, escape_json_str, parse_sys_noe, render_sys_lens_report, verify_sys_module,
     CheckReport, Diagnostic,
 };
+use noesis::tune::{emit_tuned_n1_noe, emit_tuned_noeb_v2, tune_module, TuneConfig, TuneStrategy};
 use noesis::{
     compile_nir_llvm, decode_binary, decode_noeb_v2, emit_noe, encode_binary, encode_noeb_v2,
     is_sys_dialect, load_module_bytes, load_nir_bytes, lower_n1_module, lower_n2_module,
@@ -35,14 +42,19 @@ fn print_usage() {
         "Noesis (Νόησις) v0.4.0 — Post-Human General Systems Compiler & Runtime\n\
          \n\
          USAGE:\n\
-         \x20 noesis check  <module.noe|module.noeb> [--diag human|json]  Verify types, bounds proofs, or .noeb v2 integrity\n\
-         \x20 noesis nir    <module.noe|module.noeb> [--hash]             Inspect canonical unified NIR CFG/SSA or BLAKE3 hash\n\
-         \x20 noesis mask   [--format gbnf|prompt]                        Emit !N2 GBNF decoding grammar or LLM spec card\n\
-         \x20 noesis build  <module.noe|module.noeb> -o <output>          Compile natively via direct LLVM IR or C11 backend\n\
+         \x20 noesis skills [--format md|compact|json] [--agent claude|codex|cursor|antigravity]\n\
+         \x20 noesis skills install [dir] [--agent all|claude|codex|cursor|antigravity]\n\
+         \x20 noesis mcp                                                   Run built-in MCP 2024-11-05 JSON-RPC 2.0 stdio server\n\
+         \x20 noesis check  <module.noe|module.noeb> [--diag human|json]   Verify types, bounds proofs, or .noeb v2 integrity\n\
+         \x20 noesis nir    <module.noe|module.noeb> [--hash]              Inspect canonical unified NIR CFG/SSA or BLAKE3 hash\n\
+         \x20 noesis mask   [--format gbnf|prompt] [--check-prefix <f|->]  Emit !N2 GBNF/spec card or validate a prefix via MaskEngine\n\
+         \x20 noesis tune   <module.noe|module.noeb> --dataset <file.json> Optimize @Q8 weights & constants via AutoDiff / CMA-ES\n\
+         \x20               [-o <tuned.noeb|.noe>] [--strategy autodiff|cmaes|hybrid] [--iters N] [--seed S]\n\
+         \x20 noesis build  <module.noe|module.noeb> -o <output>           Compile natively via direct LLVM IR or C11 backend\n\
          \x20               [--backend llvm|c] [--target x86_64|aarch64|wasm32|no_std]\n\
          \x20               [--crate-type bin|cdylib|staticlib|obj|asm|llvm-ir] [--prefix noesis]\n\
          \x20               [--emit-ll f.ll] [--emit-c f.c] [--emit-h f.h] [--emit-rs f_ffi.rs] [--no-opt]\n\
-         \x20 noesis lens   <module.noe|module.noeb>                      Project formal safety, bounds & math audit certificate\n\
+         \x20 noesis lens   <module.noe|module.noeb>                       Project formal safety, bounds & math audit certificate\n\
          \x20 noesis run    <capsule.noe|capsule.noeb> [--input f0,f1,...] [--trace] [--fuel N]\n\
          \x20 noesis run    --jit <module.noe|module.noeb> [--fn <name>] [--args a,b,...]\n\
          \x20 noesis pack   <input.noe> -o <output.noeb> [--v2|--v1]\n\
@@ -70,9 +82,15 @@ fn main() {
 
 fn dispatch(args: &[String]) -> Result<(), CliError> {
     match args[0].as_str() {
+        "skills" | "skill" => cmd_skills(&args[1..]).map_err(CliError::from),
+        "sills" => Err(CliError::Message(
+            "unknown subcommand `sills` — did you mean `noesis skills`? (run `noesis skills` to print the built-in universal Coding Agent SKILL.md)".to_string(),
+        )),
+        "mcp" => cmd_mcp(&args[1..]).map_err(CliError::from),
+        "tune" => cmd_tune(&args[1..]).map_err(CliError::from),
         "check" => cmd_check(&args[1..]),
         "nir" => cmd_nir(&args[1..]).map_err(CliError::from),
-        "mask" => cmd_mask(&args[1..]).map_err(CliError::from),
+        "mask" => cmd_mask(&args[1..]),
         "build" => cmd_build(&args[1..]).map_err(CliError::from),
         "lens" => cmd_lens(&args[1..]).map_err(CliError::from),
         "run" => cmd_run(&args[1..]).map_err(CliError::from),
@@ -286,8 +304,9 @@ fn parse_mask_format(val: &str) -> Result<MaskFormat, String> {
     }
 }
 
-fn cmd_mask(args: &[String]) -> Result<(), String> {
+fn cmd_mask(args: &[String]) -> Result<(), CliError> {
     let mut format = MaskFormat::Gbnf;
+    let mut check_prefix: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -302,13 +321,65 @@ fn cmd_mask(args: &[String]) -> Result<(), String> {
                 let val = &arg["--format=".len()..];
                 format = parse_mask_format(val)?;
             }
+            "--check-prefix" => {
+                i += 1;
+                let target = args
+                    .get(i)
+                    .ok_or_else(|| "missing <file|-> after --check-prefix".to_string())?;
+                check_prefix = Some(target.clone());
+            }
+            arg if arg.starts_with("--check-prefix=") => {
+                let target = &arg["--check-prefix=".len()..];
+                if target.is_empty() {
+                    return Err(CliError::Message(
+                        "missing <file|-> after --check-prefix=".to_string(),
+                    ));
+                }
+                check_prefix = Some(target.to_string());
+            }
             other => {
-                return Err(format!(
-                    "unrecognized argument `{other}` (usage: noesis mask [--format gbnf|prompt])"
-                ));
+                return Err(CliError::Message(format!(
+                    "unrecognized argument `{other}` (usage: noesis mask [--format gbnf|prompt] [--check-prefix <file|->])"
+                )));
             }
         }
         i += 1;
+    }
+
+    if let Some(prefix_src) = check_prefix {
+        let prefix = if prefix_src == "-" {
+            let mut buf = String::new();
+            io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("failed to read prefix from stdin: {e}"))?;
+            buf
+        } else {
+            fs::read_to_string(&prefix_src)
+                .map_err(|e| format!("failed to read `{prefix_src}`: {e}"))?
+        };
+        let mut engine = MaskEngine::new();
+        match engine.advance(&prefix) {
+            Ok(_) => {
+                println!("{}", engine.to_json_state());
+                return Ok(());
+            }
+            Err(err) => {
+                let err_json = JsonValue::object([
+                    ("ok", JsonValue::Bool(false)),
+                    (
+                        "error",
+                        JsonValue::object([
+                            ("kind", JsonValue::from(format!("{:?}", err.kind))),
+                            ("line", JsonValue::from(err.line)),
+                            ("col", JsonValue::from(err.col)),
+                            ("message", JsonValue::from(err.message)),
+                        ]),
+                    ),
+                ]);
+                println!("{}", err_json.to_json_string());
+                return Err(CliError::SilentExit(1));
+            }
+        }
     }
 
     match format {
@@ -1151,4 +1222,320 @@ fn format_value_json(val: &Value) -> String {
             format!("[{}]", row_strs.join(","))
         }
     }
+}
+
+fn cmd_skills(args: &[String]) -> Result<(), String> {
+    if args.first().map(String::as_str) == Some("install") {
+        let mut target_dir: Option<&str> = None;
+        let mut agent = SkillAgent::All;
+        let mut i = 1usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "-h" | "--help" => {
+                    eprintln!(
+                        "usage: noesis skills install [target_dir] [--agent all|claude|codex|cursor|antigravity]"
+                    );
+                    return Ok(());
+                }
+                "--agent" | "-a" => {
+                    i += 1;
+                    let val = args.get(i).ok_or_else(|| {
+                        "missing value after --agent (expected `all`, `claude`, `codex`, `cursor`, or `antigravity`)"
+                            .to_string()
+                    })?;
+                    agent = SkillAgent::parse(val)?;
+                }
+                arg if arg.starts_with("--agent=") => {
+                    agent = SkillAgent::parse(&arg["--agent=".len()..])?;
+                }
+                flag if flag.starts_with('-') => {
+                    return Err(format!(
+                        "unrecognized flag `{flag}` for `noesis skills install`"
+                    ));
+                }
+                pos => {
+                    if target_dir.is_some() {
+                        return Err(format!("unexpected argument `{pos}`"));
+                    }
+                    target_dir = Some(pos);
+                }
+            }
+            i += 1;
+        }
+        let dir = Path::new(target_dir.unwrap_or("."));
+        let installed = install_skills(dir, agent)?;
+        for item in &installed {
+            println!(
+                "installed [{}] -> {} ({} B)",
+                item.agent,
+                item.path.display(),
+                item.bytes
+            );
+        }
+        return Ok(());
+    }
+
+    let mut format = SkillFormat::Md;
+    let mut agent: Option<SkillAgent> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                eprintln!(
+                    "usage:\n\
+                     \x20 noesis skills [--format md|compact|json] [--agent all|claude|codex|cursor|antigravity]\n\
+                     \x20 noesis skills install [target_dir] [--agent all|claude|codex|cursor|antigravity]"
+                );
+                return Ok(());
+            }
+            "--format" | "-f" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    "missing value after --format (expected `md`, `compact`, or `json`)".to_string()
+                })?;
+                format = SkillFormat::parse(val)?;
+            }
+            arg if arg.starts_with("--format=") => {
+                format = SkillFormat::parse(&arg["--format=".len()..])?;
+            }
+            "--agent" | "-a" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    "missing value after --agent (expected `all`, `claude`, `codex`, `cursor`, or `antigravity`)"
+                        .to_string()
+                })?;
+                agent = Some(SkillAgent::parse(val)?);
+            }
+            arg if arg.starts_with("--agent=") => {
+                agent = Some(SkillAgent::parse(&arg["--agent=".len()..])?);
+            }
+            other => {
+                return Err(format!(
+                    "unrecognized argument `{other}` (usage: noesis skills [--format md|compact|json] | noesis skills install [dir] [--agent ...])"
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let rendered = render_skills(format, agent);
+    if rendered.ends_with('\n') {
+        print!("{rendered}");
+    } else {
+        println!("{rendered}");
+    }
+    Ok(())
+}
+
+fn cmd_mcp(args: &[String]) -> Result<(), String> {
+    if let Some(arg) = args.first() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                eprintln!(
+                    "usage: noesis mcp\n\
+                     Runs the built-in MCP 2024-11-05 JSON-RPC 2.0 server over stdin/stdout\n\
+                     (supports both newline-delimited JSON-RPC and Content-Length framed stdio)."
+                );
+                return Ok(());
+            }
+            other => {
+                return Err(format!(
+                    "unrecognized argument `{other}` for `noesis mcp` (expected no arguments; communicates over stdio)"
+                ));
+            }
+        }
+    }
+    run_stdio_server().map_err(|e| format!("MCP stdio server error: {e}"))
+}
+
+fn cmd_tune(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err(
+            "usage: noesis tune <module.noe|module.noeb> --dataset <file.json> [-o <tuned.noeb|.noe>] [--strategy autodiff|cmaes|hybrid] [--iters N] [--seed S]"
+                .to_string(),
+        );
+    }
+
+    let mut module_path: Option<&str> = None;
+    let mut dataset_path: Option<&str> = None;
+    let mut out_path: Option<&str> = None;
+    let mut strategy = TuneStrategy::Hybrid;
+    let mut iters: Option<usize> = None;
+    let mut seed: Option<u64> = None;
+    let mut emit_json = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                eprintln!(
+                    "usage: noesis tune <module.noe|module.noeb> --dataset <file.json> [-o <tuned.noeb|.noe>] [--strategy autodiff|cmaes|hybrid] [--iters N] [--seed S] [--json]"
+                );
+                return Ok(());
+            }
+            "--dataset" | "-d" => {
+                i += 1;
+                dataset_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing path after --dataset".to_string())?,
+                );
+            }
+            arg if arg.starts_with("--dataset=") => {
+                dataset_path = Some(&arg["--dataset=".len()..]);
+            }
+            "-o" | "--output" => {
+                i += 1;
+                out_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing path after -o".to_string())?,
+                );
+            }
+            arg if arg.starts_with("--output=") => {
+                out_path = Some(&arg["--output=".len()..]);
+            }
+            "--strategy" | "-s" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    "missing value after --strategy (expected `autodiff`, `cmaes`, or `hybrid`)"
+                        .to_string()
+                })?;
+                strategy = parse_tune_strategy(val)?;
+            }
+            arg if arg.starts_with("--strategy=") => {
+                strategy = parse_tune_strategy(&arg["--strategy=".len()..])?;
+            }
+            "--iters" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing integer after --iters".to_string())?;
+                iters = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| format!("invalid --iters value `{val}`"))?,
+                );
+            }
+            arg if arg.starts_with("--iters=") => {
+                let val = &arg["--iters=".len()..];
+                iters = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| format!("invalid --iters value `{val}`"))?,
+                );
+            }
+            "--seed" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing integer after --seed".to_string())?;
+                seed = Some(
+                    val.parse::<u64>()
+                        .map_err(|_| format!("invalid --seed value `{val}`"))?,
+                );
+            }
+            arg if arg.starts_with("--seed=") => {
+                let val = &arg["--seed=".len()..];
+                seed = Some(
+                    val.parse::<u64>()
+                        .map_err(|_| format!("invalid --seed value `{val}`"))?,
+                );
+            }
+            "--json" => {
+                emit_json = true;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unrecognized flag `{flag}` for `noesis tune`"));
+            }
+            pos => {
+                if module_path.is_some() {
+                    return Err(format!("unexpected argument `{pos}`"));
+                }
+                module_path = Some(pos);
+            }
+        }
+        i += 1;
+    }
+
+    let module_path = module_path
+        .ok_or_else(|| "missing <module.noe|module.noeb> path for `noesis tune`".to_string())?;
+    let dataset_path = dataset_path
+        .ok_or_else(|| "missing required `--dataset <file.json>` for `noesis tune`".to_string())?;
+
+    let raw = fs::read(module_path).map_err(|e| format!("failed to read `{module_path}`: {e}"))?;
+    let nir = if raw.starts_with(NOEB_V2_MAGIC) || raw.starts_with(b"NOE\x01") {
+        load_nir_bytes(&raw)?
+    } else {
+        let src =
+            String::from_utf8(raw).map_err(|e| format!("invalid UTF-8 in `{module_path}`: {e}"))?;
+        if is_sys_dialect(&src) {
+            let sys_mod = parse_sys_noe(&src).map_err(|e| e.to_string())?;
+            verify_sys_module(&sys_mod).map_err(|e| e.to_string())?;
+            lower_n2_module(&sys_mod)?
+        } else {
+            let n1_mod = parse_noe(&src).map_err(|e| e.to_string())?;
+            lower_n1_module(&n1_mod)?
+        }
+    };
+
+    let ds_text = fs::read_to_string(dataset_path)
+        .map_err(|e| format!("failed to read dataset `{dataset_path}`: {e}"))?;
+    let ds_json = parse_json(&ds_text)
+        .map_err(|e| format!("failed to parse dataset `{dataset_path}`: {e}"))?;
+    let dataset = parse_dataset_json(&ds_json)?;
+
+    let mut config = TuneConfig::default();
+    apply_tune_overrides(&mut config, strategy, iters, seed);
+
+    let res = tune_module(&nir, &dataset, &config).map_err(|e| e.to_string())?;
+    let noeb_bytes = emit_tuned_noeb_v2(&res.tuned_module);
+    let blake3 = res.tuned_module.structural_hash_hex();
+
+    if let Some(dest) = out_path {
+        if dest.ends_with(".noe") {
+            let text = emit_tuned_n1_noe(&res.tuned_module)?;
+            fs::write(dest, format!("{text}\n"))
+                .map_err(|e| format!("failed to write `{dest}`: {e}"))?;
+        } else {
+            fs::write(dest, &noeb_bytes).map_err(|e| format!("failed to write `{dest}`: {e}"))?;
+        }
+    }
+
+    if emit_json {
+        let summary = JsonValue::object([
+            ("ok", JsonValue::Bool(true)),
+            ("method", JsonValue::from(res.method.name())),
+            ("initial_loss", JsonValue::from(res.initial_loss)),
+            ("final_loss", JsonValue::from(res.final_loss)),
+            ("evals", JsonValue::from(res.evals)),
+            ("elapsed_ms", JsonValue::from(res.elapsed_ms)),
+            ("param_count", JsonValue::from(res.tuned_params.len())),
+            ("noeb_bytes", JsonValue::from(noeb_bytes.len())),
+            ("blake3", JsonValue::from(blake3)),
+            (
+                "output_path",
+                out_path.map(JsonValue::from).unwrap_or(JsonValue::Null),
+            ),
+        ]);
+        println!("{}", summary.to_json_string());
+    } else if let Some(dest) = out_path {
+        println!(
+            "tuned `{module_path}` -> `{dest}` (method={}, loss={:.6e} -> {:.6e}, evals={}, elapsed_ms={}, blake3={})",
+            res.method.name(),
+            res.initial_loss,
+            res.final_loss,
+            res.evals,
+            res.elapsed_ms,
+            blake3
+        );
+    } else {
+        println!(
+            "tuned `{module_path}` (method={}, loss={:.6e} -> {:.6e}, evals={}, elapsed_ms={}, noeb_bytes={}, blake3={})",
+            res.method.name(),
+            res.initial_loss,
+            res.final_loss,
+            res.evals,
+            res.elapsed_ms,
+            noeb_bytes.len(),
+            blake3
+        );
+    }
+    Ok(())
 }

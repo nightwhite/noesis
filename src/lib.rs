@@ -15,6 +15,7 @@ pub mod binary;
 pub mod ir;
 pub mod jit;
 pub mod lens;
+pub mod mcp;
 pub mod nir;
 pub mod parser;
 pub mod sys;
