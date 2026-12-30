@@ -3,7 +3,7 @@
 > **The Post-Human General Systems Programming Language.**
 > *Designed for Transformer attention, not human retinas. Zero-shot native to every LLM. Provably memory- and bounds-safe without `unsafe`. Faster than idiomatic Rust.*
 >
-> [English](README.md) | [简体中文](README.zh-CN.md) | [Language Spec](docs/SPEC.md) | [Roadmap](docs/ROADMAP.md) | [Project Board](docs/PROJECT_BOARD.md)
+> [English](README.md) | [简体中文](README.zh-CN.md) | [Spec v1.0](docs/SPEC-v1.0.md) | [Memory Model](docs/MEMORY_MODEL.md) | [Launch Paper](docs/LAUNCH_PAPER.md) | [RFC Process](docs/RFC_PROCESS.md)
 
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue)](LICENSE-MIT)
 [![Dependencies](https://img.shields.io/badge/cargo%20deps-0%20external-success)](Cargo.toml)
@@ -28,32 +28,34 @@ When **AI Coding Agents** become the primary authors of systems software, those 
 
 ## Key Capabilities
 
-- **Dual Native Backends — Sub-Millisecond JIT & Direct LLVM 18 IR (Zero C Intermediary)**:
+- **Self-Hosting Compiler (`selfhost/noesisc.noe`)**: A complete 5,627-line pure-Noesis (`0 unsafe`, `0 trusted`, 551 statically eliminated bounds checks) compiler achieving bit-exact **Stage-1 == Stage-2 == Stage-3** SHA-256/BLAKE3 fixed-point identity at **2.83 ms** warm self-compilation (**16.7x** faster than `rustc`).
+- **Dual Native Backends & 8-Target Tier-1 Cross-Compilation (`noesis build`, `noesis matrix`)**:
   - **Tier-1 Native `x86_64` JIT (`noesis run --jit`)**: Pure-Rust machine-code emitter compiling `NIR` directly into W^X-protected executable memory in **27–79 µs** for instant AI agent edit-run-verify loops.
-  - **Tier-2 Direct LLVM 18 IR & Multi-Target Linker (`noesis build`)**: Emits LLVM 18 opaque-pointer IR directly from optimized `NIR` (`noalias`, `nounwind`, `reassoc contract`, narrow-lane SIMD strip-mining, `<L x T>` vectors) targeting `x86_64` (`bin`/`.so`/`.a`/`.o`), `aarch64`, `wasm32-simd128`, and freestanding `no_std`.
-- **Formal Memory & Bounds Verification (`0 unsafe`)**: A `2N × 2N` relational Octagon/Presburger solver proves slice bounds, 2D affine indexing, power-of-two bitmasks, cross-function `requires`/`ensures` contracts, SIMD vector ranges (`idx + Lanes <= len`), and exact-once linear `own<T>` ownership at compile time—rejecting memory leaks, double-frees, use-after-move, aliasing, and unproven memory accesses with concrete counterexample witnesses.
-- **Native Columnar `SoA`, Portable SIMD & Extended Numerics**: First-class `schema`/`soa_ro`/`soa_mut` tables, explicit `align(16|32|64)`, `i8..i128` / `u8..u128` / `f16` / `bf16` / `f32` / `f64`, zero-UB bit/saturating/widening intrinsics (`clz`/`ctz`/`bswap`/`bitrev`/`rotl`/`rotr`/`add_sat`/`sub_sat`/`mul_hi`), and portable `vec<T, Lanes>` vectors lowering directly to AVX-512 / AVX2 / NEON / WASM SIMD128.
-- **Unified `NIR`, Pure-Rust E-Graph Superoptimizer & `.noeb` v2**: Single canonical typed CFG/SSA IR unifying systems modules and compact reflex capsules, equipped with pure-Rust BLAKE3-256 structural hashing, lossless `.noeb` v2 binary capsules, equality-saturation FMA/bitmask/CSE rewriting, LICM, Auto-SoA analysis, and value-range narrow-lane SIMD strip-mining.
-- **Complete Zero-Overhead Systems Frontend**: Multi-file `use` imports with `pub` visibility & cycle detection, monomorphized generics & generic `SoA`, nested value structs, `[T; N]`, exhaustive `enum`/`match`, `interface`/`impl`, `fn` pointers, explicit-capture closures, runtime `dyn<Interface>`, `.rodata` constant tables, `cfg(...)`, and formally verified RFC 3629 UTF-8 `str`.
+  - **Tier-2 Direct LLVM 18 IR, ThinLTO/Full LTO & PGO**: Emits LLVM 18 opaque-pointer IR directly from optimized `NIR` (`noalias`, `nounwind`, `reassoc contract`, narrow-lane SIMD strip-mining, `<L x T>` vectors) targeting **8 Tier-1 platforms** (`x86_64-pc-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin` Mach-O, `x86_64-pc-windows-msvc` COFF, `wasm32-simd128`, and bare-metal `no_std` `riscv64-unknown-none-elf` & ARM Cortex-M `thumbv7em-none-eabihf`).
+- **Formal Safety, Memory Model & Soundness Verification (`0 unsafe`)**:
+  - A `2N × 2N` relational Octagon/Presburger solver proves slice bounds, 2D affine indexing, power-of-two bitmasks, cross-function `requires`/`ensures` contracts, SIMD vector ranges (`idx + Lanes <= len`), and exact-once linear `own<T>` ownership at compile time.
+  - Backed by the normative [Memory Model](docs/MEMORY_MODEL.md), a Miri-grade dynamic UB Sanitizer Oracle (`src/ub_oracle`), an independent SMT Octagon oracle + multi-backend differential fuzzer + ASan/UBSan harness (`src/model_fuzz`), and the frozen [`conformance/v1.0/`](conformance/v1.0/manifest.json) suite.
+- **Native Columnar `SoA`, Portable SIMD & Extended Numerics**: First-class `schema`/`soa_ro`/`soa_mut` tables, explicit `align(16|32|64)`, `i8..i128` / `u8..u128` / `f16` / `bf16` / `f32` / `f64`, zero-UB bit/saturating/widening intrinsics, and portable `vec<T, Lanes>` lowering directly to AVX-512 / AVX2 / NEON / WASM SIMD128.
 - **Production `noesis::core` (`no_std`) & `noesis::std` Standard Libraries**:
-  - **`noesis::core` (`no_std`, 0 `unsafe`, 0 libc)**: 9 pure-Noesis `!N2` modules (`arena_vec`, `swisstable`, `btree`, `sort`, `json_tape`, `lz4`, `blake3`, `utf8`, `q8_tensor`) compiling cleanly to both host native libraries and freestanding bare-metal ELF `.o` objects.
-  - **Multi-Core Work-Stealing & Async Completion-Ring Runtime**: Zero-dependency Chase-Lev work-stealing pool (`par_for`, `par_reduce`, `par_join`, `atomic<u32|u64>` with compile-time `E3007` data-race freedom), native Linux `io_uring` / `epoll` + macOS `kqueue` + Windows `IOCP` completion rings with move-only zero-copy `OwnedBuf` and zero-`Pin` bounded `ArenaExecutor` coroutines.
-  - **Complete OS, Networking, Security & Data Stdlib**: `std::sync` (`Mutex`/`RwLock`/lock-free MPMC `Channel`/`Barrier`/`Once`/TLS), `std::net` (TCP/UDP/Unix sockets), `std::fs`, zero-copy `std::http` (HTTP/1.1 keep-alive/chunked server & client), `std::process`/`env`/`path`/`signal`/`timers`, plus `#![forbid(unsafe_code)]` TLS 1.3/HTTPS, OS CSPRNG, constant-time `SHA-256`/`HKDF`/`ChaCha20-Poly1305`/`X25519`/`Ed25519`, streaming `LZ4`/`Gzip`/`Zstd`, zero-alloc UTF-8 formatting, and ReDoS-immune linear-time `Regex`.
-  - **Isolated `trusted` Hardware & FFI PAL Boundary**: Preserves `0 unsafe` / `0 trusted` in application code (`E3008` enforced by default) while offering capability-gated `!N2 trusted` modules (`extern "C"`, `repr(C)`, `volatile` MMIO, structured inline `asm`) with BLAKE3 manifest pinning and `noesis lens` audit certificates.
-- **AI-Native Single-Binary Toolchain (`noesis skills`, `noesis mcp`, `noesis mask`, `noesis tune`)**:
-  - **Zero-Install Agent Integration**: Built-in `noesis skills` emits the universal Coding Agent `SKILL.md` directly from the single binary (plus optional `noesis skills install`), and built-in `noesis mcp` serves a zero-dependency stdio JSON-RPC MCP server (`noesis_check`, `noesis_mask`, `noesis_jit_run`, `noesis_build`, `noesis_tune`, `noesis_lens`, `noesis_skills`).
-  - **Stateful Type- & Register-Aware Constrained Decoding (`MaskEngine`)**: Incremental byte/BPE prefix automaton enforcing syntax, defined SSA registers, operand types, capability rules, and linear `own<T>` ownership during LLM token generation.
-  - **1-Turn Self-Healing Counterexample Diagnostics (`--diag json`)**: Extracts concrete violating integer witnesses (`witness: {"len(%0)": 0, "%1": 0}`) directly from the Octagon/Presburger solver alongside minimal executable JSON patches (`insert_before_line`, `snippet`).
-  - **Hybrid Differentiable Optimizer (`noesis tune`)**: Forward-mode Dual-Number AutoDiff over `NIR` + pure-Rust CMA-ES polishing `@Q8`/`@Q4` Reflex Cell weights and scalar constants in milliseconds.
+  - **`noesis::core` (`no_std`, 0 `unsafe`, 0 libc)**: 9 pure-Noesis `!N2` modules (`arena_vec`, `swisstable`, `btree`, `sort`, `json_tape`, `lz4`, `blake3`, `utf8`, `q8_tensor`) compiling cleanly to host libraries and bare-metal `riscv64`/`thumbv7em` ELF objects.
+  - **Multi-Core Work-Stealing & Async Completion-Ring Runtime**: Zero-dependency Chase-Lev work-stealing pool (`par_for`, `par_reduce`, `par_join`, `atomic<u32|u64>` with compile-time `E3007` data-race freedom), Linux `io_uring`/`epoll` + macOS `kqueue` + Windows `IOCP` completion rings, move-only `OwnedBuf`, and zero-`Pin` `ArenaExecutor`.
+  - **Complete OS, Networking, Security & Data Stdlib**: `std::sync`, `std::net` (TCP/UDP/Unix), zero-copy `std::fs` & `std::http` (HTTP/1.1 keep-alive/chunked), process/env/path/signal/timers, plus `#![forbid(unsafe_code)]` TLS 1.3/HTTPS, OS CSPRNG, constant-time `SHA-256`/`HKDF`/`ChaCha20-Poly1305`/`X25519`/`Ed25519`, streaming `LZ4`/`Gzip`/`Zstd`, zero-alloc UTF-8 formatting, and ReDoS-immune linear-time `Regex`.
+  - **Isolated `trusted` Hardware & FFI PAL Boundary**: Enforces `0 unsafe` / `0 trusted` in application code (`E3008`) while isolating kernel/MMIO/C-ABI interop in capability-gated `!N2 trusted` modules with BLAKE3 manifest pinning.
+- **Single-Binary AI-Native & Polyglot Toolchain**:
+  - **Zero-Install Agent Integration**: Built-in `noesis skills` emits the universal Coding Agent `SKILL.md` directly from the single binary (plus `noesis skills install`), and `noesis mcp` serves a zero-dependency stdio JSON-RPC MCP server.
+  - **1-Command Polyglot Packaging (`noesis bind`)**: Package verified Noesis kernels into zero-copy **Safe Rust crates**, **Python PEP 3118 / `.whl`**, **Node.js N-API `.node`**, **C/C++17** (`pkg-config` + `CMake`), and **WebAssembly SIMD128** modules.
+  - **Enterprise Auditability & Observability**: `noesis lens --v2 --sign` generates RFC 8032 Ed25519-signed JSON/HTML audit certificates & Rust-like human pseudocode projections; ELF64 DWARF v5 / Windows PDB / `perf` / Flamegraph SVG symbols; native `noesis test`, `noesis bench`, and BLAKE3-preserving `noesis fmt`; Salsa-style incremental `QueryDb`, signed registry, and air-gapped offline `vendor`.
 
 ---
 
-## Native Benchmarks: Noesis vs. Rust (`rustc -O3`)
+## Native Benchmarks: Noesis vs. Rust (`rustc -O3`) & Python
 
-Reproduce the 7-domain kernel suite, the 10-task [`Noesis-Bench` Leaderboard](bench/leaderboard/LEADERBOARD.md), or the multi-core [`HTTP/Vector-KV Server Showcase`](bench/leaderboard/SERVER_SHOWCASE.md) on your own hardware (both `rustc` and Noesis compiled with `-O3` and `-C target-cpu=native` / `-march=native`):
+Reproduce the self-hosting bootstrap, production hybrid dogfooding, 7-domain kernel suite, 10-task [`Noesis-Bench` Leaderboard](bench/leaderboard/LEADERBOARD.md), or multi-core [`HTTP/Vector-KV Server Showcase`](bench/leaderboard/SERVER_SHOWCASE.md) on your own hardware:
 
 ```bash
+RUSTFLAGS="-C target-cpu=native" cargo run --release --example selfhost_bootstrap
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example server_showcase
+RUSTFLAGS="-C target-cpu=native" cargo run --release --example dogfood_bench
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example noesis_bench
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_vs_rust
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_json
@@ -62,8 +64,10 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_sort
 ```
 
 Measured on Intel Xeon Platinum 8581C (`x86_64`, AVX-512, Linux `io_uring`, Clang 18.1.3 vs `rustc 1.100.0`), **0 `unsafe` blocks in Noesis**:
-- **Full-Stack Multi-Core HTTP/1.1 + JSON + SwissTable KV + `@Q8` Vector Server**: **2.06x** geometric-mean QPS speedup vs. idiomatic Safe Rust (**107,162 QPS** vs. 37,537 QPS on mixed workload; **7.41x** lower P99 latency: **126.2 µs** vs. 935.4 µs; **+0 KiB** post-warmup RSS delta across 24,000 sustained requests via per-request Arena reset).
-- **10-Task Systems Suite (`Noesis-Bench`)**: **10/10** tasks faster than Safe Rust (**1.87x** geometric mean, **310** inner-loop bounds checks statically proven & eliminated).
+- **Stage-1 == Stage-2 == Stage-3 Self-Hosting (`selfhost/noesisc.noe`)**: Bit-exact SHA-256 & BLAKE3 fixed-point identity; **2.83 ms** warm self-compile (**16.7x** faster than `rustc`).
+- **Full-Stack Multi-Core HTTP/1.1 + JSON + SwissTable KV + `@Q8` Vector Server**: **2.06x** geometric-mean QPS speedup vs. idiomatic Safe Rust (**107,162 QPS** vs. 37,537 QPS mixed; **7.41x** lower P99 latency: **126.2 µs** vs. 935.4 µs; **+0 KiB** post-warmup RSS delta across 24,000 requests).
+- **Production Hybrid Drop-In Dogfooding ([`DOGFOOD_REPORT.md`](bench/leaderboard/DOGFOOD_REPORT.md))**: Rust+Noesis (`#![forbid(unsafe_code)]`) achieves **6.55x P50 / 8.21x P99** speedup (**83.5%** CPU saved); Python+Noesis (PEP 3118 zero-copy `.whl`) achieves **282.9x P50 / 138.9x P99** speedup (**99.59%** CPU saved).
+- **10-Task Systems Suite (`Noesis-Bench`)**: **10/10** tasks faster than Safe Rust (**1.87x** geometric mean, **310** inner-loop bounds checks statically proven & eliminated, **50/50** 1-turn witness self-healing).
 
 | Systems Domain & Workload | Rust (`rustc -O3 -C target-cpu=native`) | Noesis Native (`0 unsafe`, `0 bounds-check`) | Speedup vs. Rust | Key Zero-Unsafe Proof & Mechanism |
 | :--- | :---: | :---: | :---: | :--- |
@@ -80,41 +84,41 @@ Measured on Intel Xeon Platinum 8581C (`x86_64`, AVX-512, Linux `io_uring`, Clan
 ## Quick Start
 
 ```bash
-# Build & run the full test suite (zero external Cargo dependencies)
+# Install via POSIX installer or build from source (0 external Cargo dependencies)
+curl -fsSL https://raw.githubusercontent.com/nightwhite/noesis/main/scripts/install.sh | sh
 cargo test
 
 # Print the built-in Coding Agent SKILL.md or start the single-binary MCP server
-cargo run -- skills
-cargo run -- skills --format compact
-cargo run -- mcp
+noesis skills
+noesis skills install --agent all
+noesis mcp
 
 # Verify types, linear ownership, contracts & bounds proofs (with witness + 1-turn JSON patch)
-cargo run -- check examples/sys/systems_kernels.noe
-cargo run -- check examples/sys/systems_kernels.noe --diag json
+noesis check examples/sys/systems_kernels.noe --diag json
 
 # Execute immediately via the sub-millisecond Tier-1 x86_64 native JIT
-cargo run -- run --jit examples/sys/systems_kernels.noe \
+noesis run --jit examples/sys/systems_kernels.noe \
   --fn json_delim_scan --args "[123,34,97,34,58,49,125]"
 
-# Compile natively via direct LLVM 18 IR (zero C intermediary) across multiple targets
-cargo run -- build examples/sys/systems_kernels.noe -o /tmp/libkernels.so \
-  --emit-ll /tmp/kernels.ll --emit-rs /tmp/kernels_ffi.rs --emit-h /tmp/kernels.h
-cargo run -- build examples/sys/systems_kernels.noe --target aarch64 --crate-type obj -o /tmp/kernels_arm64.o
-cargo run -- build examples/sys/systems_kernels.noe --target wasm32 --crate-type obj -o /tmp/kernels_wasm.o
-cargo run -- build examples/sys/systems_kernels.noe --target no_std --crate-type obj -o /tmp/kernels_nostd.o
+# Cross-compile & verify across all 8 Tier-1 targets (Linux, macOS, Windows, WASM, RISC-V, ARM Cortex-M)
+noesis matrix examples/sys/systems_kernels.noe
 
-# Constrained decoding (GBNF, prompt card, or stateful type/register prefix validation)
-cargo run -- mask --format gbnf
-cargo run -- mask --check-prefix examples/sys/systems_kernels.noe
+# Package a zero-copy binding for Rust, Python, Node.js, C/C++, or WASM
+noesis bind examples/sys/systems_kernels.noe --lang python -o /tmp/noesis_py_pkg
 
-# Inspect unified NIR CFG/SSA, pack .noeb v2 capsules & project formal safety audit certificates
-cargo run -- nir examples/sys/systems_kernels.noe --hash
-cargo run -- pack examples/sys/systems_kernels.noe -o /tmp/kernels.noeb
-cargo run -- lens /tmp/kernels.noeb
+# Generate an Ed25519-signed formal audit certificate (JSON/HTML) or Rust-like human projection
+noesis lens examples/sys/systems_kernels.noe --v2 --format html --sign -o /tmp/audit.html
+noesis lens examples/sys/systems_kernels.noe --v2 --format pseudo
 
-# Run the Unitree Dex5-S pen-spinning reflex capsule (227B .noeb v1 / 359B .noeb v2)
-cargo run -- lens examples/dex_pen_spin.noe
-cargo run -- run examples/dex_pen_spin.noe --input "0,0,0.22,0.707,0.707,0.05" --trace
+# Native parallel tests, statistical microbenchmarks & BLAKE3-preserving formatting
+noesis fmt examples/sys/systems_kernels.noe --check
+noesis test examples/sys/
+noesis bench examples/sys/systems_kernels.noe --backend jit
+
+# Inspect unified NIR CFG/SSA, pack .noeb v2 capsules & run reflex capsules
+noesis nir examples/sys/systems_kernels.noe --hash
+noesis pack examples/sys/systems_kernels.noe -o /tmp/kernels.noeb
+noesis run examples/dex_pen_spin.noe --input "0,0,0.22,0.707,0.707,0.05" --trace
 ```
 
 ---

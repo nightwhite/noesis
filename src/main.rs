@@ -12,6 +12,7 @@ use noesis::mcp::{
 };
 use noesis::nir::llvm::emit_llvm_ir_detailed;
 use noesis::nir::NirType;
+use noesis::release_matrix::{run_tier1_matrix, MatrixConfig};
 use noesis::sec_std::csprng;
 use noesis::sys::ast::ScalarType;
 use noesis::sys::lens::v2::{
@@ -68,6 +69,7 @@ fn print_usage() {
          \x20               [--backend llvm|c] [--target x86_64|aarch64|wasm32|no_std]\n\
          \x20               [--crate-type bin|cdylib|staticlib|obj|asm|llvm-ir] [--prefix noesis]\n\
          \x20               [--emit-ll f.ll] [--emit-c f.c] [--emit-h f.h] [--emit-rs f_ffi.rs] [--no-opt]\n\
+         \x20 noesis matrix <module.noe> [--json]                          Cross-compile & verify all 8 Tier-1 targets + LTO/PGO\n\
          \x20 noesis bind   <module.noe|module.noeb> --lang rust|python|node|c|wasm -o <out_dir>\n\
          \x20               [--name <pkg>] [--version <v>] [--prefix <sym_prefix>]\n\
          \x20 noesis lens   <module.noe|module.noeb> [--v2] [--format text|json|html|pseudo] [--sign] [-o <out>]\n\
@@ -113,6 +115,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "nir" => cmd_nir(&args[1..]).map_err(CliError::from),
         "mask" => cmd_mask(&args[1..]),
         "build" => cmd_build(&args[1..]).map_err(CliError::from),
+        "matrix" => cmd_matrix(&args[1..]),
         "bind" => cmd_bind(&args[1..]).map_err(CliError::from),
         "lens" => cmd_lens(&args[1..]).map_err(CliError::from),
         "test" => cmd_test(&args[1..]),
@@ -1999,4 +2002,53 @@ fn cmd_fmt(args: &[String]) -> Result<(), CliError> {
         return Err(CliError::SilentExit(1));
     }
     Ok(())
+}
+
+fn cmd_matrix(args: &[String]) -> Result<(), CliError> {
+    if args.is_empty() {
+        return Err(CliError::Message(
+            "usage: noesis matrix <module.noe> [--json]".to_string(),
+        ));
+    }
+    let mut path: Option<&str> = None;
+    let mut emit_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                eprintln!("usage: noesis matrix <module.noe> [--json]");
+                return Ok(());
+            }
+            "--json" => emit_json = true,
+            flag if flag.starts_with('-') => {
+                return Err(CliError::Message(format!(
+                    "unrecognized flag `{flag}` for `noesis matrix`"
+                )));
+            }
+            pos => {
+                if path.is_some() {
+                    return Err(CliError::Message(format!("unexpected argument `{pos}`")));
+                }
+                path = Some(pos);
+            }
+        }
+    }
+    let path = path.ok_or_else(|| "missing <module.noe> for `noesis matrix`".to_string())?;
+    let src = fs::read_to_string(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    let mut cfg = MatrixConfig::all_tier1();
+    cfg.module_name = Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("noesis_module")
+        .to_string();
+    let report = run_tier1_matrix(&src, &cfg).map_err(|e| e.to_string())?;
+    if emit_json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.to_markdown());
+    }
+    if report.all_passed() {
+        Ok(())
+    } else {
+        Err(CliError::SilentExit(1))
+    }
 }
