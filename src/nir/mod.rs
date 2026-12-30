@@ -11,6 +11,7 @@ pub mod interp;
 pub mod ir;
 pub mod lower_n1;
 pub mod lower_n2;
+pub mod opt;
 
 pub use codec::{
     decode_noeb_v2, encode_canonical_payload, encode_noeb_v2, NoebV2Error, NOEB_V2_MAGIC,
@@ -24,6 +25,14 @@ pub use ir::{
 };
 pub use lower_n1::{lower_n1_module, REFLEX_ENTRY_FN};
 pub use lower_n2::lower_n2_module;
+pub use opt::{
+    analyze_and_prune_soa, analyze_function_ranges, compact_values, eliminate_redundant_guards,
+    estimate_aos_stride_bytes, optimize_nir_function, optimize_nir_module, propagate_copies,
+    prune_dead_col_ro, run_dce, run_licm, saturate_egraph, verify_ssa_dominance, ConstKey,
+    CostModel, EClass, EGraph, ENode, ExtractionTable, FnEGraphStats, FnOptStats, Id, Interval,
+    NarrowLaneType, NarrowSimdPlan, OptConfig, OptReport, SaturationStats, SoaColumnAccess,
+    SoaSchemaReport, UnionFind, ValueRangeMap,
+};
 
 use crate::binary::decode_binary;
 use crate::is_sys_dialect;
