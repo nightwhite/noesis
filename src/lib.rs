@@ -29,6 +29,7 @@ pub mod selfhost;
 pub mod sync_os;
 pub mod sys;
 pub mod tune;
+pub mod ub_oracle;
 pub mod vm;
 pub mod workspace_tools;
 
