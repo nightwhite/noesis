@@ -20,6 +20,7 @@ pub mod jit;
 pub mod lens;
 pub mod lockpkg;
 pub mod mcp;
+pub mod model_fuzz;
 pub mod net_std;
 pub mod nir;
 pub mod parallel;
