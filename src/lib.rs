@@ -1,17 +1,21 @@
 //! # Noesis (`Νόησις`)
 //!
-//! An AI-native, zero-human-readability programming language built for **Agentic
-//! Heuristic Learning (HL)** and minimal Kolmogorov program synthesis.
+//! **The Post-Human General Systems Programming Language.**
 //!
-//! Noesis eliminates human syntactic ceremony (no keywords, no brackets, no commas,
-//! no indentation rules, no identifier naming) and unifies discrete prefix SSA
-//! control flow with inline `@Q8` quantized parameter cells (`ReflexCell`).
+//! Designed for Transformer attention rather than human retinas:
+//! - **`!N2` General-Purpose Native Systems Dialect (`noesis::sys`)**: Model-agnostic
+//!   zero-shot SSA primitives, compile-time linear capability alias checking, symbolic
+//!   bounds proving (0 runtime bounds checks without `unsafe`), and native AVX-512/NEON
+//!   machine-code compilation via LLVM/Clang with auto-generated Safe Rust & C FFI bindings.
+//! - **`!N1` Compact Reflex Capsule Dialect**: Bracket-free prefix Polish SSA + inline `@Q8`
+//!   quantized parameter cells compiling to sub-250-byte `.noeb` capsules for Heuristic Learning.
 
 pub mod base85;
 pub mod binary;
 pub mod ir;
 pub mod lens;
 pub mod parser;
+pub mod sys;
 pub mod vm;
 
 pub use binary::{decode_binary, encode_binary, BinaryError};
@@ -20,8 +24,19 @@ pub use lens::render_lens_report;
 pub use parser::{emit_noe, emit_topology_only, parse_noe, ParseError};
 pub use vm::{CellTelemetry, ExecTrace, NoesisVm, RegTelemetry, VmError};
 
-/// Loads either a `.noe` ASCII glyph module or a `.noeb` (`NOE\x01`) binary capsule
-/// automatically by inspecting the magic bytes.
+/// Detects whether a UTF-8 `.noe` source uses the `!N2` General Systems dialect.
+pub fn is_sys_dialect(src: &str) -> bool {
+    for line in src.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+        return t == "!N2" || t.starts_with("!N2 ");
+    }
+    false
+}
+
+/// Loads either a `.noe` (`!N1`) ASCII glyph module or a `.noeb` (`NOE\x01`) binary capsule.
 pub fn load_module_bytes(raw: &[u8]) -> Result<Module, String> {
     if raw.starts_with(b"NOE\x01") {
         decode_binary(raw).map_err(|e| e.to_string())

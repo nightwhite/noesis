@@ -10,21 +10,28 @@ env:
 
 jobs:
   verify:
-    name: Build, Clippy & Parity Suite
+    name: Build, Clippy, Formal Prover & Native Benchmark Smoke
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Verify Clang native backend availability
+        run: clang --version
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy lints
         run: cargo clippy --all-targets -- -D warnings
-      - name: Run unit & 365b parity tests
+      - name: Run !N1 parity & !N2 native AOT prover tests
         run: cargo test --verbose
-      - name: Verify CLI pack, lens & traced execution
+      - name: Verify CLI check, lens, native build & capsule pack
         run: |
+          cargo run -- check examples/sys/systems_kernels.noe
+          cargo run -- lens examples/sys/systems_kernels.noe
+          cargo run -- build examples/sys/systems_kernels.noe -o /tmp/libkernels.so --emit-rs /tmp/kernels_ffi.rs --emit-h /tmp/kernels.h
           cargo run -- lens examples/dex_pen_spin.noe
           cargo run -- pack examples/dex_pen_spin.noe -o /tmp/dex_pen_spin.noeb
           cargo run -- run /tmp/dex_pen_spin.noeb --input "0,0,0.22,0.707,0.707,0.05" --trace > /dev/null
+      - name: Run head-to-head benchmark vs Safe Rust (rustc -O3)
+        run: RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_vs_rust

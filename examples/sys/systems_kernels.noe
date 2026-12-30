@@ -1,0 +1,183 @@
+!N2
+
+// Kernel 1: High-Frequency SoA Telemetry / Orderbook Tick Filter & Notional FMA Reduction
+// Inputs: %0=prices(ro<f32>), %1=qtys(ro<f32>), %2=flags(ro<u32>), %3=neg_fee_bias(f32)
+fn soa_tick_filter %0:ro<f32> %1:ro<f32> %2:ro<u32> %3:f32 -> f32
+  %4:usize = len %0
+  %5:usize = len %1
+  %6:usize = len %2
+  %7:usize = min %4 %5
+  %8:usize = min %7 %6
+  %9:f32 = reduce_add 0.0 %8 %10
+    %11:f32 = ld %0 %10
+    %12:f32 = ld %1 %10
+    %13:u32 = ld %2 %10
+    %14:u32 = and %13 1
+    %15:bool = ne %14 0
+    %16:f32 = fma %11 %12 %3
+    %17:f32 = max %16 0.0
+    %18:f32 = sel %15 %17 0.0
+    yield %18
+  ret %9
+end
+
+// Kernel 2: Multi-Megabyte Structural JSON / Network Byte-Stream Delimiter Scanner
+// Counts structural tokens ('{'=123, '}'=125, ':'=58, ','=44) via automatic 64-lane SIMD strip-mining
+fn json_delim_scan %0:ro<u8> -> u64
+  %1:usize = len %0
+  %2:u64 = reduce_add 0 %1 %3
+    %4:u8 = ld %0 %3
+    %5:bool = eq %4 123
+    %6:bool = eq %4 125
+    %7:bool = or %5 %6
+    %8:bool = eq %4 58
+    %9:bool = eq %4 44
+    %10:bool = or %8 %9
+    %11:bool = or %7 %10
+    %12:u64 = sel %11 1 0
+    yield %12
+  ret %2
+end
+
+// Kernel 3: Batch @Q8 Quantized Embedding Similarity Reranking (Vector DB / HNSW Hot Kernel)
+// Demonstrates Compile-Time 2D Affine Bounds Proving (`r * cols + c < rows * cols <= len`)
+fn q8_batch_rerank %0:ro<f32> %1:ro<u8> %2:mut<f32> %3:usize %4:usize %5:f32 %6:f32 -> void
+  %7:usize = len %0
+  %8:usize = len %1
+  %9:usize = len %2
+  guard <= %4 %7
+  guard <= %3 %9
+  %10:usize = mul_checked %3 %4
+  guard <= %10 %8
+  for_range %11 0 %3
+    %12:usize = mul %11 %4
+    %13:f32 = reduce_add 0.0 %4 %14
+      %15:usize = add %12 %14
+      %16:u8 = ld %1 %15
+      %17:f32 = cast f32 %16
+      %18:f32 = add %17 %6
+      %19:f32 = mul %18 %5
+      %20:f32 = ld %0 %14
+      %21:f32 = mul %19 %20
+      yield %21
+    st %2 %11 %13
+  end
+  ret
+end
+
+// Helper 4a: Single-Query Shar `(base, size)` Branchless Lower-Bound (for tail remainder)
+fn lower_bound_one %0:ro<u64> %1:u64 -> u64
+  %2:usize = len %0
+  guard <= 1 %2
+  var %3:usize = 0
+  var %4:usize = %2
+  while_lt 1 %4
+    %5:usize = shr %4 1
+    %6:usize = add %3 %5
+    %7:u64 = ld %0 %6
+    %8:bool = lt %7 %1
+    %9:usize = sel %8 %6 %3
+    %10:usize = sub %4 %5
+    set %3 = %9
+    set %4 = %10
+  end
+  %11:u64 = ld %0 %3
+  %12:bool = lt %11 %1
+  %13:u64 = sel %12 1 0
+  %14:u64 = cast u64 %3
+  %15:u64 = add %14 %13
+  ret %15
+end
+
+// Helper 4b: 4-Way Lockstep MLP Shar Binary Search (4 concurrent L2/L3 loads per tree level,
+// 1 shared loop counter, 8 loads 100% statically proven 0-BC via Conservation-of-Span!)
+fn lower_bound_quad %0:ro<u64> %1:u64 %2:u64 %3:u64 %4:u64 -> u64
+  %5:usize = len %0
+  guard <= 1 %5
+  var %6:usize = 0
+  var %7:usize = 0
+  var %8:usize = 0
+  var %9:usize = 0
+  var %10:usize = %5
+  while_lt 1 %10
+    %11:usize = shr %10 1
+    %12:usize = add %6 %11
+    %13:usize = add %7 %11
+    %14:usize = add %8 %11
+    %15:usize = add %9 %11
+    %16:u64 = ld %0 %12
+    %17:u64 = ld %0 %13
+    %18:u64 = ld %0 %14
+    %19:u64 = ld %0 %15
+    %20:bool = lt %16 %1
+    %21:bool = lt %17 %2
+    %22:bool = lt %18 %3
+    %23:bool = lt %19 %4
+    %24:usize = sel %20 %12 %6
+    %25:usize = sel %21 %13 %7
+    %26:usize = sel %22 %14 %8
+    %27:usize = sel %23 %15 %9
+    %28:usize = sub %10 %11
+    set %6 = %24
+    set %7 = %25
+    set %8 = %26
+    set %9 = %27
+    set %10 = %28
+  end
+  %29:u64 = ld %0 %6
+  %30:u64 = ld %0 %7
+  %31:u64 = ld %0 %8
+  %32:u64 = ld %0 %9
+  %33:bool = lt %29 %1
+  %34:bool = lt %30 %2
+  %35:bool = lt %31 %3
+  %36:bool = lt %32 %4
+  %37:u64 = sel %33 1 0
+  %38:u64 = sel %34 1 0
+  %39:u64 = sel %35 1 0
+  %40:u64 = sel %36 1 0
+  %41:u64 = cast u64 %6
+  %42:u64 = cast u64 %7
+  %43:u64 = cast u64 %8
+  %44:u64 = cast u64 %9
+  %45:u64 = add %41 %37
+  %46:u64 = add %42 %38
+  %47:u64 = add %43 %39
+  %48:u64 = add %44 %40
+  %49:u64 = add %45 %46
+  %50:u64 = add %47 %48
+  %51:u64 = add %49 %50
+  ret %51
+end
+
+// Kernel 4: Imperative Branchless Sorted Index Lower-Bound Batch Lookup (Database / KV Engine)
+fn branchless_lower_bound_batch %0:ro<u64> %1:ro<u64> -> u64
+  %2:usize = len %0
+  %3:usize = len %1
+  guard <= 1 %2
+  %4:usize = shr %3 2
+  %5:usize = mul_checked %4 4
+  guard <= %5 %3
+  var %6:u64 = 0
+  for_range %7 0 %4
+    %8:usize = mul %7 4
+    %9:usize = add %8 0
+    %10:usize = add %8 1
+    %11:usize = add %8 2
+    %12:usize = add %8 3
+    %13:u64 = ld %1 %9
+    %14:u64 = ld %1 %10
+    %15:u64 = ld %1 %11
+    %16:u64 = ld %1 %12
+    %17:u64 = call lower_bound_quad %0 %13 %14 %15 %16
+    %18:u64 = add %6 %17
+    set %6 = %18
+  end
+  for_range %19 %5 %3
+    %20:u64 = ld %1 %19
+    %21:u64 = call lower_bound_one %0 %20
+    %22:u64 = add %6 %21
+    set %6 = %22
+  end
+  ret %6
+end
