@@ -1,0 +1,94 @@
+!N2
+
+// Conformance v1.0 Positive Fixture: Columnar SoA Schemas (`align(64)`), `res<T, E>` & `try_ret`
+
+schema align(64) Particle
+  x:f32
+  y:f32
+  mass:f32
+  tag:u32
+end
+
+fn soa_kinetic_sum %0:soa_ro<Particle> %1:u32 -> f32
+  %2:usize = len %0
+  col_ro %3:ro<f32> %0 x
+  col_ro %4:ro<f32> %0 y
+  col_ro %5:ro<f32> %0 mass
+  col_ro %6:ro<u32> %0 tag
+  %7:f32 = reduce_add 0.0 %2 %8
+    %9:f32 = ld %3 %8
+    %10:f32 = ld %4 %8
+    %11:f32 = ld %5 %8
+    %12:u32 = ld %6 %8
+    %13:bool = eq %12 %1
+    %14:f32 = mul %9 %9
+    %15:f32 = fma %10 %10 %14
+    %16:f32 = mul %15 %11
+    %17:f32 = sel %13 %16 0.0
+    yield %17
+  ret %7
+end
+
+fn soa_scale_x %0:soa_mut<Particle> %1:f32 -> void
+  %2:usize = len %0
+  col_mut %3:mut<f32> %0 x
+  col_ro %4:ro<f32> %0 mass
+  for_range %5 0 %2
+    %6:f32 = ld %3 %5
+    %7:f32 = ld %4 %5
+    %8:f32 = fma %6 %1 %7
+    st %3 %5 %8
+  end
+  ret
+end
+
+fn checked_div_i64 %0:i64 %1:i64 -> res<i64, u32>
+  %2:bool = eq %1 0
+  if_cond %2
+    %3:res<i64, u32> = err 1
+    ret %3
+  end
+  %4:i64 = div %0 %1
+  %5:res<i64, u32> = ok %4
+  ret %5
+end
+
+fn chained_try_div %0:i64 %1:i64 %2:i64 -> res<i64, u32>
+  %3:res<i64, u32> = call checked_div_i64 %0 %1
+  try_ret %4:i64 %3
+  %5:res<i64, u32> = call checked_div_i64 %4 %2
+  try_ret %6:i64 %5
+  %7:i64 = add %6 10
+  %8:res<i64, u32> = ok %7
+  ret %8
+end
+
+fn res_small_direct %0:u8 %1:bool -> res<u8, u8>
+  if_cond %1
+    %2:res<u8, u8> = ok %0
+    ret %2
+  end
+  %3:res<u8, u8> = err 42
+  ret %3
+end
+
+fn res_wide_sret %0:i128 %1:bool -> res<i128, u64>
+  if_cond %1
+    %2:res<i128, u64> = ok %0
+    ret %2
+  end
+  %3:res<i128, u64> = err 99
+  ret %3
+end
+
+fn inspect_res_pair %0:res<i64, u32> -> i64
+  %1:bool = is_ok %0
+  if_cond %1
+    %2:i64 = unwrap_ok %0
+    ret %2
+  end
+  %3:u32 = unwrap_err %0
+  %4:i64 = cast i64 %3
+  %5:i64 = neg %4
+  ret %5
+end

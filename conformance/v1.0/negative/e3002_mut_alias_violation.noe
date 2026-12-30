@@ -1,0 +1,17 @@
+!N2
+
+// Negative Conformance Fixture: E3002 (Linear Mutable Slice Alias Violation)
+fn write_both %0:mut<i32> %1:mut<i32> -> void
+  %2:usize = len %0
+  %3:usize = len %1
+  guard <= 1 %2
+  guard <= 1 %3
+  st %0 0 1
+  st %1 0 2
+  ret
+end
+
+fn alias_violation %0:mut<i32> -> void
+  call write_both %0 %0
+  ret
+end

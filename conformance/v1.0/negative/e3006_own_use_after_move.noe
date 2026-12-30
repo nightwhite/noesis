@@ -1,0 +1,12 @@
+!N2
+
+// Negative Conformance Fixture: E3006 (Linear own<T> Use-After-Move)
+fn own_use_after_move %0:usize -> i32
+  own_alloc %1:own<i32> %0
+  own_move %2:own<i32> %1
+  own_ro %3:ro<i32> %1
+  %4:usize = len %3
+  own_free %2
+  %5:i32 = cast i32 %4
+  ret %5
+end

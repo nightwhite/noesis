@@ -1,0 +1,8 @@
+!N2 trusted [ffi] "Rejected under default TrustedPolicy::ForbidAll"
+
+extern "C" fn abs %x:i32 -> i32
+
+fn blocked_trusted_abs %x:i32 -> i32
+  %r:i32 = extern_call abs %x
+  ret %r
+end

@@ -1,0 +1,11 @@
+!N2
+
+// Negative Conformance Fixture: E3007 (Compile-Time Data Race in par_for)
+fn racy_constant_write %0:mut<i32> -> void
+  %1:usize = len %0
+  guard <= 1 %1
+  par_for %2 0 %1
+    st %0 0 7
+  end
+  ret
+end

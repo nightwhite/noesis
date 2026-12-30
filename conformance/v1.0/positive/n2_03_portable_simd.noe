@@ -1,0 +1,52 @@
+!N2
+
+// Conformance v1.0 Positive Fixture: Portable Fixed-Width SIMD (`vec<T, L>`)
+// Covers: v_splat, v_load, v_store, v_add..v_xor, v_div (zero-safe int), v_fma,
+//         v_cmp_*, v_select, v_hadd, v_hmax, v_hmin, v_extract, v_shuffle.
+
+fn simd_f32x4_pipeline %0:ro<f32> %1:ro<f32> %2:mut<f32> %3:f32 -> f32
+  %4:usize = len %0
+  %5:usize = len %1
+  %6:usize = len %2
+  %7:usize = min %4 %5
+  %8:usize = min %7 %6
+  %9:usize = div %8 4
+  %10:vec<f32, 4> = v_splat f32 4 %3
+  %11:vec<f32, 4> = v_splat f32 4 0.0
+  var %12:f32 = 0.0
+  for_range %13 0 %9
+    %14:usize = mul %13 4
+    %15:vec<f32, 4> = v_load %0 %14
+    %16:vec<f32, 4> = v_load %1 %14
+    %17:vec<f32, 4> = v_fma %15 %10 %16
+    %18:vec<i32, 4> = v_cmp_gt %17 %11
+    %19:vec<f32, 4> = v_select %18 %17 %11
+    %20:vec<f32, 4> = v_shuffle %19 %16 3,2,1,0
+    v_store %2 %14 %20
+    %21:f32 = v_hadd %19
+    %22:f32 = v_hmax %19
+    %23:f32 = v_hmin %19
+    %24:f32 = v_extract %20 0
+    %25:f32 = add %21 %22
+    %26:f32 = add %25 %23
+    %27:f32 = add %26 %24
+    %28:f32 = add %12 %27
+    set %12 = %28
+  end
+  ret %12
+end
+
+fn simd_i32x4_safe_div_and_bits %0:ro<i32> %1:ro<i32> -> i32
+  %2:usize = len %0
+  %3:usize = len %1
+  guard <= 4 %2
+  guard <= 4 %3
+  %4:vec<i32, 4> = v_load %0 0
+  %5:vec<i32, 4> = v_load %1 0
+  %6:vec<i32, 4> = v_div %4 %5
+  %7:vec<i32, 4> = v_xor %4 %5
+  %8:vec<i32, 4> = v_and %7 %4
+  %9:vec<i32, 4> = v_or %6 %8
+  %10:i32 = v_hadd %9
+  ret %10
+end

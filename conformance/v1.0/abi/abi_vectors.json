@@ -1,0 +1,64 @@
+{
+  "spec_version": "1.0",
+  "edition": "2026",
+  "res_abi_vectors": [
+    {
+      "name": "res<u8, u8>",
+      "ok": "u8",
+      "err": "u8",
+      "x86_64": { "size": 3, "align": 1, "off_is_ok": 0, "off_ok": 1, "off_err": 2, "kind": "DirectInt(24,24)" },
+      "aarch64": { "size": 3, "align": 1, "kind": "DirectInt(24,64)" },
+      "wasm32": { "size": 3, "align": 1, "kind": "SretByval(true)" }
+    },
+    {
+      "name": "res<i32, u32>",
+      "ok": "i32",
+      "err": "u32",
+      "x86_64": { "size": 12, "align": 4, "off_is_ok": 0, "off_ok": 4, "off_err": 8, "kind": "X86Pair(i32)" },
+      "aarch64": { "size": 12, "align": 4, "kind": "Aarch64Array2I64" },
+      "wasm32": { "size": 12, "align": 4, "kind": "SretByval(true)" }
+    },
+    {
+      "name": "res<i32, f32>",
+      "ok": "i32",
+      "err": "f32",
+      "x86_64": { "size": 12, "align": 4, "off_is_ok": 0, "off_ok": 4, "off_err": 8, "kind": "X86Pair(float)" },
+      "aarch64": { "size": 12, "align": 4, "kind": "Aarch64Array2I64" },
+      "wasm32": { "size": 12, "align": 4, "kind": "SretByval(true)" }
+    },
+    {
+      "name": "res<i64, u32>",
+      "ok": "i64",
+      "err": "u32",
+      "x86_64": { "size": 24, "align": 8, "off_is_ok": 0, "off_ok": 8, "off_err": 16, "kind": "SretByval(true)" },
+      "aarch64": { "size": 24, "align": 8, "kind": "SretByval(false)" },
+      "wasm32": { "size": 24, "align": 8, "kind": "SretByval(true)" }
+    },
+    {
+      "name": "res<i128, u64>",
+      "ok": "i128",
+      "err": "u64",
+      "x86_64": { "size": 48, "align": 16, "off_is_ok": 0, "off_ok": 16, "off_err": 32, "kind": "SretByval(true)" },
+      "aarch64": { "size": 48, "align": 16, "kind": "SretByval(false)" },
+      "wasm32": { "size": 48, "align": 16, "kind": "SretByval(true)" }
+    }
+  ],
+  "own_abi_vectors": [
+    { "target": "x86_64", "mem_ty": "{ ptr, i64 }", "kind": "X86Pair", "size": 16, "align": 8 },
+    { "target": "aarch64", "mem_ty": "{ ptr, i64 }", "kind": "Aarch64Array2I64", "size": 16, "align": 8 },
+    { "target": "wasm32", "mem_ty": "{ ptr, i32 }", "kind": "WasmSretByval", "size": 8, "align": 4 }
+  ],
+  "repr_c_pal_packet": {
+    "struct": "PalPacket",
+    "size": 24,
+    "align": 8,
+    "fields": [
+      { "name": "tag", "offset": 0, "size": 1, "align": 1 },
+      { "name": "flags", "offset": 2, "size": 2, "align": 2 },
+      { "name": "seq", "offset": 4, "size": 4, "align": 4 },
+      { "name": "timestamp", "offset": 8, "size": 8, "align": 8 },
+      { "name": "samples", "offset": 16, "size": 6, "align": 2 },
+      { "name": "tail", "offset": 22, "size": 1, "align": 1 }
+    ]
+  }
+}

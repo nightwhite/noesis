@@ -1,0 +1,13 @@
+!N2
+
+// Negative Conformance Fixture: E3005 (Requires Contract Violation + Witness + Patch)
+fn require_in_bounds %0:ro<i32> %1:usize -> i32
+  requires < %1 len(%0)
+  %2:i32 = ld %0 %1
+  ret %2
+end
+
+fn violate_caller_contract %0:ro<i32> %1:usize -> i32
+  %2:i32 = call require_in_bounds %0 %1
+  ret %2
+end

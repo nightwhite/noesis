@@ -1,0 +1,7 @@
+!N2
+
+// Negative Conformance Fixture: E3006 (Linear own<T> Memory Leak at Function Return)
+fn own_leak_at_ret %0:usize -> i32
+  own_alloc %1:own<i32> %0
+  ret 0
+end

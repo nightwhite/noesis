@@ -1,0 +1,7 @@
+!N2
+
+// Negative Conformance Fixture: E3008 (Application `!N2` Iron Law forbids `volatile_ld` MMIO)
+fn forbidden_app_mmio %0:usize -> u32
+  %1:u32 = volatile_ld u32 %0 0
+  ret %1
+end
