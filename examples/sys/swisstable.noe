@@ -1,0 +1,721 @@
+!N2
+
+// Flagship Benchmark 2: Zero-Unsafe Open-Addressing SwissTable Hash Table
+// SoA Layout:
+//   - ctrl: u8  (0 = EMPTY, 0x80 | ((h >> 57) as u8) = OCCUPIED 7-bit H2 fingerprint tag in 128..=255)
+//   - keys: u64 (all 2^64 key values including 0 and u64::MAX are valid)
+//   - vals: u64 (all 2^64 values including 0 are valid)
+//
+// Static Memory & Bounds Safety (0 `unsafe`, 0 runtime bounds checks):
+//   - Power-of-2 capacity proven via `guard_pow2 %cap` + `%mask = sub %cap 1` + Bitmask Bounds Theorem (`and <x> %mask < %cap`).
+//   - Contiguous 8-byte SWAR control-byte loads proven via Lookahead Offset Guard Theorem (`add %slot0 8 <= %cap`).
+//   - Software prefetch lookahead loads proven via Underflow-Free Subtraction Limit Theorem (`i < n - PF => i + PF < n`).
+
+// Insert/update a batch of `(in_keys[i], in_vals[i])` pairs into the open-addressing SwissTable.
+// Uses 16-ahead software prefetching (`ctrl`, `keys`, `vals`) + 8-byte SWAR control-byte group
+// matching (fused by LLVM into 64-bit loads + BMI1 `andn`/`tzcnt`/`blsr`) with exact linear-probe fallback.
+// Returns the count of newly inserted unique keys (duplicate keys overwrite `vals[slot]` in-place).
+// Params: %0=ctrl(mut<u8>), %1=keys(mut<u64>), %2=vals(mut<u64>), %3=in_keys(ro<u64>), %4=in_vals(ro<u64>)
+fn swisstable_insert_batch %0:mut<u8> %1:mut<u64> %2:mut<u64> %3:ro<u64> %4:ro<u64> -> u64
+  %5:usize = len %0
+  guard_pow2 %5
+  %6:usize = len %1
+  %7:usize = len %2
+  guard <= %5 %6
+  guard <= %5 %7
+  %8:usize = sub %5 1
+  %9:usize = len %3
+  %10:usize = len %4
+  %11:usize = min %9 %10
+  var %12:u64 = 0
+  var %13:usize = 0
+  %14:bool = le 16 %11
+  if_cond %14
+    %15:usize = sub %11 16
+    for_range %16 0 %15
+      %17:usize = add %16 16
+      %18:u64 = ld %3 %17
+      %19:u64 = mul %18 0x9e3779b97f4a7c15
+      %20:u64 = shr %19 32
+      %21:u64 = xor %19 %20
+      %22:usize = cast usize %21
+      %23:usize = and %22 %8
+      prefetch %0 %23
+      prefetch %1 %23
+      prefetch %2 %23
+      %24:u64 = ld %3 %16
+      %25:u64 = mul %24 0x9e3779b97f4a7c15
+      %26:u64 = shr %25 32
+      %27:u64 = xor %25 %26
+      %28:u64 = shr %27 57
+      %29:u8 = cast u8 %28
+      %30:u8 = or %29 0x80
+      %31:usize = cast usize %27
+      %32:usize = and %31 %8
+      %33:usize = add %32 8
+      %34:bool = le %33 %5
+      if_cond %34
+        %35:u8 = ld %0 %32
+        %36:u64 = cast u64 %35
+        %37:usize = add %32 1
+        %38:u8 = ld %0 %37
+        %39:u64 = cast u64 %38
+        %40:u64 = shl %39 8
+        %41:usize = add %32 2
+        %42:u8 = ld %0 %41
+        %43:u64 = cast u64 %42
+        %44:u64 = shl %43 16
+        %45:usize = add %32 3
+        %46:u8 = ld %0 %45
+        %47:u64 = cast u64 %46
+        %48:u64 = shl %47 24
+        %49:usize = add %32 4
+        %50:u8 = ld %0 %49
+        %51:u64 = cast u64 %50
+        %52:u64 = shl %51 32
+        %53:usize = add %32 5
+        %54:u8 = ld %0 %53
+        %55:u64 = cast u64 %54
+        %56:u64 = shl %55 40
+        %57:usize = add %32 6
+        %58:u8 = ld %0 %57
+        %59:u64 = cast u64 %58
+        %60:u64 = shl %59 48
+        %61:usize = add %32 7
+        %62:u8 = ld %0 %61
+        %63:u64 = cast u64 %62
+        %64:u64 = shl %63 56
+        %65:u64 = or %36 %40
+        %66:u64 = or %44 %48
+        %67:u64 = or %52 %56
+        %68:u64 = or %60 %64
+        %69:u64 = or %65 %66
+        %70:u64 = or %67 %68
+        %71:u64 = or %69 %70
+        %72:u64 = not %71
+        %73:u64 = and %72 0x8080808080808080
+        %74:u64 = cast u64 %30
+        %75:u64 = mul %74 0x0101010101010101
+        %76:u64 = xor %71 %75
+        %77:u64 = sub %76 0x0101010101010101
+        %78:u64 = not %76
+        %79:u64 = and %77 %78
+        %80:u64 = and %79 0x8080808080808080
+        %81:bool = ne %73 0
+        if_cond %81
+          %82:u64 = sub %73 1
+          %83:u64 = not %73
+          %84:u64 = and %82 %83
+          %85:u64 = and %80 %84
+          %86:bool = eq %85 0
+          if_cond %86
+            %87:u64 = popcnt %84
+            %88:u64 = shr %87 3
+            %89:usize = cast usize %88
+            %90:usize = add %32 %89
+            %91:usize = and %90 %8
+            %92:u64 = ld %4 %16
+            st %0 %91 %30
+            st %1 %91 %24
+            st %2 %91 %92
+            %93:u64 = add %12 1
+            set %12 = %93
+            continue_loop
+          end
+          %94:u64 = ld %4 %16
+          var %95:u64 = %85
+          var %96:bool = false
+          while_lt 0 %95
+            %97:u64 = sub %95 1
+            %98:u64 = not %95
+            %99:u64 = and %97 %98
+            %100:u64 = popcnt %99
+            %101:u64 = shr %100 3
+            %102:usize = cast usize %101
+            %103:usize = add %32 %102
+            %104:usize = and %103 %8
+            %105:u64 = ld %1 %104
+            %106:bool = eq %105 %24
+            if_cond %106
+              st %2 %104 %94
+              set %96 = true
+              break_loop
+            end
+            %107:u64 = and %95 %97
+            set %95 = %107
+          end
+          if_cond %96
+            continue_loop
+          end
+          %108:u64 = popcnt %84
+          %109:u64 = shr %108 3
+          %110:usize = cast usize %109
+          %111:usize = add %32 %110
+          %112:usize = and %111 %8
+          st %0 %112 %30
+          st %1 %112 %24
+          st %2 %112 %94
+          %113:u64 = add %12 1
+          set %12 = %113
+          continue_loop
+        end
+      end
+      %114:u64 = ld %4 %16
+      for_range %115 0 %5
+        %116:usize = add %32 %115
+        %117:usize = and %116 %8
+        %118:u8 = ld %0 %117
+        %119:bool = eq %118 0
+        if_cond %119
+          st %0 %117 %30
+          st %1 %117 %24
+          st %2 %117 %114
+          %120:u64 = add %12 1
+          set %12 = %120
+          break_loop
+        end
+        %121:bool = eq %118 %30
+        if_cond %121
+          %122:u64 = ld %1 %117
+          %123:bool = eq %122 %24
+          if_cond %123
+            st %2 %117 %114
+            break_loop
+          end
+        end
+      end
+    end
+    set %13 = %15
+  end
+  for_range %124 %13 %11
+    %125:u64 = ld %3 %124
+    %126:u64 = mul %125 0x9e3779b97f4a7c15
+    %127:u64 = shr %126 32
+    %128:u64 = xor %126 %127
+    %129:u64 = shr %128 57
+    %130:u8 = cast u8 %129
+    %131:u8 = or %130 0x80
+    %132:usize = cast usize %128
+    %133:usize = and %132 %8
+    %134:usize = add %133 8
+    %135:bool = le %134 %5
+    if_cond %135
+      %136:u8 = ld %0 %133
+      %137:u64 = cast u64 %136
+      %138:usize = add %133 1
+      %139:u8 = ld %0 %138
+      %140:u64 = cast u64 %139
+      %141:u64 = shl %140 8
+      %142:usize = add %133 2
+      %143:u8 = ld %0 %142
+      %144:u64 = cast u64 %143
+      %145:u64 = shl %144 16
+      %146:usize = add %133 3
+      %147:u8 = ld %0 %146
+      %148:u64 = cast u64 %147
+      %149:u64 = shl %148 24
+      %150:usize = add %133 4
+      %151:u8 = ld %0 %150
+      %152:u64 = cast u64 %151
+      %153:u64 = shl %152 32
+      %154:usize = add %133 5
+      %155:u8 = ld %0 %154
+      %156:u64 = cast u64 %155
+      %157:u64 = shl %156 40
+      %158:usize = add %133 6
+      %159:u8 = ld %0 %158
+      %160:u64 = cast u64 %159
+      %161:u64 = shl %160 48
+      %162:usize = add %133 7
+      %163:u8 = ld %0 %162
+      %164:u64 = cast u64 %163
+      %165:u64 = shl %164 56
+      %166:u64 = or %137 %141
+      %167:u64 = or %145 %149
+      %168:u64 = or %153 %157
+      %169:u64 = or %161 %165
+      %170:u64 = or %166 %167
+      %171:u64 = or %168 %169
+      %172:u64 = or %170 %171
+      %173:u64 = not %172
+      %174:u64 = and %173 0x8080808080808080
+      %175:u64 = cast u64 %131
+      %176:u64 = mul %175 0x0101010101010101
+      %177:u64 = xor %172 %176
+      %178:u64 = sub %177 0x0101010101010101
+      %179:u64 = not %177
+      %180:u64 = and %178 %179
+      %181:u64 = and %180 0x8080808080808080
+      %182:bool = ne %174 0
+      if_cond %182
+        %183:u64 = sub %174 1
+        %184:u64 = not %174
+        %185:u64 = and %183 %184
+        %186:u64 = and %181 %185
+        %187:bool = eq %186 0
+        if_cond %187
+          %188:u64 = popcnt %185
+          %189:u64 = shr %188 3
+          %190:usize = cast usize %189
+          %191:usize = add %133 %190
+          %192:usize = and %191 %8
+          %193:u64 = ld %4 %124
+          st %0 %192 %131
+          st %1 %192 %125
+          st %2 %192 %193
+          %194:u64 = add %12 1
+          set %12 = %194
+          continue_loop
+        end
+        %195:u64 = ld %4 %124
+        var %196:u64 = %186
+        var %197:bool = false
+        while_lt 0 %196
+          %198:u64 = sub %196 1
+          %199:u64 = not %196
+          %200:u64 = and %198 %199
+          %201:u64 = popcnt %200
+          %202:u64 = shr %201 3
+          %203:usize = cast usize %202
+          %204:usize = add %133 %203
+          %205:usize = and %204 %8
+          %206:u64 = ld %1 %205
+          %207:bool = eq %206 %125
+          if_cond %207
+            st %2 %205 %195
+            set %197 = true
+            break_loop
+          end
+          %208:u64 = and %196 %198
+          set %196 = %208
+        end
+        if_cond %197
+          continue_loop
+        end
+        %209:u64 = popcnt %185
+        %210:u64 = shr %209 3
+        %211:usize = cast usize %210
+        %212:usize = add %133 %211
+        %213:usize = and %212 %8
+        st %0 %213 %131
+        st %1 %213 %125
+        st %2 %213 %195
+        %214:u64 = add %12 1
+        set %12 = %214
+        continue_loop
+      end
+    end
+    %215:u64 = ld %4 %124
+    for_range %216 0 %5
+      %217:usize = add %133 %216
+      %218:usize = and %217 %8
+      %219:u8 = ld %0 %218
+      %220:bool = eq %219 0
+      if_cond %220
+        st %0 %218 %131
+        st %1 %218 %125
+        st %2 %218 %215
+        %221:u64 = add %12 1
+        set %12 = %221
+        break_loop
+      end
+      %222:bool = eq %219 %131
+      if_cond %222
+        %223:u64 = ld %1 %218
+        %224:bool = eq %223 %125
+        if_cond %224
+          st %2 %218 %215
+          break_loop
+        end
+      end
+    end
+  end
+  ret %12
+end
+
+// Look up a batch of query keys `%3`, writing found value (or `0` on miss) into `%4`.
+// Uses 2-stage smart branchless software prefetching (Stage 1: `ctrl` 32 ahead; Stage 2: 8-byte SWAR
+// `ctrl` check 16 ahead prefetching `keys`/`vals` ONLY on H2 match at exact collided slot, routing
+// misses to L1-pinned slot 0 via `sel`) + merged branchless SWAR8 hit/miss resolution.
+// Returns total hit count.
+// Params: %0=ctrl(ro<u8>), %1=keys(ro<u64>), %2=vals(ro<u64>), %3=queries(ro<u64>), %4=out(mut<u64>)
+fn swisstable_lookup_batch %0:ro<u8> %1:ro<u64> %2:ro<u64> %3:ro<u64> %4:mut<u64> -> u64
+  %5:usize = len %0
+  guard_pow2 %5
+  %6:usize = len %1
+  %7:usize = len %2
+  guard <= %5 %6
+  guard <= %5 %7
+  %8:usize = sub %5 1
+  %9:usize = len %3
+  %10:usize = len %4
+  %11:usize = min %9 %10
+  var %12:u64 = 0
+  var %13:usize = 0
+  %14:bool = le 32 %11
+  if_cond %14
+    %15:usize = sub %11 32
+    for_range %16 0 %15
+      %17:usize = add %16 32
+      %18:u64 = ld %3 %17
+      %19:u64 = mul %18 0x9e3779b97f4a7c15
+      %20:u64 = shr %19 32
+      %21:u64 = xor %19 %20
+      %22:usize = cast usize %21
+      %23:usize = and %22 %8
+      prefetch %0 %23
+      %24:usize = add %16 16
+      %25:u64 = ld %3 %24
+      %26:u64 = mul %25 0x9e3779b97f4a7c15
+      %27:u64 = shr %26 32
+      %28:u64 = xor %26 %27
+      %29:u64 = shr %28 57
+      %30:u8 = cast u8 %29
+      %31:u8 = or %30 0x80
+      %32:usize = cast usize %28
+      %33:usize = and %32 %8
+      %34:usize = add %33 8
+      %35:bool = le %34 %5
+      if_cond %35
+        %36:u8 = ld %0 %33
+        %37:u64 = cast u64 %36
+        %38:usize = add %33 1
+        %39:u8 = ld %0 %38
+        %40:u64 = cast u64 %39
+        %41:u64 = shl %40 8
+        %42:usize = add %33 2
+        %43:u8 = ld %0 %42
+        %44:u64 = cast u64 %43
+        %45:u64 = shl %44 16
+        %46:usize = add %33 3
+        %47:u8 = ld %0 %46
+        %48:u64 = cast u64 %47
+        %49:u64 = shl %48 24
+        %50:usize = add %33 4
+        %51:u8 = ld %0 %50
+        %52:u64 = cast u64 %51
+        %53:u64 = shl %52 32
+        %54:usize = add %33 5
+        %55:u8 = ld %0 %54
+        %56:u64 = cast u64 %55
+        %57:u64 = shl %56 40
+        %58:usize = add %33 6
+        %59:u8 = ld %0 %58
+        %60:u64 = cast u64 %59
+        %61:u64 = shl %60 48
+        %62:usize = add %33 7
+        %63:u8 = ld %0 %62
+        %64:u64 = cast u64 %63
+        %65:u64 = shl %64 56
+        %66:u64 = or %37 %41
+        %67:u64 = or %45 %49
+        %68:u64 = or %53 %57
+        %69:u64 = or %61 %65
+        %70:u64 = or %66 %67
+        %71:u64 = or %68 %69
+        %72:u64 = or %70 %71
+        %73:u64 = cast u64 %31
+        %74:u64 = mul %73 0x0101010101010101
+        %75:u64 = xor %72 %74
+        %76:u64 = sub %75 0x0101010101010101
+        %77:u64 = not %75
+        %78:u64 = and %76 %77
+        %79:u64 = and %78 0x8080808080808080
+        %80:u64 = sub %79 1
+        %81:u64 = not %79
+        %82:u64 = and %80 %81
+        %83:u64 = popcnt %82
+        %84:u64 = shr %83 3
+        %85:usize = cast usize %84
+        %86:usize = add %33 %85
+        %87:usize = and %86 %8
+        %88:bool = ne %79 0
+        %89:usize = sel %88 %87 0
+        prefetch %1 %89
+        prefetch %2 %89
+      end
+      %90:u64 = ld %3 %16
+      %91:u64 = mul %90 0x9e3779b97f4a7c15
+      %92:u64 = shr %91 32
+      %93:u64 = xor %91 %92
+      %94:u64 = shr %93 57
+      %95:u8 = cast u8 %94
+      %96:u8 = or %95 0x80
+      %97:usize = cast usize %93
+      %98:usize = and %97 %8
+      %99:usize = add %98 8
+      %100:bool = le %99 %5
+      if_cond %100
+        %101:u8 = ld %0 %98
+        %102:u64 = cast u64 %101
+        %103:usize = add %98 1
+        %104:u8 = ld %0 %103
+        %105:u64 = cast u64 %104
+        %106:u64 = shl %105 8
+        %107:usize = add %98 2
+        %108:u8 = ld %0 %107
+        %109:u64 = cast u64 %108
+        %110:u64 = shl %109 16
+        %111:usize = add %98 3
+        %112:u8 = ld %0 %111
+        %113:u64 = cast u64 %112
+        %114:u64 = shl %113 24
+        %115:usize = add %98 4
+        %116:u8 = ld %0 %115
+        %117:u64 = cast u64 %116
+        %118:u64 = shl %117 32
+        %119:usize = add %98 5
+        %120:u8 = ld %0 %119
+        %121:u64 = cast u64 %120
+        %122:u64 = shl %121 40
+        %123:usize = add %98 6
+        %124:u8 = ld %0 %123
+        %125:u64 = cast u64 %124
+        %126:u64 = shl %125 48
+        %127:usize = add %98 7
+        %128:u8 = ld %0 %127
+        %129:u64 = cast u64 %128
+        %130:u64 = shl %129 56
+        %131:u64 = or %102 %106
+        %132:u64 = or %110 %114
+        %133:u64 = or %118 %122
+        %134:u64 = or %126 %130
+        %135:u64 = or %131 %132
+        %136:u64 = or %133 %134
+        %137:u64 = or %135 %136
+        %138:u64 = not %137
+        %139:u64 = and %138 0x8080808080808080
+        %140:u64 = cast u64 %96
+        %141:u64 = mul %140 0x0101010101010101
+        %142:u64 = xor %137 %141
+        %143:u64 = sub %142 0x0101010101010101
+        %144:u64 = not %142
+        %145:u64 = and %143 %144
+        %146:u64 = and %145 0x8080808080808080
+        %147:bool = ne %139 0
+        if_cond %147
+          %148:u64 = sub %139 1
+          %149:u64 = not %139
+          %150:u64 = and %148 %149
+          %151:u64 = and %146 %150
+          %152:u64 = sub %151 1
+          %153:u64 = and %151 %152
+          %154:bool = eq %153 0
+          if_cond %154
+            %155:u64 = not %151
+            %156:u64 = and %152 %155
+            %157:u64 = popcnt %156
+            %158:u64 = shr %157 3
+            %159:usize = cast usize %158
+            %160:usize = add %98 %159
+            %161:usize = and %160 %8
+            %162:bool = ne %151 0
+            %163:usize = sel %162 %161 0
+            %164:u64 = ld %1 %163
+            %165:u64 = ld %2 %163
+            %166:bool = eq %164 %90
+            %167:bool = and %162 %166
+            %168:u64 = sel %167 %165 0
+            %169:u64 = sel %167 1 0
+            %170:u64 = add %12 %169
+            set %12 = %170
+            st %4 %16 %168
+            continue_loop
+          end
+          var %171:u64 = %151
+          var %172:u64 = 0
+          while_lt 0 %171
+            %173:u64 = sub %171 1
+            %174:u64 = not %171
+            %175:u64 = and %173 %174
+            %176:u64 = popcnt %175
+            %177:u64 = shr %176 3
+            %178:usize = cast usize %177
+            %179:usize = add %98 %178
+            %180:usize = and %179 %8
+            %181:u64 = ld %1 %180
+            %182:bool = eq %181 %90
+            if_cond %182
+              %183:u64 = ld %2 %180
+              set %172 = %183
+              %184:u64 = add %12 1
+              set %12 = %184
+              break_loop
+            end
+            %185:u64 = and %171 %173
+            set %171 = %185
+          end
+          st %4 %16 %172
+          continue_loop
+        end
+      end
+      var %186:u64 = 0
+      for_range %187 0 %5
+        %188:usize = add %98 %187
+        %189:usize = and %188 %8
+        %190:u8 = ld %0 %189
+        %191:bool = eq %190 %96
+        if_cond %191
+          %192:u64 = ld %1 %189
+          %193:bool = eq %192 %90
+          if_cond %193
+            %194:u64 = ld %2 %189
+            set %186 = %194
+            %195:u64 = add %12 1
+            set %12 = %195
+            break_loop
+          end
+        else_br
+          %196:bool = eq %190 0
+          if_cond %196
+            break_loop
+          end
+        end
+      end
+      st %4 %16 %186
+    end
+    set %13 = %15
+  end
+  for_range %197 %13 %11
+    %198:u64 = ld %3 %197
+    %199:u64 = mul %198 0x9e3779b97f4a7c15
+    %200:u64 = shr %199 32
+    %201:u64 = xor %199 %200
+    %202:u64 = shr %201 57
+    %203:u8 = cast u8 %202
+    %204:u8 = or %203 0x80
+    %205:usize = cast usize %201
+    %206:usize = and %205 %8
+    %207:usize = add %206 8
+    %208:bool = le %207 %5
+    if_cond %208
+      %209:u8 = ld %0 %206
+      %210:u64 = cast u64 %209
+      %211:usize = add %206 1
+      %212:u8 = ld %0 %211
+      %213:u64 = cast u64 %212
+      %214:u64 = shl %213 8
+      %215:usize = add %206 2
+      %216:u8 = ld %0 %215
+      %217:u64 = cast u64 %216
+      %218:u64 = shl %217 16
+      %219:usize = add %206 3
+      %220:u8 = ld %0 %219
+      %221:u64 = cast u64 %220
+      %222:u64 = shl %221 24
+      %223:usize = add %206 4
+      %224:u8 = ld %0 %223
+      %225:u64 = cast u64 %224
+      %226:u64 = shl %225 32
+      %227:usize = add %206 5
+      %228:u8 = ld %0 %227
+      %229:u64 = cast u64 %228
+      %230:u64 = shl %229 40
+      %231:usize = add %206 6
+      %232:u8 = ld %0 %231
+      %233:u64 = cast u64 %232
+      %234:u64 = shl %233 48
+      %235:usize = add %206 7
+      %236:u8 = ld %0 %235
+      %237:u64 = cast u64 %236
+      %238:u64 = shl %237 56
+      %239:u64 = or %210 %214
+      %240:u64 = or %218 %222
+      %241:u64 = or %226 %230
+      %242:u64 = or %234 %238
+      %243:u64 = or %239 %240
+      %244:u64 = or %241 %242
+      %245:u64 = or %243 %244
+      %246:u64 = not %245
+      %247:u64 = and %246 0x8080808080808080
+      %248:u64 = cast u64 %204
+      %249:u64 = mul %248 0x0101010101010101
+      %250:u64 = xor %245 %249
+      %251:u64 = sub %250 0x0101010101010101
+      %252:u64 = not %250
+      %253:u64 = and %251 %252
+      %254:u64 = and %253 0x8080808080808080
+      %255:bool = ne %247 0
+      if_cond %255
+        %256:u64 = sub %247 1
+        %257:u64 = not %247
+        %258:u64 = and %256 %257
+        %259:u64 = and %254 %258
+        %260:u64 = sub %259 1
+        %261:u64 = and %259 %260
+        %262:bool = eq %261 0
+        if_cond %262
+          %263:u64 = not %259
+          %264:u64 = and %260 %263
+          %265:u64 = popcnt %264
+          %266:u64 = shr %265 3
+          %267:usize = cast usize %266
+          %268:usize = add %206 %267
+          %269:usize = and %268 %8
+          %270:bool = ne %259 0
+          %271:usize = sel %270 %269 0
+          %272:u64 = ld %1 %271
+          %273:u64 = ld %2 %271
+          %274:bool = eq %272 %198
+          %275:bool = and %270 %274
+          %276:u64 = sel %275 %273 0
+          %277:u64 = sel %275 1 0
+          %278:u64 = add %12 %277
+          set %12 = %278
+          st %4 %197 %276
+          continue_loop
+        end
+        var %279:u64 = %259
+        var %280:u64 = 0
+        while_lt 0 %279
+          %281:u64 = sub %279 1
+          %282:u64 = not %279
+          %283:u64 = and %281 %282
+          %284:u64 = popcnt %283
+          %285:u64 = shr %284 3
+          %286:usize = cast usize %285
+          %287:usize = add %206 %286
+          %288:usize = and %287 %8
+          %289:u64 = ld %1 %288
+          %290:bool = eq %289 %198
+          if_cond %290
+            %291:u64 = ld %2 %288
+            set %280 = %291
+            %292:u64 = add %12 1
+            set %12 = %292
+            break_loop
+          end
+          %293:u64 = and %279 %281
+          set %279 = %293
+        end
+        st %4 %197 %280
+        continue_loop
+      end
+    end
+    var %294:u64 = 0
+    for_range %295 0 %5
+      %296:usize = add %206 %295
+      %297:usize = and %296 %8
+      %298:u8 = ld %0 %297
+      %299:bool = eq %298 %204
+      if_cond %299
+        %300:u64 = ld %1 %297
+        %301:bool = eq %300 %198
+        if_cond %301
+          %302:u64 = ld %2 %297
+          set %294 = %302
+          %303:u64 = add %12 1
+          set %12 = %303
+          break_loop
+        end
+      else_br
+        %304:bool = eq %298 0
+        if_cond %304
+          break_loop
+        end
+      end
+    end
+    st %4 %197 %294
+  end
+  ret %12
+end
