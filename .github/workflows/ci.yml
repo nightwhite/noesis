@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Build, Clippy & Parity Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run unit & 365b parity tests
+        run: cargo test --verbose
+      - name: Verify CLI pack, lens & traced execution
+        run: |
+          cargo run -- lens examples/dex_pen_spin.noe
+          cargo run -- pack examples/dex_pen_spin.noe -o /tmp/dex_pen_spin.noeb
+          cargo run -- run /tmp/dex_pen_spin.noeb --input "0,0,0.22,0.707,0.707,0.05" --trace > /dev/null

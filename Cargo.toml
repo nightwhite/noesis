@@ -1,0 +1,18 @@
+[package]
+name = "noesis"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Noesis (Νόησις): An AI-native, zero-human-readability programming language unifying prefix SSA logic and inline quantized weights for Heuristic Learning."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/nightwhite/noesis"
+keywords = ["ai-native", "programming-language", "heuristic-learning", "vm", "bytecode"]
+categories = ["compilers", "science", "simulation"]
+
+[lib]
+name = "noesis"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noesis"
+path = "src/main.rs"
