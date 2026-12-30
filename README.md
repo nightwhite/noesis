@@ -3,7 +3,7 @@
 > **The First Post-Human General Systems Programming Language.**
 > *Designed for Transformer attention, not human retinas. Zero-shot native to every LLM. Provably memory- and bounds-safe without `unsafe`. Faster than idiomatic Rust.*
 >
-> [English](README.md) | [简体中文](README.zh-CN.md) | [Language Specification v0.2](docs/SPEC.md)
+> [English](README.md) | [简体中文](README.zh-CN.md) | [Language Specification v0.2](docs/SPEC.md) | [Roadmap (v0.1 → v1.0)](docs/ROADMAP.md) | [Live Project Board](docs/PROJECT_BOARD.md)
 
 ---
 
@@ -116,6 +116,8 @@ cargo run -- run /tmp/dex_pen_spin.noeb --input "0,0,0.22,0.707,0.707,0.05" --tr
 - [`src/ir.rs`](src/ir.rs), [`src/binary.rs`](src/binary.rs), [`src/vm.rs`](src/vm.rs) — `!N1` prefix SSA IR, `.noeb` binary capsule codec, and fuel-metered Heuristic Learning telemetry VM.
 - [`examples/bench_vs_rust.rs`](examples/bench_vs_rust.rs) — Reproducible 4-domain head-to-head native benchmark against `rustc -O3`.
 - [`docs/SPEC.md`](docs/SPEC.md) — Formal Noesis v0.2 Language Specification.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Noesis v1.0 Endgame Architecture Blueprint & Phased Roadmap (`v0.1` → `v1.0`).
+- [`docs/PROJECT_BOARD.md`](docs/PROJECT_BOARD.md) — Live GitHub Milestone & Swarm Kanban Project Board.
 
 ## License
 
