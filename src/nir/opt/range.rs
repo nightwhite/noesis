@@ -42,11 +42,13 @@ impl Interval {
             ScalarType::U16 => Self::new(0, i128::from(u16::MAX)),
             ScalarType::U32 => Self::new(0, i128::from(u32::MAX)),
             ScalarType::U64 | ScalarType::Usize => Self::new(0, i128::from(u64::MAX)),
+            ScalarType::U128 => Self::new(0, i128::MAX),
             ScalarType::I8 => Self::new(i128::from(i8::MIN), i128::from(i8::MAX)),
             ScalarType::I16 => Self::new(i128::from(i16::MIN), i128::from(i16::MAX)),
             ScalarType::I32 => Self::new(i128::from(i32::MIN), i128::from(i32::MAX)),
             ScalarType::I64 => Self::new(i128::from(i64::MIN), i128::from(i64::MAX)),
-            ScalarType::F32 | ScalarType::F64 => return None,
+            ScalarType::I128 => Self::new(i128::MIN, i128::MAX),
+            ScalarType::F16 | ScalarType::BF16 | ScalarType::F32 | ScalarType::F64 => return None,
         })
     }
 
@@ -63,12 +65,16 @@ impl Interval {
             NirConst::I16(v) => i128::from(v),
             NirConst::I32(v) => i128::from(v),
             NirConst::I64(v) => i128::from(v),
+            NirConst::I128(v) => v,
             NirConst::U8(v) => i128::from(v),
             NirConst::U16(v) => i128::from(v),
             NirConst::U32(v) => i128::from(v),
             NirConst::U64(v) | NirConst::Usize(v) => i128::from(v),
+            NirConst::U128(v) => i128::try_from(v).ok()?,
             NirConst::Bool(b) => i128::from(b),
-            NirConst::F32(_) | NirConst::F64(_) => return None,
+            NirConst::F16(_) | NirConst::BF16(_) | NirConst::F32(_) | NirConst::F64(_) => {
+                return None
+            }
         };
         Some(Self::point(v))
     }
@@ -966,7 +972,8 @@ fn scalar_int_bits(st: ScalarType) -> Option<u32> {
         ScalarType::I16 | ScalarType::U16 => 16,
         ScalarType::I32 | ScalarType::U32 => 32,
         ScalarType::I64 | ScalarType::U64 | ScalarType::Usize => 64,
-        ScalarType::F32 | ScalarType::F64 => return None,
+        ScalarType::I128 | ScalarType::U128 => 128,
+        ScalarType::F16 | ScalarType::BF16 | ScalarType::F32 | ScalarType::F64 => return None,
     })
 }
 

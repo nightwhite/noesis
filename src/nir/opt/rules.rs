@@ -1649,12 +1649,15 @@ fn fold_cast(src: ConstKey, dst: ScalarType, total_arith: bool) -> Option<ConstK
                 ScalarType::I16 => ConstKey::I16(x as i16),
                 ScalarType::I32 => ConstKey::I32(x as i32),
                 ScalarType::I64 => ConstKey::I64(x as i64),
+                ScalarType::I128 => ConstKey::I128(x as i128),
                 ScalarType::U8 => ConstKey::U8(x as u8),
                 ScalarType::U16 => ConstKey::U16(x as u16),
                 ScalarType::U32 => ConstKey::U32(x as u32),
                 ScalarType::U64 => ConstKey::U64(x as u64),
+                ScalarType::U128 => ConstKey::U128(x as u128),
                 ScalarType::Usize => ConstKey::Usize(x as u64),
                 ScalarType::Bool => ConstKey::Bool(x != 0.0),
+                ScalarType::F16 | ScalarType::BF16 => return None,
             })
         }
         ConstKey::F64(bits) => {
@@ -1679,14 +1682,18 @@ fn fold_cast(src: ConstKey, dst: ScalarType, total_arith: bool) -> Option<ConstK
                 ScalarType::I16 => ConstKey::I16(x as i16),
                 ScalarType::I32 => ConstKey::I32(x as i32),
                 ScalarType::I64 => ConstKey::I64(x as i64),
+                ScalarType::I128 => ConstKey::I128(x as i128),
                 ScalarType::U8 => ConstKey::U8(x as u8),
                 ScalarType::U16 => ConstKey::U16(x as u16),
                 ScalarType::U32 => ConstKey::U32(x as u32),
                 ScalarType::U64 => ConstKey::U64(x as u64),
+                ScalarType::U128 => ConstKey::U128(x as u128),
                 ScalarType::Usize => ConstKey::Usize(x as u64),
                 ScalarType::Bool => ConstKey::Bool(x != 0.0),
+                ScalarType::F16 | ScalarType::BF16 => return None,
             })
         }
+        ConstKey::F16(_) | ConstKey::BF16(_) => None,
         other => {
             let v = other.as_i128()?;
             match dst {
@@ -1699,6 +1706,7 @@ fn fold_cast(src: ConstKey, dst: ScalarType, total_arith: bool) -> Option<ConstK
                     let d = if total_arith { sanitize_f64(d) } else { d };
                     d.is_finite().then_some(ConstKey::F64(d.to_bits()))
                 }
+                ScalarType::F16 | ScalarType::BF16 => None,
                 int_or_bool => ConstKey::from_int(int_or_bool, v),
             }
         }

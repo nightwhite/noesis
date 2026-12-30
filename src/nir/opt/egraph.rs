@@ -16,7 +16,7 @@ use crate::nir::ir::{
 };
 use crate::nir::opt::rules::{saturate_egraph, SaturationStats};
 use crate::nir::opt::OptConfig;
-use crate::sys::ast::{CmpOp, ScalarType};
+use crate::sys::ast::{CmpOp, ScalarType, SimdBinOp, SimdCmpOp, SimdReduceOp};
 
 /// Dense identifier for an equivalence class (e-class) inside an [`EGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -30,11 +30,15 @@ pub enum ConstKey {
     I16(i16),
     I32(i32),
     I64(i64),
+    I128(i128),
     U8(u8),
     U16(u16),
     U32(u32),
     U64(u64),
+    U128(u128),
     Usize(u64),
+    F16(u16),
+    BF16(u16),
     F32(u32),
     F64(u64),
     Bool(bool),
@@ -47,11 +51,15 @@ impl From<NirConst> for ConstKey {
             NirConst::I16(v) => Self::I16(v),
             NirConst::I32(v) => Self::I32(v),
             NirConst::I64(v) => Self::I64(v),
+            NirConst::I128(v) => Self::I128(v),
             NirConst::U8(v) => Self::U8(v),
             NirConst::U16(v) => Self::U16(v),
             NirConst::U32(v) => Self::U32(v),
             NirConst::U64(v) => Self::U64(v),
+            NirConst::U128(v) => Self::U128(v),
             NirConst::Usize(v) => Self::Usize(v),
+            NirConst::F16(b) => Self::F16(b),
+            NirConst::BF16(b) => Self::BF16(b),
             NirConst::F32(v) => Self::F32(v.to_bits()),
             NirConst::F64(v) => Self::F64(v.to_bits()),
             NirConst::Bool(v) => Self::Bool(v),
@@ -66,11 +74,15 @@ impl ConstKey {
             Self::I16(v) => NirConst::I16(v),
             Self::I32(v) => NirConst::I32(v),
             Self::I64(v) => NirConst::I64(v),
+            Self::I128(v) => NirConst::I128(v),
             Self::U8(v) => NirConst::U8(v),
             Self::U16(v) => NirConst::U16(v),
             Self::U32(v) => NirConst::U32(v),
             Self::U64(v) => NirConst::U64(v),
+            Self::U128(v) => NirConst::U128(v),
             Self::Usize(v) => NirConst::Usize(v),
+            Self::F16(b) => NirConst::F16(b),
+            Self::BF16(b) => NirConst::BF16(b),
             Self::F32(b) => NirConst::F32(f32::from_bits(b)),
             Self::F64(b) => NirConst::F64(f64::from_bits(b)),
             Self::Bool(v) => NirConst::Bool(v),
@@ -83,11 +95,15 @@ impl ConstKey {
             Self::I16(_) => ScalarType::I16,
             Self::I32(_) => ScalarType::I32,
             Self::I64(_) => ScalarType::I64,
+            Self::I128(_) => ScalarType::I128,
             Self::U8(_) => ScalarType::U8,
             Self::U16(_) => ScalarType::U16,
             Self::U32(_) => ScalarType::U32,
             Self::U64(_) => ScalarType::U64,
+            Self::U128(_) => ScalarType::U128,
             Self::Usize(_) => ScalarType::Usize,
+            Self::F16(_) => ScalarType::F16,
+            Self::BF16(_) => ScalarType::BF16,
             Self::F32(_) => ScalarType::F32,
             Self::F64(_) => ScalarType::F64,
             Self::Bool(_) => ScalarType::Bool,
@@ -105,11 +121,15 @@ impl ConstKey {
             ScalarType::I16 => Self::I16(0),
             ScalarType::I32 => Self::I32(0),
             ScalarType::I64 => Self::I64(0),
+            ScalarType::I128 => Self::I128(0),
             ScalarType::U8 => Self::U8(0),
             ScalarType::U16 => Self::U16(0),
             ScalarType::U32 => Self::U32(0),
             ScalarType::U64 => Self::U64(0),
+            ScalarType::U128 => Self::U128(0),
             ScalarType::Usize => Self::Usize(0),
+            ScalarType::F16 => Self::F16(0x0000),
+            ScalarType::BF16 => Self::BF16(0x0000),
             ScalarType::F32 => Self::F32(0.0_f32.to_bits()),
             ScalarType::F64 => Self::F64(0.0_f64.to_bits()),
             ScalarType::Bool => Self::Bool(false),
@@ -123,11 +143,15 @@ impl ConstKey {
             ScalarType::I16 => Self::I16(1),
             ScalarType::I32 => Self::I32(1),
             ScalarType::I64 => Self::I64(1),
+            ScalarType::I128 => Self::I128(1),
             ScalarType::U8 => Self::U8(1),
             ScalarType::U16 => Self::U16(1),
             ScalarType::U32 => Self::U32(1),
             ScalarType::U64 => Self::U64(1),
+            ScalarType::U128 => Self::U128(1),
             ScalarType::Usize => Self::Usize(1),
+            ScalarType::F16 => Self::F16(0x3C00),
+            ScalarType::BF16 => Self::BF16(0x3F80),
             ScalarType::F32 => Self::F32(1.0_f32.to_bits()),
             ScalarType::F64 => Self::F64(1.0_f64.to_bits()),
             ScalarType::Bool => Self::Bool(true),
@@ -141,13 +165,15 @@ impl ConstKey {
             ScalarType::I16 => Self::I16(-1),
             ScalarType::I32 => Self::I32(-1),
             ScalarType::I64 => Self::I64(-1),
+            ScalarType::I128 => Self::I128(-1),
             ScalarType::U8 => Self::U8(u8::MAX),
             ScalarType::U16 => Self::U16(u16::MAX),
             ScalarType::U32 => Self::U32(u32::MAX),
             ScalarType::U64 => Self::U64(u64::MAX),
+            ScalarType::U128 => Self::U128(u128::MAX),
             ScalarType::Usize => Self::Usize(u64::MAX),
             ScalarType::Bool => Self::Bool(true),
-            ScalarType::F32 | ScalarType::F64 => return None,
+            ScalarType::F16 | ScalarType::BF16 | ScalarType::F32 | ScalarType::F64 => return None,
         })
     }
 
@@ -158,13 +184,15 @@ impl ConstKey {
             ScalarType::I16 => Self::I16(v as i16),
             ScalarType::I32 => Self::I32(v as i32),
             ScalarType::I64 => Self::I64(v as i64),
+            ScalarType::I128 => Self::I128(v),
             ScalarType::U8 => Self::U8(v as u8),
             ScalarType::U16 => Self::U16(v as u16),
             ScalarType::U32 => Self::U32(v as u32),
             ScalarType::U64 => Self::U64(v as u64),
+            ScalarType::U128 => Self::U128(v as u128),
             ScalarType::Usize => Self::Usize(v as u64),
             ScalarType::Bool => Self::Bool(v != 0),
-            ScalarType::F32 | ScalarType::F64 => return None,
+            ScalarType::F16 | ScalarType::BF16 | ScalarType::F32 | ScalarType::F64 => return None,
         })
     }
 
@@ -175,7 +203,12 @@ impl ConstKey {
             ScalarType::I16 | ScalarType::U16 => 16,
             ScalarType::I32 | ScalarType::U32 => 32,
             ScalarType::I64 | ScalarType::U64 | ScalarType::Usize => 64,
-            ScalarType::F32 | ScalarType::F64 | ScalarType::Bool => return None,
+            ScalarType::I128 | ScalarType::U128 => 128,
+            ScalarType::F16
+            | ScalarType::BF16
+            | ScalarType::F32
+            | ScalarType::F64
+            | ScalarType::Bool => return None,
         })
     }
 
@@ -186,6 +219,7 @@ impl ConstKey {
                 | ScalarType::U16
                 | ScalarType::U32
                 | ScalarType::U64
+                | ScalarType::U128
                 | ScalarType::Usize
         )
     }
@@ -193,7 +227,7 @@ impl ConstKey {
     pub fn is_signed_int(ty: ScalarType) -> bool {
         matches!(
             ty,
-            ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64
+            ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64 | ScalarType::I128
         )
     }
 
@@ -203,12 +237,14 @@ impl ConstKey {
             Self::I16(v) => i128::from(v),
             Self::I32(v) => i128::from(v),
             Self::I64(v) => i128::from(v),
+            Self::I128(v) => v,
             Self::U8(v) => i128::from(v),
             Self::U16(v) => i128::from(v),
             Self::U32(v) => i128::from(v),
             Self::U64(v) | Self::Usize(v) => i128::from(v),
+            Self::U128(v) => i128::try_from(v).ok()?,
             Self::Bool(b) => i128::from(b),
-            Self::F32(_) | Self::F64(_) => return None,
+            Self::F16(_) | Self::BF16(_) | Self::F32(_) | Self::F64(_) => return None,
         })
     }
 
@@ -226,12 +262,15 @@ impl ConstKey {
             | Self::I16(0)
             | Self::I32(0)
             | Self::I64(0)
+            | Self::I128(0)
             | Self::U8(0)
             | Self::U16(0)
             | Self::U32(0)
             | Self::U64(0)
+            | Self::U128(0)
             | Self::Usize(0)
             | Self::Bool(false) => true,
+            Self::F16(b) | Self::BF16(b) => (b & 0x7FFF) == 0,
             Self::F32(b) => f32::from_bits(b) == 0.0,
             Self::F64(b) => f64::from_bits(b) == 0.0,
             _ => false,
@@ -241,6 +280,7 @@ impl ConstKey {
     /// True if strictly positive zero (`0`, `+0.0`, or `false`) — excludes IEEE-754 `-0.0`.
     pub fn is_pos_zero(self) -> bool {
         match self {
+            Self::F16(b) | Self::BF16(b) => b == 0,
             Self::F32(b) => b == 0.0_f32.to_bits(),
             Self::F64(b) => b == 0.0_f64.to_bits(),
             other => other.is_zero(),
@@ -254,12 +294,15 @@ impl ConstKey {
             | Self::I16(1)
             | Self::I32(1)
             | Self::I64(1)
+            | Self::I128(1)
             | Self::U8(1)
             | Self::U16(1)
             | Self::U32(1)
             | Self::U64(1)
+            | Self::U128(1)
             | Self::Usize(1)
             | Self::Bool(true) => true,
+            Self::F16(0x3C00) | Self::BF16(0x3F80) => true,
             Self::F32(b) => f32::from_bits(b) == 1.0,
             Self::F64(b) => f64::from_bits(b) == 1.0,
             _ => false,
@@ -269,7 +312,8 @@ impl ConstKey {
     /// True if `-1` (signed integer or float).
     pub fn is_neg_one(self) -> bool {
         match self {
-            Self::I8(-1) | Self::I16(-1) | Self::I32(-1) | Self::I64(-1) => true,
+            Self::I8(-1) | Self::I16(-1) | Self::I32(-1) | Self::I64(-1) | Self::I128(-1) => true,
+            Self::F16(0xBC00) | Self::BF16(0xBF80) => true,
             Self::F32(b) => f32::from_bits(b) == -1.0,
             Self::F64(b) => f64::from_bits(b) == -1.0,
             _ => false,
@@ -284,10 +328,12 @@ impl ConstKey {
                 | Self::I16(-1)
                 | Self::I32(-1)
                 | Self::I64(-1)
+                | Self::I128(-1)
                 | Self::U8(u8::MAX)
                 | Self::U16(u16::MAX)
                 | Self::U32(u32::MAX)
                 | Self::U64(u64::MAX)
+                | Self::U128(u128::MAX)
                 | Self::Usize(u64::MAX)
                 | Self::Bool(true)
         )
@@ -510,7 +556,12 @@ impl CostModel {
             | ENode::ResUnwrapErr(_) => self.proj_cost,
             ENode::UnaryOp(op, _) => match op {
                 NirUnaryOp::Neg | NirUnaryOp::Abs | NirUnaryOp::Not => self.cheap_alu_cost,
-                NirUnaryOp::Popcnt | NirUnaryOp::Floor => self.select_cost,
+                NirUnaryOp::Popcnt
+                | NirUnaryOp::Clz
+                | NirUnaryOp::Ctz
+                | NirUnaryOp::Bswap
+                | NirUnaryOp::Bitrev
+                | NirUnaryOp::Floor => self.select_cost,
                 NirUnaryOp::Sqrt
                 | NirUnaryOp::Sin
                 | NirUnaryOp::Cos
@@ -527,10 +578,16 @@ impl CostModel {
                 | NirBinOp::Xor
                 | NirBinOp::Shl
                 | NirBinOp::Shr
+                | NirBinOp::Rotl
+                | NirBinOp::Rotr
                 | NirBinOp::GtFloat
                 | NirBinOp::LtFloat => self.cheap_alu_cost,
-                NirBinOp::Min | NirBinOp::Max | NirBinOp::VecIndex => self.select_cost,
-                NirBinOp::Mul => self.mul_cost,
+                NirBinOp::Min
+                | NirBinOp::Max
+                | NirBinOp::AddSat
+                | NirBinOp::SubSat
+                | NirBinOp::VecIndex => self.select_cost,
+                NirBinOp::Mul | NirBinOp::MulHi => self.mul_cost,
                 NirBinOp::Div | NirBinOp::Rem | NirBinOp::EuclidMod => self.div_rem_cost,
                 NirBinOp::Pow | NirBinOp::Atan2 | NirBinOp::Dot => self.math_cost,
             },
@@ -957,11 +1014,13 @@ enum AnchoredEvent {
         dst: ValueId,
         arena: Id,
         count: Id,
+        align: Option<u16>,
         eclass: Id,
     },
     OwnAlloc {
         dst: ValueId,
         count: Id,
+        align: Option<u16>,
         eclass: Id,
     },
     OwnRo {
@@ -1037,6 +1096,69 @@ enum AnchoredEvent {
     SeqBufFinish {
         dst: ValueId,
         slot: SlotId,
+        eclass: Id,
+    },
+    VSplat {
+        dst: ValueId,
+        value: Id,
+        eclass: Id,
+    },
+    VLoad {
+        dst: ValueId,
+        slice: Id,
+        index: Id,
+        eclass: Id,
+    },
+    VStore {
+        slice: Id,
+        index: Id,
+        value: Id,
+    },
+    VBinOp {
+        dst: ValueId,
+        op: SimdBinOp,
+        lhs: Id,
+        rhs: Id,
+        eclass: Id,
+    },
+    VFma {
+        dst: ValueId,
+        a: Id,
+        b: Id,
+        c: Id,
+        eclass: Id,
+    },
+    VCmp {
+        dst: ValueId,
+        op: SimdCmpOp,
+        lhs: Id,
+        rhs: Id,
+        eclass: Id,
+    },
+    VSelect {
+        dst: ValueId,
+        mask: Id,
+        on_true: Id,
+        on_false: Id,
+        eclass: Id,
+    },
+    VReduce {
+        dst: ValueId,
+        op: SimdReduceOp,
+        vec: Id,
+        eclass: Id,
+    },
+    VExtract {
+        dst: ValueId,
+        vec: Id,
+        lane: u16,
+        eclass: Id,
+    },
+    VShuffle {
+        dst: ValueId,
+        lhs: Id,
+        rhs: Id,
+        indices: Vec<u16>,
         eclass: Id,
     },
     Passthrough(NirInst),
@@ -1537,7 +1659,12 @@ fn optimize_single_block(
                     eclass: ec,
                 });
             }
-            NirInst::ArenaAlloc { dst, arena, count } => {
+            NirInst::ArenaAlloc {
+                dst,
+                arena,
+                count,
+                align,
+            } => {
                 let a_id = lift_op(
                     NirOperand::Value(*arena),
                     &mut eg,
@@ -1553,10 +1680,11 @@ fn optimize_single_block(
                     dst: *dst,
                     arena: a_id,
                     count: c_id,
+                    align: *align,
                     eclass: ec,
                 });
             }
-            NirInst::OwnAlloc { dst, count } => {
+            NirInst::OwnAlloc { dst, count, align } => {
                 let c_id = lift_op(*count, &mut eg, &mut val_to_ec, value_types);
                 let ty = value_types[dst.0 as usize].clone();
                 let ec = eg.add(ENode::Opaque(*dst), ty);
@@ -1565,6 +1693,7 @@ fn optimize_single_block(
                 anchored.push(AnchoredEvent::OwnAlloc {
                     dst: *dst,
                     count: c_id,
+                    align: *align,
                     eclass: ec,
                 });
             }
@@ -1787,6 +1916,161 @@ fn optimize_single_block(
             NirInst::Requires(_) | NirInst::Ensures(_) => {
                 anchored.push(AnchoredEvent::Passthrough(inst.clone()));
             }
+            NirInst::VSplat { dst, value } => {
+                let v_id = lift_op(*value, &mut eg, &mut val_to_ec, value_types);
+                let ty = value_types[dst.0 as usize].clone();
+                let ec = eg.add(ENode::Opaque(*dst), ty);
+                val_to_ec.insert(*dst, ec);
+                anchored.push(AnchoredEvent::VSplat {
+                    dst: *dst,
+                    value: v_id,
+                    eclass: ec,
+                });
+            }
+            NirInst::VLoad { dst, slice, index } => {
+                let s_id = lift_op(
+                    NirOperand::Value(*slice),
+                    &mut eg,
+                    &mut val_to_ec,
+                    value_types,
+                );
+                let i_id = lift_op(*index, &mut eg, &mut val_to_ec, value_types);
+                let ty = value_types[dst.0 as usize].clone();
+                let ec = eg.add(ENode::Opaque(*dst), ty);
+                val_to_ec.insert(*dst, ec);
+                anchored.push(AnchoredEvent::VLoad {
+                    dst: *dst,
+                    slice: s_id,
+                    index: i_id,
+                    eclass: ec,
+                });
+            }
+            NirInst::VStore {
+                slice,
+                index,
+                value,
+            } => {
+                let s_id = lift_op(
+                    NirOperand::Value(*slice),
+                    &mut eg,
+                    &mut val_to_ec,
+                    value_types,
+                );
+                let i_id = lift_op(*index, &mut eg, &mut val_to_ec, value_types);
+                let v_id = lift_op(*value, &mut eg, &mut val_to_ec, value_types);
+                slice_load_cache.clear();
+                anchored.push(AnchoredEvent::VStore {
+                    slice: s_id,
+                    index: i_id,
+                    value: v_id,
+                });
+            }
+            NirInst::VBinOp { dst, op, lhs, rhs } => {
+                let l_id = lift_op(*lhs, &mut eg, &mut val_to_ec, value_types);
+                let r_id = lift_op(*rhs, &mut eg, &mut val_to_ec, value_types);
+                let ty = value_types[dst.0 as usize].clone();
+                let ec = eg.add(ENode::Opaque(*dst), ty);
+                val_to_ec.insert(*dst, ec);
+                anchored.push(AnchoredEvent::VBinOp {
+                    dst: *dst,
+                    op: *op,
+                    lhs: l_id,
+                    rhs: r_id,
+                    eclass: ec,
+                });
+            }
+            NirInst::VFma { dst, a, b, c } => {
+                let a_id = lift_op(*a, &mut eg, &mut val_to_ec, value_types);
+                let b_id = lift_op(*b, &mut eg, &mut val_to_ec, value_types);
+                let c_id = lift_op(*c, &mut eg, &mut val_to_ec, value_types);
+                let ty = value_types[dst.0 as usize].clone();
+                let ec = eg.add(ENode::Opaque(*dst), ty);
+                val_to_ec.insert(*dst, ec);
+                anchored.push(AnchoredEvent::VFma {
+                    dst: *dst,
+                    a: a_id,
+                    b: b_id,
+                    c: c_id,
+                    eclass: ec,
+                });
+            }
+            NirInst::VCmp { dst, op, lhs, rhs } => {
+                let l_id = lift_op(*lhs, &mut eg, &mut val_to_ec, value_types);
+                let r_id = lift_op(*rhs, &mut eg, &mut val_to_ec, value_types);
+                let ty = value_types[dst.0 as usize].clone();
+                let ec = eg.add(ENode::Opaque(*dst), ty);
+                val_to_ec.insert(*dst, ec);
+                anchored.push(AnchoredEvent::VCmp {
+                    dst: *dst,
+                    op: *op,
+                    lhs: l_id,
+                    rhs: r_id,
+                    eclass: ec,
+                });
+            }
+            NirInst::VSelect {
+                dst,
+                mask,
+                on_true,
+                on_false,
+            } => {
+                let m_id = lift_op(*mask, &mut eg, &mut val_to_ec, value_types);
+                let t_id = lift_op(*on_true, &mut eg, &mut val_to_ec, value_types);
+                let f_id = lift_op(*on_false, &mut eg, &mut val_to_ec, value_types);
+                let ty = value_types[dst.0 as usize].clone();
+                let ec = eg.add(ENode::Opaque(*dst), ty);
+                val_to_ec.insert(*dst, ec);
+                anchored.push(AnchoredEvent::VSelect {
+                    dst: *dst,
+                    mask: m_id,
+                    on_true: t_id,
+                    on_false: f_id,
+                    eclass: ec,
+                });
+            }
+            NirInst::VReduce { dst, op, vec } => {
+                let v_id = lift_op(*vec, &mut eg, &mut val_to_ec, value_types);
+                let ty = value_types[dst.0 as usize].clone();
+                let ec = eg.add(ENode::Opaque(*dst), ty);
+                val_to_ec.insert(*dst, ec);
+                anchored.push(AnchoredEvent::VReduce {
+                    dst: *dst,
+                    op: *op,
+                    vec: v_id,
+                    eclass: ec,
+                });
+            }
+            NirInst::VExtract { dst, vec, lane } => {
+                let v_id = lift_op(*vec, &mut eg, &mut val_to_ec, value_types);
+                let ty = value_types[dst.0 as usize].clone();
+                let ec = eg.add(ENode::Opaque(*dst), ty);
+                val_to_ec.insert(*dst, ec);
+                anchored.push(AnchoredEvent::VExtract {
+                    dst: *dst,
+                    vec: v_id,
+                    lane: *lane,
+                    eclass: ec,
+                });
+            }
+            NirInst::VShuffle {
+                dst,
+                lhs,
+                rhs,
+                indices,
+            } => {
+                let l_id = lift_op(*lhs, &mut eg, &mut val_to_ec, value_types);
+                let r_id = lift_op(*rhs, &mut eg, &mut val_to_ec, value_types);
+                let ty = value_types[dst.0 as usize].clone();
+                let ec = eg.add(ENode::Opaque(*dst), ty);
+                val_to_ec.insert(*dst, ec);
+                anchored.push(AnchoredEvent::VShuffle {
+                    dst: *dst,
+                    lhs: l_id,
+                    rhs: r_id,
+                    indices: indices.clone(),
+                    eclass: ec,
+                });
+            }
         }
     }
 
@@ -1997,6 +2281,7 @@ fn optimize_single_block(
                 dst,
                 arena,
                 count,
+                align,
                 eclass,
             } => {
                 let a = materialize_val(
@@ -2017,11 +2302,17 @@ fn optimize_single_block(
                     dst,
                     arena: a,
                     count: c,
+                    align,
                 });
                 let root = eg.find(eclass);
                 emitted_ec.entry(root).or_insert(NirOperand::Value(dst));
             }
-            AnchoredEvent::OwnAlloc { dst, count, eclass } => {
+            AnchoredEvent::OwnAlloc {
+                dst,
+                count,
+                align,
+                eclass,
+            } => {
                 let c = materialize(
                     count,
                     &mut new_insts,
@@ -2029,7 +2320,11 @@ fn optimize_single_block(
                     value_types,
                     &mut pure_insts_out,
                 );
-                new_insts.push(NirInst::OwnAlloc { dst, count: c });
+                new_insts.push(NirInst::OwnAlloc {
+                    dst,
+                    count: c,
+                    align,
+                });
                 let root = eg.find(eclass);
                 emitted_ec.entry(root).or_insert(NirOperand::Value(dst));
             }
@@ -2268,6 +2563,276 @@ fn optimize_single_block(
             }
             AnchoredEvent::SeqBufFinish { dst, slot, eclass } => {
                 new_insts.push(NirInst::SeqBufFinish { dst, slot });
+                let root = eg.find(eclass);
+                emitted_ec.entry(root).or_insert(NirOperand::Value(dst));
+            }
+            AnchoredEvent::VSplat { dst, value, eclass } => {
+                let v = materialize(
+                    value,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                new_insts.push(NirInst::VSplat { dst, value: v });
+                let root = eg.find(eclass);
+                emitted_ec.entry(root).or_insert(NirOperand::Value(dst));
+            }
+            AnchoredEvent::VLoad {
+                dst,
+                slice,
+                index,
+                eclass,
+            } => {
+                let s = materialize_val(
+                    slice,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                let i = materialize(
+                    index,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                new_insts.push(NirInst::VLoad {
+                    dst,
+                    slice: s,
+                    index: i,
+                });
+                let root = eg.find(eclass);
+                emitted_ec.entry(root).or_insert(NirOperand::Value(dst));
+            }
+            AnchoredEvent::VStore {
+                slice,
+                index,
+                value,
+            } => {
+                let s = materialize_val(
+                    slice,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                let i = materialize(
+                    index,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                let v = materialize(
+                    value,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                new_insts.push(NirInst::VStore {
+                    slice: s,
+                    index: i,
+                    value: v,
+                });
+            }
+            AnchoredEvent::VBinOp {
+                dst,
+                op,
+                lhs,
+                rhs,
+                eclass,
+            } => {
+                let l = materialize(
+                    lhs,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                let r = materialize(
+                    rhs,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                new_insts.push(NirInst::VBinOp {
+                    dst,
+                    op,
+                    lhs: l,
+                    rhs: r,
+                });
+                let root = eg.find(eclass);
+                emitted_ec.entry(root).or_insert(NirOperand::Value(dst));
+            }
+            AnchoredEvent::VFma {
+                dst,
+                a,
+                b,
+                c,
+                eclass,
+            } => {
+                let av = materialize(
+                    a,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                let bv = materialize(
+                    b,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                let cv = materialize(
+                    c,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                new_insts.push(NirInst::VFma {
+                    dst,
+                    a: av,
+                    b: bv,
+                    c: cv,
+                });
+                let root = eg.find(eclass);
+                emitted_ec.entry(root).or_insert(NirOperand::Value(dst));
+            }
+            AnchoredEvent::VCmp {
+                dst,
+                op,
+                lhs,
+                rhs,
+                eclass,
+            } => {
+                let l = materialize(
+                    lhs,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                let r = materialize(
+                    rhs,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                new_insts.push(NirInst::VCmp {
+                    dst,
+                    op,
+                    lhs: l,
+                    rhs: r,
+                });
+                let root = eg.find(eclass);
+                emitted_ec.entry(root).or_insert(NirOperand::Value(dst));
+            }
+            AnchoredEvent::VSelect {
+                dst,
+                mask,
+                on_true,
+                on_false,
+                eclass,
+            } => {
+                let m = materialize(
+                    mask,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                let t = materialize(
+                    on_true,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                let f = materialize(
+                    on_false,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                new_insts.push(NirInst::VSelect {
+                    dst,
+                    mask: m,
+                    on_true: t,
+                    on_false: f,
+                });
+                let root = eg.find(eclass);
+                emitted_ec.entry(root).or_insert(NirOperand::Value(dst));
+            }
+            AnchoredEvent::VReduce {
+                dst,
+                op,
+                vec,
+                eclass,
+            } => {
+                let v = materialize(
+                    vec,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                new_insts.push(NirInst::VReduce { dst, op, vec: v });
+                let root = eg.find(eclass);
+                emitted_ec.entry(root).or_insert(NirOperand::Value(dst));
+            }
+            AnchoredEvent::VExtract {
+                dst,
+                vec,
+                lane,
+                eclass,
+            } => {
+                let v = materialize(
+                    vec,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                new_insts.push(NirInst::VExtract { dst, vec: v, lane });
+                let root = eg.find(eclass);
+                emitted_ec.entry(root).or_insert(NirOperand::Value(dst));
+            }
+            AnchoredEvent::VShuffle {
+                dst,
+                lhs,
+                rhs,
+                indices,
+                eclass,
+            } => {
+                let l = materialize(
+                    lhs,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                let r = materialize(
+                    rhs,
+                    &mut new_insts,
+                    &mut emitted_ec,
+                    value_types,
+                    &mut pure_insts_out,
+                );
+                new_insts.push(NirInst::VShuffle {
+                    dst,
+                    lhs: l,
+                    rhs: r,
+                    indices,
+                });
                 let root = eg.find(eclass);
                 emitted_ec.entry(root).or_insert(NirOperand::Value(dst));
             }
@@ -2679,6 +3244,42 @@ pub(crate) fn for_each_used_value(inst: &NirInst, mut f: impl FnMut(ValueId)) {
             }
         }
         NirInst::SeqBufPush { elem, .. } => visit_op(elem, &mut f),
+        NirInst::VSplat { value, .. } => visit_op(value, &mut f),
+        NirInst::VLoad { slice, index, .. } => {
+            f(*slice);
+            visit_op(index, &mut f);
+        }
+        NirInst::VStore {
+            slice,
+            index,
+            value,
+        } => {
+            f(*slice);
+            visit_op(index, &mut f);
+            visit_op(value, &mut f);
+        }
+        NirInst::VBinOp { lhs, rhs, .. }
+        | NirInst::VCmp { lhs, rhs, .. }
+        | NirInst::VShuffle { lhs, rhs, .. } => {
+            visit_op(lhs, &mut f);
+            visit_op(rhs, &mut f);
+        }
+        NirInst::VFma { a, b, c, .. } => {
+            visit_op(a, &mut f);
+            visit_op(b, &mut f);
+            visit_op(c, &mut f);
+        }
+        NirInst::VSelect {
+            mask,
+            on_true,
+            on_false,
+            ..
+        } => {
+            visit_op(mask, &mut f);
+            visit_op(on_true, &mut f);
+            visit_op(on_false, &mut f);
+        }
+        NirInst::VReduce { vec, .. } | NirInst::VExtract { vec, .. } => visit_op(vec, &mut f),
     }
 }
 
@@ -2779,6 +3380,42 @@ pub(crate) fn apply_global_subst(func: &mut NirFunction, subst: &HashMap<ValueId
                     }
                 }
                 NirInst::SeqBufPush { elem, .. } => sub_op(elem),
+                NirInst::VSplat { value, .. } => sub_op(value),
+                NirInst::VLoad { slice, index, .. } => {
+                    sub_val(slice);
+                    sub_op(index);
+                }
+                NirInst::VStore {
+                    slice,
+                    index,
+                    value,
+                } => {
+                    sub_val(slice);
+                    sub_op(index);
+                    sub_op(value);
+                }
+                NirInst::VBinOp { lhs, rhs, .. }
+                | NirInst::VCmp { lhs, rhs, .. }
+                | NirInst::VShuffle { lhs, rhs, .. } => {
+                    sub_op(lhs);
+                    sub_op(rhs);
+                }
+                NirInst::VFma { a, b, c, .. } => {
+                    sub_op(a);
+                    sub_op(b);
+                    sub_op(c);
+                }
+                NirInst::VSelect {
+                    mask,
+                    on_true,
+                    on_false,
+                    ..
+                } => {
+                    sub_op(mask);
+                    sub_op(on_true);
+                    sub_op(on_false);
+                }
+                NirInst::VReduce { vec, .. } | NirInst::VExtract { vec, .. } => sub_op(vec),
             }
         }
         match &mut block.terminator {

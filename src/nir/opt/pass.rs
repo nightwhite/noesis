@@ -567,7 +567,15 @@ fn is_licm_hoistable(inst: &NirInst, func: &NirFunction) -> bool {
         | NirInst::ResIsOk { .. }
         | NirInst::ResUnwrapOk { .. }
         | NirInst::ResUnwrapErr { .. }
-        | NirInst::VecPack { .. } => true,
+        | NirInst::VecPack { .. }
+        | NirInst::VSplat { .. }
+        | NirInst::VBinOp { .. }
+        | NirInst::VFma { .. }
+        | NirInst::VCmp { .. }
+        | NirInst::VSelect { .. }
+        | NirInst::VReduce { .. }
+        | NirInst::VExtract { .. }
+        | NirInst::VShuffle { .. } => true,
         NirInst::BinOp { dst, op, rhs, .. } => {
             if matches!(op, NirBinOp::Div | NirBinOp::Rem) && !func.total_arith {
                 let is_int = matches!(
@@ -585,6 +593,8 @@ fn is_licm_hoistable(inst: &NirInst, func: &NirFunction) -> bool {
         | NirInst::SlotStore { .. }
         | NirInst::SliceLoad { .. }
         | NirInst::SliceStore { .. }
+        | NirInst::VLoad { .. }
+        | NirInst::VStore { .. }
         | NirInst::MulChecked { .. }
         | NirInst::Prefetch { .. }
         | NirInst::GuardLe { .. }
@@ -712,7 +722,16 @@ fn is_dce_removable(inst: &NirInst, total_arith: bool, value_types: &[NirType]) 
         | NirInst::ResUnwrapOk { .. }
         | NirInst::ResUnwrapErr { .. }
         | NirInst::Q8Load { .. }
-        | NirInst::VecPack { .. } => true,
+        | NirInst::VecPack { .. }
+        | NirInst::VSplat { .. }
+        | NirInst::VLoad { .. }
+        | NirInst::VBinOp { .. }
+        | NirInst::VFma { .. }
+        | NirInst::VCmp { .. }
+        | NirInst::VSelect { .. }
+        | NirInst::VReduce { .. }
+        | NirInst::VExtract { .. }
+        | NirInst::VShuffle { .. } => true,
         NirInst::BinOp { dst, op, rhs, .. } => {
             if matches!(op, NirBinOp::Div | NirBinOp::Rem) && !total_arith {
                 let is_int = matches!(
@@ -727,6 +746,7 @@ fn is_dce_removable(inst: &NirInst, total_arith: bool, value_types: &[NirType]) 
         }
         // Strictly preserved effectful, capability, contract, and telemetry ops:
         NirInst::SliceStore { .. }
+        | NirInst::VStore { .. }
         | NirInst::SlotStore { .. }
         | NirInst::Call { .. }
         | NirInst::GuardLe { .. }
@@ -870,12 +890,14 @@ pub fn compact_values(func: &mut NirFunction) {
                     map_op(rhs);
                 }
                 NirInst::GuardPow2 { op } => map_op(op),
-                NirInst::ArenaAlloc { dst, arena, count } => {
+                NirInst::ArenaAlloc {
+                    dst, arena, count, ..
+                } => {
                     map_val(dst);
                     map_val(arena);
                     map_op(count);
                 }
-                NirInst::OwnAlloc { dst, count } => {
+                NirInst::OwnAlloc { dst, count, .. } => {
                     map_val(dst);
                     map_op(count);
                 }
@@ -943,6 +965,52 @@ pub fn compact_values(func: &mut NirFunction) {
                     for it in items {
                         map_op(it);
                     }
+                }
+                NirInst::VSplat { dst, value } => {
+                    map_val(dst);
+                    map_op(value);
+                }
+                NirInst::VLoad { dst, slice, index } => {
+                    map_val(dst);
+                    map_val(slice);
+                    map_op(index);
+                }
+                NirInst::VStore {
+                    slice,
+                    index,
+                    value,
+                } => {
+                    map_val(slice);
+                    map_op(index);
+                    map_op(value);
+                }
+                NirInst::VBinOp { dst, lhs, rhs, .. }
+                | NirInst::VCmp { dst, lhs, rhs, .. }
+                | NirInst::VShuffle { dst, lhs, rhs, .. } => {
+                    map_val(dst);
+                    map_op(lhs);
+                    map_op(rhs);
+                }
+                NirInst::VFma { dst, a, b, c } => {
+                    map_val(dst);
+                    map_op(a);
+                    map_op(b);
+                    map_op(c);
+                }
+                NirInst::VSelect {
+                    dst,
+                    mask,
+                    on_true,
+                    on_false,
+                } => {
+                    map_val(dst);
+                    map_op(mask);
+                    map_op(on_true);
+                    map_op(on_false);
+                }
+                NirInst::VReduce { dst, vec, .. } | NirInst::VExtract { dst, vec, .. } => {
+                    map_val(dst);
+                    map_op(vec);
                 }
                 NirInst::SeqBufPush { elem, .. } => map_op(elem),
                 NirInst::SeqBufFinish { dst, .. } => map_val(dst),

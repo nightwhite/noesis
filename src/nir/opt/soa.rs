@@ -57,9 +57,10 @@ pub struct SoaSchemaReport {
 pub fn scalar_size_align(ty: ScalarType) -> (usize, usize) {
     match ty {
         ScalarType::Bool | ScalarType::I8 | ScalarType::U8 => (1, 1),
-        ScalarType::I16 | ScalarType::U16 => (2, 2),
+        ScalarType::I16 | ScalarType::U16 | ScalarType::F16 | ScalarType::BF16 => (2, 2),
         ScalarType::I32 | ScalarType::U32 | ScalarType::F32 => (4, 4),
         ScalarType::I64 | ScalarType::U64 | ScalarType::Usize | ScalarType::F64 => (8, 8),
+        ScalarType::I128 | ScalarType::U128 => (16, 16),
     }
 }
 
