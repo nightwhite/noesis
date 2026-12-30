@@ -26,6 +26,7 @@ pub mod net_std;
 pub mod nir;
 pub mod parallel;
 pub mod parser;
+pub mod release_matrix;
 pub mod sec_std;
 pub mod selfhost;
 pub mod sync_os;
