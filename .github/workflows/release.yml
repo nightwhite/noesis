@@ -115,7 +115,7 @@ jobs:
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
-          cargo build --release --locked --target "${{ matrix.target }}" --bin noesis
+          cargo build --release --offline --target "${{ matrix.target }}" --bin noesis
 
       - name: Smoke-test embedded SKILL.md & CLI on native runner
         if: matrix.can_run_native

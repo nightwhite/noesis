@@ -1010,7 +1010,7 @@ impl SignedRegistryServer {
     }
 
     pub fn requests_served(&self) -> u64 {
-        self.requests_served.load(Ordering::Relaxed)
+        self.requests_served.load(Ordering::Acquire)
     }
 
     pub fn capsule_count(&self) -> usize {
@@ -1164,11 +1164,11 @@ fn serve_registry_connection(
                     if write_response_into_buf(&resp, keep_alive, is_head, &mut tx_buf).is_err() {
                         break;
                     }
+                    requests_served.fetch_add(1, Ordering::Release);
                     match stream.write_all_owned(&mut ring, tx_buf) {
                         Ok(returned) => tx_buf = returned,
                         Err(_) => break,
                     }
-                    requests_served.fetch_add(1, Ordering::Relaxed);
 
                     valid_start += parsed.consumed;
                     if valid_start == valid_end {
