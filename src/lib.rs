@@ -18,6 +18,7 @@ pub mod io_pal;
 pub mod ir;
 pub mod jit;
 pub mod lens;
+pub mod lockpkg;
 pub mod mcp;
 pub mod net_std;
 pub mod nir;
