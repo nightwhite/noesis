@@ -348,10 +348,10 @@ fn serve_baseline_connection(stream: TcpStream, shared: &BaselineShared) {
         let is_head = req.method == "HEAD";
         let (code, reason, body) = dispatch_baseline(&req, shared);
         let wire = format_http_response(code, reason, keep_alive, is_head, &body);
+        shared.requests_served.fetch_add(1, Ordering::Release);
         if writer.write_all(wire.as_bytes()).is_err() {
             break;
         }
-        shared.requests_served.fetch_add(1, Ordering::Relaxed);
 
         if !keep_alive {
             break;

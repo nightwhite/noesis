@@ -34,6 +34,11 @@
 - **原生列式 `SoA`、扩展数值与可移植 SIMD**：一等 `schema`/`soa_ro`/`soa_mut` 列式数据表、`align(16|32|64)` 缓存行对齐、`i8..i128` / `u8..u128` / `f16` / `bf16` / `f32` / `f64` 完整机器类型、零 UB 位/饱和/高位乘法原语，以及原生降级到 AVX-512 / AVX2 / NEON / WASM SIMD128 的 `vec<T, Lanes>`。
 - **统一 `NIR`、纯 Rust E-Graph 超优化器与无损 `.noeb` v2**：将通用系统模块与紧凑条件反射胶囊统一为显式 CFG/SSA `NIR`，内置纯 Rust BLAKE3-256 语义哈希、无损 `.noeb` v2 二进制编解码、等价饱和 FMA/位掩码/CSE 重写、LICM、Auto-SoA 分析与值域窄 SIMD 条带化规划。
 - **零开销通用前端**：多文件 `use` 模块与 `pub` 可见性/循环依赖检测、编译期单态化泛型与泛型 `SoA`、任意嵌套 `struct` 与 `[T; N]`、多载荷穷尽 `enum`/`match`、`interface`/`impl`、`fn` 指针与显式闭包、运行时 `dyn<Interface>`、`.rodata` 常量表、`cfg(...)` 条件编译，以及零 `unsafe` 的 RFC 3629 UTF-8 `str`。
+- **生产级 `noesis::core`（`no_std`）与 `noesis::std` 标准库**：
+  - **`noesis::core`（`no_std`、0 `unsafe`、0 libc）**：9 个纯 Noesis `!N2` 模块（`arena_vec`、`swisstable`、`btree`、`sort`、`json_tape`、`lz4`、`blake3`、`utf8`、`q8_tensor`），原生编译至宿主共享库与裸机 ELF 目标文件。
+  - **多核工作窃取并发与零拷贝完成环异步运行时**：零依赖 Chase-Lev 工作窃取线程池（`par_for`/`par_reduce`/`par_join`、`atomic<u32|u64>` 与编译期 `E3007` 数据竞争证明）、Linux `io_uring`/`epoll` + macOS `kqueue` + Windows `IOCP` 完成环、`OwnedBuf` 零拷贝移交与零 `Pin` 有界 `ArenaExecutor` 协程调度器。
+  - **完整系统、网络、安全与数据标准库**：`std::sync`（`Mutex`/`RwLock`/无锁 MPMC `Channel`/`Barrier`/`Once`/TLS）、`std::net`（TCP/UDP/Unix Socket）、零拷贝 `std::fs` 与 `std::http`（HTTP/1.1 Keep-Alive/Chunked 服务端与客户端）、进程/环境变量/POSIX+Windows 路径/信号/定时器，以及 `#![forbid(unsafe_code)]` TLS 1.3/HTTPS、OS CSPRNG、恒定时间 `SHA-256`/`HKDF`/`ChaCha20-Poly1305`/`X25519`/`Ed25519`、`LZ4`/`Gzip`/`Zstd` 流式压缩、零分配格式化与线性时间防 ReDoS 正则引擎。
+  - **能力隔离的 `trusted` 硬件与 FFI 边界**：应用层默认 0 `unsafe` / 0 `trusted`（`E3008` 强制拦截），仅面向内核/驱动/C 互操作开放显式能力门控的 `!N2 trusted` 模块（`extern "C"`、`repr(C)`、`volatile` MMIO、结构化内联 `asm`）并输出 `noesis lens` 审计证书。
 - **单二进制 AI 原生工具链（`noesis skills`、`noesis mcp`、`noesis mask`、`noesis tune`）**：
   - **零额外安装的 Agent 集成**：单文件零依赖二进制内置 `noesis skills` 直接输出通用 Coding Agent `SKILL.md`（支持可选 `noesis skills install`），内置 `noesis mcp` 直接提供零依赖 stdio JSON-RPC MCP 服务（`noesis_check` / `noesis_mask` / `noesis_jit_run` / `noesis_build` / `noesis_tune` / `noesis_lens` / `noesis_skills`）。
   - **类型与寄存器状态感知受限解码（`MaskEngine`）**：支持任意 BPE/字节前缀增量验证，在 Token 采样期实时约束语法、已定义 SSA 寄存器、操作数类型、读写能力与 `own<T>` 线性所有权。
@@ -44,9 +49,10 @@
 
 ## 原生性能实测：Noesis 原生机器码 vs. Rust (`rustc -O3`)
 
-本地一键复现全部七大内核基准或十任务 [`Noesis-Bench` 评测榜单](bench/leaderboard/LEADERBOARD.md)（双方均开启 `-O3` 与完整宿主硬件 AVX-512/NEON 指令集 `-C target-cpu=native` / `-march=native`）：
+本地一键复现全部七大内核基准、十任务 [`Noesis-Bench` 评测榜单](bench/leaderboard/LEADERBOARD.md) 以及多核全栈 [`HTTP/Vector-KV 服务端压测`](bench/leaderboard/SERVER_SHOWCASE.md)（双方均开启 `-O3` 与完整宿主硬件 AVX-512/NEON 指令集 `-C target-cpu=native` / `-march=native`）：
 
 ```bash
+RUSTFLAGS="-C target-cpu=native" cargo run --release --example server_showcase
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example noesis_bench
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_vs_rust
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_json
@@ -54,7 +60,9 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_swisstable
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_sort
 ```
 
-实测环境：Intel Xeon Platinum 8581C（`x86_64` AVX-512, Clang 18.1.3 / `rustc 1.100.0`），**Noesis 全程 0 `unsafe`**，**10/10 通用任务全面快于安全 Rust（几何平均加速比 `1.87x`）**，**310 处热循环越界检查在编译期静态证明并 100% 消除**：
+实测环境：Intel Xeon Platinum 8581C（`x86_64` AVX-512, Linux `io_uring`, Clang 18.1.3 / `rustc 1.100.0`），**Noesis 全程 0 `unsafe`**：
+- **多核全栈 HTTP/1.1 + JSON + SwissTable KV + `@Q8` 向量检索服务端**：综合 QPS 几何平均超越安全 Rust 基线 **2.06x**（混合全栈 **107,162 QPS** vs 37,537 QPS，P99 延迟低 **7.41x**：**126.2 µs** vs 935.4 µs；24,000 次持续压测预热后 RSS 增长 **+0 KiB**，单请求 Arena 归零无泄漏）。
+- **十任务系统基准（`Noesis-Bench`）**：**10/10** 通用任务全面快于安全 Rust（几何平均加速比 **1.87x**，编译期静态消除 **310** 处越界检查）。
 
 | 七大通用系统领域基准任务 | Rust (`rustc -O3 -C target-cpu=native`) | Noesis 原生编译 (`0 unsafe`, `0 越界检查`) | 相对 Rust 加速比 | 核心胜出原理 |
 | :--- | :---: | :---: | :---: | :--- |

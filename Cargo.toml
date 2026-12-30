@@ -1,6 +1,6 @@
 [package]
 name = "noesis"
-version = "0.5.0"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.75"
 description = "Noesis (Νόησις): A post-human general systems programming language — zero-shot native to every LLM, provably memory/bounds-safe, faster than idiomatic Rust."

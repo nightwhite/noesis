@@ -35,6 +35,11 @@ When **AI Coding Agents** become the primary authors of systems software, those 
 - **Native Columnar `SoA`, Portable SIMD & Extended Numerics**: First-class `schema`/`soa_ro`/`soa_mut` tables, explicit `align(16|32|64)`, `i8..i128` / `u8..u128` / `f16` / `bf16` / `f32` / `f64`, zero-UB bit/saturating/widening intrinsics (`clz`/`ctz`/`bswap`/`bitrev`/`rotl`/`rotr`/`add_sat`/`sub_sat`/`mul_hi`), and portable `vec<T, Lanes>` vectors lowering directly to AVX-512 / AVX2 / NEON / WASM SIMD128.
 - **Unified `NIR`, Pure-Rust E-Graph Superoptimizer & `.noeb` v2**: Single canonical typed CFG/SSA IR unifying systems modules and compact reflex capsules, equipped with pure-Rust BLAKE3-256 structural hashing, lossless `.noeb` v2 binary capsules, equality-saturation FMA/bitmask/CSE rewriting, LICM, Auto-SoA analysis, and value-range narrow-lane SIMD strip-mining.
 - **Complete Zero-Overhead Systems Frontend**: Multi-file `use` imports with `pub` visibility & cycle detection, monomorphized generics & generic `SoA`, nested value structs, `[T; N]`, exhaustive `enum`/`match`, `interface`/`impl`, `fn` pointers, explicit-capture closures, runtime `dyn<Interface>`, `.rodata` constant tables, `cfg(...)`, and formally verified RFC 3629 UTF-8 `str`.
+- **Production `noesis::core` (`no_std`) & `noesis::std` Standard Libraries**:
+  - **`noesis::core` (`no_std`, 0 `unsafe`, 0 libc)**: 9 pure-Noesis `!N2` modules (`arena_vec`, `swisstable`, `btree`, `sort`, `json_tape`, `lz4`, `blake3`, `utf8`, `q8_tensor`) compiling cleanly to both host native libraries and freestanding bare-metal ELF `.o` objects.
+  - **Multi-Core Work-Stealing & Async Completion-Ring Runtime**: Zero-dependency Chase-Lev work-stealing pool (`par_for`, `par_reduce`, `par_join`, `atomic<u32|u64>` with compile-time `E3007` data-race freedom), native Linux `io_uring` / `epoll` + macOS `kqueue` + Windows `IOCP` completion rings with move-only zero-copy `OwnedBuf` and zero-`Pin` bounded `ArenaExecutor` coroutines.
+  - **Complete OS, Networking, Security & Data Stdlib**: `std::sync` (`Mutex`/`RwLock`/lock-free MPMC `Channel`/`Barrier`/`Once`/TLS), `std::net` (TCP/UDP/Unix sockets), `std::fs`, zero-copy `std::http` (HTTP/1.1 keep-alive/chunked server & client), `std::process`/`env`/`path`/`signal`/`timers`, plus `#![forbid(unsafe_code)]` TLS 1.3/HTTPS, OS CSPRNG, constant-time `SHA-256`/`HKDF`/`ChaCha20-Poly1305`/`X25519`/`Ed25519`, streaming `LZ4`/`Gzip`/`Zstd`, zero-alloc UTF-8 formatting, and ReDoS-immune linear-time `Regex`.
+  - **Isolated `trusted` Hardware & FFI PAL Boundary**: Preserves `0 unsafe` / `0 trusted` in application code (`E3008` enforced by default) while offering capability-gated `!N2 trusted` modules (`extern "C"`, `repr(C)`, `volatile` MMIO, structured inline `asm`) with BLAKE3 manifest pinning and `noesis lens` audit certificates.
 - **AI-Native Single-Binary Toolchain (`noesis skills`, `noesis mcp`, `noesis mask`, `noesis tune`)**:
   - **Zero-Install Agent Integration**: Built-in `noesis skills` emits the universal Coding Agent `SKILL.md` directly from the single binary (plus optional `noesis skills install`), and built-in `noesis mcp` serves a zero-dependency stdio JSON-RPC MCP server (`noesis_check`, `noesis_mask`, `noesis_jit_run`, `noesis_build`, `noesis_tune`, `noesis_lens`, `noesis_skills`).
   - **Stateful Type- & Register-Aware Constrained Decoding (`MaskEngine`)**: Incremental byte/BPE prefix automaton enforcing syntax, defined SSA registers, operand types, capability rules, and linear `own<T>` ownership during LLM token generation.
@@ -45,9 +50,10 @@ When **AI Coding Agents** become the primary authors of systems software, those 
 
 ## Native Benchmarks: Noesis vs. Rust (`rustc -O3`)
 
-Reproduce the 7-domain kernel suite or the full 10-task [`Noesis-Bench` Leaderboard](bench/leaderboard/LEADERBOARD.md) on your own hardware (both `rustc` and Noesis compiled with `-O3` and `-C target-cpu=native` / `-march=native`):
+Reproduce the 7-domain kernel suite, the 10-task [`Noesis-Bench` Leaderboard](bench/leaderboard/LEADERBOARD.md), or the multi-core [`HTTP/Vector-KV Server Showcase`](bench/leaderboard/SERVER_SHOWCASE.md) on your own hardware (both `rustc` and Noesis compiled with `-O3` and `-C target-cpu=native` / `-march=native`):
 
 ```bash
+RUSTFLAGS="-C target-cpu=native" cargo run --release --example server_showcase
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example noesis_bench
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_vs_rust
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_json
@@ -55,7 +61,9 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_swisstable
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_sort
 ```
 
-Measured on Intel Xeon Platinum 8581C (`x86_64`, AVX-512, Clang 18.1.3 vs `rustc 1.100.0`), **0 `unsafe` blocks in Noesis**, **10/10 tasks faster than Safe Rust (`1.87x` geometric mean)** and **310 inner-loop bounds checks statically proven & eliminated**:
+Measured on Intel Xeon Platinum 8581C (`x86_64`, AVX-512, Linux `io_uring`, Clang 18.1.3 vs `rustc 1.100.0`), **0 `unsafe` blocks in Noesis**:
+- **Full-Stack Multi-Core HTTP/1.1 + JSON + SwissTable KV + `@Q8` Vector Server**: **2.06x** geometric-mean QPS speedup vs. idiomatic Safe Rust (**107,162 QPS** vs. 37,537 QPS on mixed workload; **7.41x** lower P99 latency: **126.2 µs** vs. 935.4 µs; **+0 KiB** post-warmup RSS delta across 24,000 sustained requests via per-request Arena reset).
+- **10-Task Systems Suite (`Noesis-Bench`)**: **10/10** tasks faster than Safe Rust (**1.87x** geometric mean, **310** inner-loop bounds checks statically proven & eliminated).
 
 | Systems Domain & Workload | Rust (`rustc -O3 -C target-cpu=native`) | Noesis Native (`0 unsafe`, `0 bounds-check`) | Speedup vs. Rust | Key Zero-Unsafe Proof & Mechanism |
 | :--- | :---: | :---: | :---: | :--- |
@@ -148,6 +156,14 @@ end
 
 ## Architecture & Repository Map
 
+- **`stdlib/core/` & `src/core_lib/` — `noesis::core` (`no_std` Pure-Noesis Standard Library)**:
+  - 9 zero-`unsafe`, zero-libc `!N2` modules (`arena_vec`, `swisstable`, `btree`, `sort`, `json_tape`, `lz4`, `blake3`, `utf8`, `q8_tensor`) & `CoreModuleLoader`.
+- **`src/parallel/`, `src/io_pal/`, `src/sync_os/`, `src/net_std/`, `src/sec_std/` — `noesis::std` Runtime & Standard Library**:
+  - [`src/parallel/`](src/parallel/mod.rs) — Chase-Lev work-stealing pool (`par_for`/`par_reduce`/`par_join`), `atomic<u32|u64>`, compile-time `E3007` data-race verifier.
+  - [`src/io_pal/`](src/io_pal/mod.rs) — OS PAL, move-only `OwnedBuf`, Linux `io_uring` / `epoll` & macOS `kqueue` completion rings, zero-`Pin` bounded `ArenaExecutor`.
+  - [`src/sync_os/`](src/sync_os/mod.rs) — `Mutex`/`RwLock`/`Barrier`/`Once`/MPMC `Channel`/TLS, `ProcessCommand`, POSIX/Windows `NoesisPath`, signals, `TimerWheel`, Windows `IOCP` & MSVC ABI.
+  - [`src/net_std/`](src/net_std/mod.rs) — Async TCP/UDP/Unix sockets, zero-copy `fs`, zero-copy HTTP/1.1 parser/server/client, ISO-8601 `time` & structured `log`.
+  - [`src/sec_std/`](src/sec_std/mod.rs) — `#![forbid(unsafe_code)]` OS CSPRNG, `SHA-256`/`HKDF`/`ChaCha20-Poly1305`/`X25519`/`Ed25519`, RFC 8446 TLS 1.3 & HTTPS, `LZ4`/`Gzip`/`Zstd`, zero-alloc formatter & linear-time `Regex`.
 - **`src/jit/` — Tier-1 Sub-Millisecond Native `x86_64` JIT**:
   - [`x86_64.rs`](src/jit/x86_64.rs), [`lower.rs`](src/jit/lower.rs), [`abi.rs`](src/jit/abi.rs), [`memory.rs`](src/jit/memory.rs), [`runtime.rs`](src/jit/runtime.rs) — Pure-Rust `x86_64` encoder, System V ABI lowering, strict W^X `mmap`/`mprotect` pages, and dynamic invocation harness.
 - **`src/nir/` — Unified IR, Binary Codec, E-Graph Superoptimizer & Direct LLVM 18 Backend**:
@@ -160,16 +176,16 @@ end
   - [`dual.rs`](src/tune/dual.rs), [`autodiff.rs`](src/tune/autodiff.rs), [`cmaes.rs`](src/tune/cmaes.rs), [`reflex.rs`](src/tune/reflex.rs) — Forward-mode `Dual64` AutoDiff over `NIR`, pure-Rust Hansen CMA-ES, and `@Q8`/`@Q4` quantization-aware tuning.
 - **`src/mcp/` & `skills/noesis/` — Single-Binary Coding Agent Integration**:
   - [`protocol.rs`](src/mcp/protocol.rs), [`tools.rs`](src/mcp/tools.rs), [`skills.rs`](src/mcp/skills.rs), [`SKILL.md`](skills/noesis/SKILL.md) — Built-in `noesis skills` & stdio JSON-RPC `noesis mcp` server.
-- **`src/sys/frontend/` — General-Purpose Systems Frontend**:
+- **`src/sys/frontend/` — General-Purpose Systems Frontend & Isolated `trusted` PAL**:
   - [`modules.rs`](src/sys/frontend/modules.rs), [`generics.rs`](src/sys/frontend/generics.rs), [`enums.rs`](src/sys/frontend/enums.rs), [`utf8.rs`](src/sys/frontend/utf8.rs) — Multi-file `use` modules, monomorphized generics & generic SoA, tagged `enum`/`match`, and RFC 3629 UTF-8 `str`.
-  - [`structs.rs`](src/sys/frontend/structs.rs), [`closures.rs`](src/sys/frontend/closures.rs), [`cfg_const.rs`](src/sys/frontend/cfg_const.rs) — Nested value structs, `[T; N]`, `interface`/`impl`, `fn` pointers, explicit-capture closures, `dyn<I>`, `.rodata` tables, and `cfg(...)`.
+  - [`structs.rs`](src/sys/frontend/structs.rs), [`closures.rs`](src/sys/frontend/closures.rs), [`cfg_const.rs`](src/sys/frontend/cfg_const.rs), [`trusted.rs`](src/sys/frontend/trusted.rs) — Nested value structs, `[T; N]`, `interface`/`impl`, `fn` pointers, explicit-capture closures, `dyn<I>`, `.rodata` tables, `cfg(...)`, and capability-gated `!N2 trusted` FFI/MMIO/`asm`.
 - **`src/sys/` — Core Compiler, Formal Verifier & AI Toolchain**:
   - [`ast.rs`](src/sys/ast.rs) & [`parser.rs`](src/sys/parser.rs) — Core `!N2` AST & parser (`i8..i128`, `u8..u128`, `f16`/`bf16`/`f32`/`f64`, `ro`/`mut`/`own`/`soa`/`res`/`arena`/`vec<T,L>`, `requires`/`ensures`, `align(N)`).
   - [`prover.rs`](src/sys/prover.rs) & [`octagon.rs`](src/sys/octagon.rs) — `2N × 2N` Octagon/Presburger relational bounds solver, linear capability & `own<T>` ownership checker, cross-function contract verifier, and SIMD bounds prover.
   - [`codegen.rs`](src/sys/codegen.rs) — C11 fallback backend & Safe Rust / C FFI wrapper generator.
   - [`mask.rs`](src/sys/mask.rs), [`mask_engine.rs`](src/sys/mask_engine.rs), [`diag.rs`](src/sys/diag.rs), [`lens.rs`](src/sys/lens.rs) — GBNF & stateful type/register-aware constrained decoding, counterexample-witness 1-turn self-healing diagnostics, and formal audit certificates.
-- **`bench/` — Public `Noesis-Bench` Suite & Reproducible Leaderboard**:
-  - [`bench/noesis_bench/`](bench/noesis_bench/mod.rs) · [`bench/leaderboard/LEADERBOARD.md`](bench/leaderboard/LEADERBOARD.md)
+- **`bench/` — `Noesis-Bench` & Multi-Core Server Showcase**:
+  - [`bench/noesis_bench/`](bench/noesis_bench/mod.rs) · [`bench/leaderboard/LEADERBOARD.md`](bench/leaderboard/LEADERBOARD.md) · [`bench/leaderboard/SERVER_SHOWCASE.md`](bench/leaderboard/SERVER_SHOWCASE.md)
 - **`src/` — Compact Reflex Capsule Runtime**:
   - [`ir.rs`](src/ir.rs), [`parser.rs`](src/parser.rs), [`binary.rs`](src/binary.rs), [`vm.rs`](src/vm.rs), [`lens.rs`](src/lens.rs) — `!N1` prefix SSA IR, `.noeb` v1 codec, and fuel-metered telemetry VM.
 - **`docs/` — Specification & Architecture**:
