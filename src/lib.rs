@@ -21,6 +21,7 @@ pub mod net_std;
 pub mod nir;
 pub mod parallel;
 pub mod parser;
+pub mod sync_os;
 pub mod sys;
 pub mod tune;
 pub mod vm;
