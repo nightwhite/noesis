@@ -271,6 +271,77 @@ fn parse_block<'a>(
                 stmts.push(Stmt::GuardLe { lhs, rhs });
                 *pos += 1;
             }
+            "guard_pow2" => {
+                // `guard_pow2 <usize_op>`
+                if toks.len() != 2 {
+                    return Err(SysParseError {
+                        line: line_no,
+                        message: "syntax: `guard_pow2 <usize_operand>`".to_string(),
+                    });
+                }
+                let op = parse_operand(line_no, toks[1])?;
+                stmts.push(Stmt::GuardPow2 { op });
+                *pos += 1;
+            }
+            "arena_alloc" => {
+                // `arena_alloc %dst:mut<T> %arena <count_op>`
+                if toks.len() != 4 {
+                    return Err(SysParseError {
+                        line: line_no,
+                        message: "syntax: `arena_alloc %dst:mut<T> %arena <count_operand>`"
+                            .to_string(),
+                    });
+                }
+                let (reg_part, ty_part) = toks[1].split_once(':').ok_or_else(|| SysParseError {
+                    line: line_no,
+                    message: format!(
+                        "`arena_alloc` target `{}` must declare `%<id>:mut<T>`",
+                        toks[1]
+                    ),
+                })?;
+                let dst_reg = parse_reg_id(line_no, reg_part)?;
+                let elem_ty = match SysType::parse(ty_part) {
+                    Some(SysType::MutSlice(t)) => t,
+                    _ => {
+                        return Err(SysParseError {
+                            line: line_no,
+                            message: format!(
+                                "`arena_alloc` target type `{ty_part}` must be `mut<T>`"
+                            ),
+                        });
+                    }
+                };
+                let arena_reg = parse_reg_id(line_no, toks[2])?;
+                let count = parse_operand(line_no, toks[3])?;
+                stmts.push(Stmt::ArenaAlloc {
+                    dst_reg,
+                    elem_ty,
+                    arena_reg,
+                    count,
+                });
+                *pos += 1;
+            }
+            "split_mut" => {
+                // `split_mut %src <mid_op> -> %left %right`
+                if toks.len() != 6 || toks[3] != "->" {
+                    return Err(SysParseError {
+                        line: line_no,
+                        message: "syntax: `split_mut %src <mid_operand> -> %left %right`"
+                            .to_string(),
+                    });
+                }
+                let src_reg = parse_reg_id(line_no, toks[1])?;
+                let mid = parse_operand(line_no, toks[2])?;
+                let left_reg = parse_reg_id(line_no, toks[4])?;
+                let right_reg = parse_reg_id(line_no, toks[5])?;
+                stmts.push(Stmt::SplitMut {
+                    src_reg,
+                    mid,
+                    left_reg,
+                    right_reg,
+                });
+                *pos += 1;
+            }
             "st" => {
                 // `st %mut_slice <idx> <val>`
                 if toks.len() != 4 {
@@ -412,6 +483,26 @@ fn parse_block<'a>(
                     else_body,
                 });
             }
+            "break_loop" => {
+                if toks.len() != 1 {
+                    return Err(SysParseError {
+                        line: line_no,
+                        message: "syntax: `break_loop` takes no operands".to_string(),
+                    });
+                }
+                stmts.push(Stmt::Break);
+                *pos += 1;
+            }
+            "continue_loop" => {
+                if toks.len() != 1 {
+                    return Err(SysParseError {
+                        line: line_no,
+                        message: "syntax: `continue_loop` takes no operands".to_string(),
+                    });
+                }
+                stmts.push(Stmt::Continue);
+                *pos += 1;
+            }
             "ret" => {
                 if toks.len() == 1 {
                     stmts.push(Stmt::Return(None));
@@ -506,7 +597,14 @@ fn parse_reduce_kind(op: &str) -> Option<ReduceKind> {
 
 fn contains_side_effects(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| match s {
-        Stmt::Store { .. } | Stmt::Return(_) | Stmt::GuardLe { .. } => true,
+        Stmt::Store { .. }
+        | Stmt::Return(_)
+        | Stmt::GuardLe { .. }
+        | Stmt::GuardPow2 { .. }
+        | Stmt::ArenaAlloc { .. }
+        | Stmt::SplitMut { .. }
+        | Stmt::Break
+        | Stmt::Continue => true,
         Stmt::ForRange { body, .. } | Stmt::WhileLt { body, .. } => contains_side_effects(body),
         Stmt::If {
             then_body,
@@ -539,7 +637,7 @@ fn parse_reduce_body(
     if contains_side_effects(&body) {
         return Err(SysParseError {
             line: open_line,
-            message: "associative `reduce_*` body must be side-effect-free (`st`, `ret`, `guard` forbidden)"
+            message: "associative `reduce_*` body must be side-effect-free (`st`, `ret`, `guard`, `guard_pow2`, `arena_alloc`, `split_mut`, `break_loop`, `continue_loop` forbidden)"
                 .to_string(),
         });
     }

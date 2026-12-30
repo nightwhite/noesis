@@ -126,6 +126,8 @@ pub enum SysType {
     RoSlice(ScalarType),
     /// Exclusive mutable linear slice capability (`*mut T, len`), guaranteed `restrict` (`noalias`).
     MutSlice(ScalarType),
+    /// Linear bump-allocation memory region (`*mut u8, len` + function-local offset cursor).
+    Arena,
     /// Void return type for side-effecting buffer kernels.
     Void,
 }
@@ -134,6 +136,9 @@ impl SysType {
     pub fn parse(s: &str) -> Option<Self> {
         if s == "void" {
             return Some(Self::Void);
+        }
+        if s == "arena" {
+            return Some(Self::Arena);
         }
         if let Some(inner) = s.strip_prefix("ro<").and_then(|x| x.strip_suffix('>')) {
             return ScalarType::parse(inner).map(Self::RoSlice);
@@ -149,6 +154,7 @@ impl SysType {
             Self::Scalar(s) => s.name().to_string(),
             Self::RoSlice(s) => format!("ro<{}>", s.name()),
             Self::MutSlice(s) => format!("mut<{}>", s.name()),
+            Self::Arena => "arena".to_string(),
             Self::Void => "void".to_string(),
         }
     }
@@ -281,6 +287,26 @@ pub enum Stmt {
     /// Entry/control guard `guard <= <lhs> <rhs>`: emits a single branch outside hot loops
     /// returning safe zero/void if violated, and grants the Symbolic Bounds Prover `lhs <= rhs`!
     GuardLe { lhs: Operand, rhs: Operand },
+    /// Entry/control guard `guard_pow2 <usize_op>`: verifies `x >= 1 && (x & (x - 1)) == 0`,
+    /// returning safe zero/void if violated, and grants the prover `pow2(x)` and `1 <= x`.
+    GuardPow2 { op: Operand },
+    /// Linear bump allocation from an `arena` capability region:
+    /// `arena_alloc %dst:mut<T> %arena <count_op>`
+    ArenaAlloc {
+        dst_reg: u32,
+        elem_ty: ScalarType,
+        arena_reg: u32,
+        count: Operand,
+    },
+    /// Disjoint linear mutable slice partitioning:
+    /// `split_mut %src <mid_op> -> %left %right`
+    /// Consumes `%src` (`mut<T>`) and yields two disjoint `mut<T>` slices.
+    SplitMut {
+        src_reg: u32,
+        mid: Operand,
+        left_reg: u32,
+        right_reg: u32,
+    },
     /// SSA immutable value binding `%reg:ScalarType = <Rhs>`
     Let { reg: u32, ty: ScalarType, rhs: Rhs },
     /// Explicit mutable stack binding `var %reg:ScalarType = <init_op>` (Rust `let mut` equivalent;
@@ -321,6 +347,10 @@ pub enum Stmt {
         then_body: Vec<Stmt>,
         else_body: Vec<Stmt>,
     },
+    /// Structured loop exit `break_loop` (valid inside `for_range` and `while_lt`, forbidden in `reduce_*`).
+    Break,
+    /// Structured loop continuation `continue_loop` (valid inside `for_range` and `while_lt`, forbidden in `reduce_*`).
+    Continue,
     /// Function return `ret [<op>]`
     Return(Option<Operand>),
 }

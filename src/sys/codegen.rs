@@ -179,6 +179,12 @@ fn c_fn_prototype(f: &Function, prefix: &str, with_restrict: bool) -> String {
                     p.reg
                 ));
             }
+            SysType::Arena => {
+                args.push(format!(
+                    "uint8_t *{} r{}_ptr, size_t r{}_len",
+                    restrict_kw, p.reg, p.reg
+                ));
+            }
             SysType::Void => {}
         }
     }
@@ -201,6 +207,10 @@ fn emit_c_function(
     let mut reg_types: HashMap<u32, SysType> = HashMap::new();
     for p in &f.params {
         reg_types.insert(p.reg, p.ty);
+        if p.ty == SysType::Arena {
+            out.push_str(&format!("  size_t r{}_off = 0;\n", p.reg));
+            out.push_str(&format!("  (void)r{}_off;\n", p.reg));
+        }
     }
 
     let mut fn_map: HashMap<&str, &Function> = HashMap::new();
@@ -214,6 +224,7 @@ fn emit_c_function(
         fn_map,
         prefix,
         reg_types,
+        add_const_noovf: std::collections::HashSet::new(),
         tmp_counter: 0,
     };
     cg.emit_stmts(out, &f.body, 1);
@@ -226,6 +237,8 @@ struct FnCodegen<'a> {
     fn_map: HashMap<&'a str, &'a Function>,
     prefix: &'a str,
     reg_types: HashMap<u32, SysType>,
+    /// Tracks `usize` registers formed via `add base K` (`K >= 1`) that carry `r{reg}_noovf`.
+    add_const_noovf: std::collections::HashSet<u32>,
     tmp_counter: usize,
 }
 
@@ -283,9 +296,75 @@ impl<'a> FnCodegen<'a> {
                 Stmt::GuardLe { lhs, rhs } => {
                     let a = self.fmt_op(lhs, ScalarType::Usize);
                     let b = self.fmt_op(rhs, ScalarType::Usize);
+                    let lhs_ovf = match lhs {
+                        Operand::Reg(r) if self.add_const_noovf.contains(r) => Some(*r),
+                        _ => None,
+                    };
+                    let rhs_ovf =
+                        matches!(rhs, Operand::Reg(r) if self.add_const_noovf.contains(r));
+                    let cond = match (lhs_ovf, rhs_ovf) {
+                        (Some(r), false) => format!("(r{r}_noovf && ({a} <= {b}))"),
+                        _ => format!("({a} <= {b})"),
+                    };
                     out.push_str(&format!(
-                        "{pad}if (__builtin_expect(!({a} <= {b}), 0)) {{ {} }}\n",
+                        "{pad}if (__builtin_expect(!{cond}, 0)) {{ {} }}\n",
                         self.default_return_stmt()
+                    ));
+                }
+                Stmt::GuardPow2 { op } => {
+                    self.tmp_counter += 1;
+                    let id = self.tmp_counter;
+                    let v = self.fmt_op(op, ScalarType::Usize);
+                    out.push_str(&format!(
+                        "{pad}const size_t pow2_v_{id} = {v};\n\
+                         {pad}if (__builtin_expect(!(pow2_v_{id} >= 1ULL && (pow2_v_{id} & (pow2_v_{id} - 1ULL)) == 0ULL), 0)) {{ {} }}\n",
+                        self.default_return_stmt()
+                    ));
+                }
+                Stmt::ArenaAlloc {
+                    dst_reg,
+                    elem_ty,
+                    arena_reg,
+                    count,
+                } => {
+                    self.tmp_counter += 1;
+                    let id = self.tmp_counter;
+                    let c_ty = elem_ty.c_type();
+                    let cnt_s = self.fmt_op(count, ScalarType::Usize);
+                    let def_ret = self.default_return_stmt();
+                    self.reg_types.insert(*dst_reg, SysType::MutSlice(*elem_ty));
+                    out.push_str(&format!(
+                        "{pad}const size_t alloc_cnt_{id} = {cnt_s};\n\
+                         {pad}const size_t alloc_pad_{id} = (alloc_cnt_{id} == 0ULL) ? 0ULL : ((64ULL - (((uintptr_t)r{arena_reg}_ptr + r{arena_reg}_off) & 63ULL)) & 63ULL);\n\
+                         {pad}size_t alloc_off_{id} = 0;\n\
+                         {pad}size_t alloc_bytes_{id} = 0;\n\
+                         {pad}size_t alloc_end_{id} = 0;\n\
+                         {pad}if (__builtin_expect(__builtin_add_overflow(r{arena_reg}_off, alloc_pad_{id}, &alloc_off_{id}) || __builtin_mul_overflow(alloc_cnt_{id}, sizeof({c_ty}), &alloc_bytes_{id}) || __builtin_add_overflow(alloc_off_{id}, alloc_bytes_{id}, &alloc_end_{id}) || alloc_end_{id} > r{arena_reg}_len, 0)) {{ {def_ret} }}\n\
+                         {pad}{c_ty} * __restrict r{dst_reg}_ptr = (alloc_cnt_{id} == 0ULL) ? ({c_ty} *)0 : ({c_ty} *)__builtin_assume_aligned((void *)(r{arena_reg}_ptr + alloc_off_{id}), 64);\n\
+                         {pad}const size_t r{dst_reg}_len = alloc_cnt_{id};\n\
+                         {pad}r{arena_reg}_off = alloc_end_{id};\n"
+                    ));
+                }
+                Stmt::SplitMut {
+                    src_reg,
+                    mid,
+                    left_reg,
+                    right_reg,
+                } => {
+                    self.tmp_counter += 1;
+                    let id = self.tmp_counter;
+                    let elem_ty = self.reg_types[src_reg].slice_elem().unwrap();
+                    let c_ty = elem_ty.c_type();
+                    let mid_s = self.fmt_op(mid, ScalarType::Usize);
+                    self.reg_types.insert(*left_reg, SysType::MutSlice(elem_ty));
+                    self.reg_types
+                        .insert(*right_reg, SysType::MutSlice(elem_ty));
+                    out.push_str(&format!(
+                        "{pad}const size_t split_m_{id} = (({mid_s}) <= r{src_reg}_len ? ({mid_s}) : r{src_reg}_len);\n\
+                         {pad}{c_ty} * __restrict r{left_reg}_ptr = r{src_reg}_ptr;\n\
+                         {pad}const size_t r{left_reg}_len = split_m_{id};\n\
+                         {pad}{c_ty} * __restrict r{right_reg}_ptr = (split_m_{id} == 0ULL ? r{src_reg}_ptr : (r{src_reg}_ptr + split_m_{id}));\n\
+                         {pad}const size_t r{right_reg}_len = (r{src_reg}_len - split_m_{id});\n"
                     ));
                 }
                 Stmt::Var { reg, ty, init } => {
@@ -324,10 +403,13 @@ impl<'a> FnCodegen<'a> {
                     parallel,
                     body,
                 } => {
+                    self.tmp_counter += 1;
+                    let id = self.tmp_counter;
                     self.reg_types
                         .insert(*idx_reg, SysType::Scalar(ScalarType::Usize));
                     let s_str = self.fmt_op(start, ScalarType::Usize);
                     let e_str = self.fmt_op(end, ScalarType::Usize);
+                    out.push_str(&format!("{pad}const size_t for_end_{id} = {e_str};\n"));
                     if *parallel {
                         out.push_str(&format!(
                             "{pad}#if defined(__clang__)\n\
@@ -338,7 +420,7 @@ impl<'a> FnCodegen<'a> {
                         ));
                     }
                     out.push_str(&format!(
-                        "{pad}for (size_t r{idx_reg} = {s_str}; r{idx_reg} < {e_str}; ++r{idx_reg}) {{\n"
+                        "{pad}for (size_t r{idx_reg} = {s_str}; r{idx_reg} < for_end_{id}; ++r{idx_reg}) {{\n"
                     ));
                     self.emit_stmts(out, body, indent + 1);
                     out.push_str(&format!("{pad}}}\n"));
@@ -351,7 +433,21 @@ impl<'a> FnCodegen<'a> {
                     };
                     let ls = self.fmt_op(lhs, common);
                     let rs = self.fmt_op(rhs, common);
-                    out.push_str(&format!("{pad}while ({ls} < {rs}) {{\n"));
+                    let lhs_ovf = match lhs {
+                        Operand::Reg(r)
+                            if common == ScalarType::Usize && self.add_const_noovf.contains(r) =>
+                        {
+                            Some(*r)
+                        }
+                        _ => None,
+                    };
+                    let rhs_ovf = common == ScalarType::Usize
+                        && matches!(rhs, Operand::Reg(r) if self.add_const_noovf.contains(r));
+                    let cond = match (lhs_ovf, rhs_ovf) {
+                        (Some(r), false) => format!("(r{r}_noovf && ({ls} < {rs}))"),
+                        _ => format!("({ls} < {rs})"),
+                    };
+                    out.push_str(&format!("{pad}while {cond} {{\n"));
                     self.emit_stmts(out, body, indent + 1);
                     out.push_str(&format!("{pad}}}\n"));
                 }
@@ -368,6 +464,12 @@ impl<'a> FnCodegen<'a> {
                         self.emit_stmts(out, else_body, indent + 1);
                     }
                     out.push_str(&format!("{pad}}}\n"));
+                }
+                Stmt::Break => {
+                    out.push_str(&format!("{pad}break;\n"));
+                }
+                Stmt::Continue => {
+                    out.push_str(&format!("{pad}continue;\n"));
                 }
                 Stmt::Return(None) => {
                     out.push_str(&format!("{pad}return;\n"));
@@ -397,6 +499,16 @@ impl<'a> FnCodegen<'a> {
                     "{pad}const {c_ty} r{reg} = {};\n",
                     self.fmt_op(op, ty)
                 ));
+                if ty == ScalarType::Usize {
+                    if let Operand::Reg(sr) = op {
+                        if self.add_const_noovf.contains(sr) {
+                            self.add_const_noovf.insert(reg);
+                            out.push_str(&format!(
+                                "{pad}const bool r{reg}_noovf = r{sr}_noovf;\n{pad}(void)r{reg}_noovf;\n"
+                            ));
+                        }
+                    }
+                }
             }
             Rhs::Len(sreg) => {
                 out.push_str(&format!("{pad}const size_t r{reg} = r{sreg}_len;\n"));
@@ -451,6 +563,27 @@ impl<'a> FnCodegen<'a> {
                     }
                 };
                 out.push_str(&format!("{pad}const {c_ty} r{reg} = {expr};\n"));
+                if ty == ScalarType::Usize && *op == BinAluOp::Add {
+                    let base_op = match (a, b) {
+                        (base, Operand::IntLit(k)) | (Operand::IntLit(k), base) if *k >= 1 => {
+                            Some(base)
+                        }
+                        _ => None,
+                    };
+                    if let Some(base) = base_op {
+                        let base_s = self.fmt_op(base, ScalarType::Usize);
+                        let check_expr = match base {
+                            Operand::Reg(br) if self.add_const_noovf.contains(br) => {
+                                format!("(r{br}_noovf && (r{reg} >= {base_s}))")
+                            }
+                            _ => format!("(r{reg} >= {base_s})"),
+                        };
+                        self.add_const_noovf.insert(reg);
+                        out.push_str(&format!(
+                            "{pad}const bool r{reg}_noovf = {check_expr};\n{pad}(void)r{reg}_noovf;\n"
+                        ));
+                    }
+                }
             }
             Rhs::Fma(a, b, c) => {
                 let la = self.fmt_op(a, ty);
@@ -559,7 +692,38 @@ impl<'a> FnCodegen<'a> {
                     CmpOp::Gt => ">",
                     CmpOp::Ge => ">=",
                 };
-                out.push_str(&format!("{pad}const bool r{reg} = ({la} {op_s} {rb});\n"));
+                let a_ovf = match a {
+                    Operand::Reg(r)
+                        if common == ScalarType::Usize && self.add_const_noovf.contains(r) =>
+                    {
+                        Some(*r)
+                    }
+                    _ => None,
+                };
+                let b_ovf = match b {
+                    Operand::Reg(r)
+                        if common == ScalarType::Usize && self.add_const_noovf.contains(r) =>
+                    {
+                        Some(*r)
+                    }
+                    _ => None,
+                };
+                let expr = match (a_ovf, b_ovf, cmp) {
+                    (Some(r), None, CmpOp::Lt | CmpOp::Le) => {
+                        format!("(r{r}_noovf && ({la} {op_s} {rb}))")
+                    }
+                    (Some(r), None, CmpOp::Gt | CmpOp::Ge) => {
+                        format!("((!r{r}_noovf) || ({la} {op_s} {rb}))")
+                    }
+                    (None, Some(r), CmpOp::Gt | CmpOp::Ge) => {
+                        format!("(r{r}_noovf && ({la} {op_s} {rb}))")
+                    }
+                    (None, Some(r), CmpOp::Lt | CmpOp::Le) => {
+                        format!("((!r{r}_noovf) || ({la} {op_s} {rb}))")
+                    }
+                    _ => format!("({la} {op_s} {rb})"),
+                };
+                out.push_str(&format!("{pad}const bool r{reg} = {expr};\n"));
             }
             Rhs::Select(c, t_op, f_op) => {
                 let cs = self.fmt_op(c, ScalarType::Bool);
@@ -607,6 +771,12 @@ impl<'a> FnCodegen<'a> {
                         SysType::RoSlice(_) | SysType::MutSlice(_) => {
                             let r = arg.as_reg().unwrap();
                             c_args.push(format!("r{r}_ptr, r{r}_len"));
+                        }
+                        SysType::Arena => {
+                            let r = arg.as_reg().unwrap();
+                            c_args.push(format!(
+                                "(r{r}_off == 0ULL ? r{r}_ptr : (r{r}_ptr + r{r}_off)), (r{r}_len - r{r}_off)"
+                            ));
                         }
                         SysType::Void => {}
                     }
@@ -892,6 +1062,9 @@ fn emit_rust_ffi_wrapper(module: &SysModule, prefix: &str) -> String {
                         p.reg
                     ));
                 }
+                SysType::Arena => {
+                    raw_params.push(format!("r{}_ptr: *mut u8, r{}_len: usize", p.reg, p.reg));
+                }
                 SysType::Void => {}
             }
         }
@@ -923,6 +1096,10 @@ fn emit_rust_ffi_wrapper(module: &SysModule, prefix: &str) -> String {
                 }
                 SysType::MutSlice(s) => {
                     safe_params.push(format!("r{}: &mut [{}]", p.reg, s.rust_type()));
+                    call_args.push(format!("r{}.as_mut_ptr(), r{}.len()", p.reg, p.reg));
+                }
+                SysType::Arena => {
+                    safe_params.push(format!("r{}: &mut [u8]", p.reg));
                     call_args.push(format!("r{}.as_mut_ptr(), r{}.len()", p.reg, p.reg));
                 }
                 SysType::Void => {}
