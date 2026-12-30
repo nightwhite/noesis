@@ -1,0 +1,296 @@
+name: Release & Launch Site
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to package (e.g. v1.0.0; defaults to git ref name)"
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark GitHub Release as a prerelease"
+        type: boolean
+        required: false
+        default: false
+      deploy_pages:
+        description: "Deploy interactive zero-CDN site/ to GitHub Pages"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Pre-Release Quality & Launch Kit Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Verify embedded SKILL.md and launch kit tests
+        run: |
+          test -f skills/noesis/SKILL.md
+          cargo test --test launch_kit --verbose
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive_ext: tar.gz
+            bin_ext: ""
+            cross_linux_arm64: false
+            can_run_native: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive_ext: tar.gz
+            bin_ext: ""
+            cross_linux_arm64: true
+            can_run_native: false
+          - target: aarch64-apple-darwin
+            os: macos-14
+            archive_ext: tar.gz
+            bin_ext: ""
+            cross_linux_arm64: false
+            can_run_native: true
+          - target: x86_64-apple-darwin
+            os: macos-14
+            archive_ext: tar.gz
+            bin_ext: ""
+            cross_linux_arm64: false
+            can_run_native: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive_ext: zip
+            bin_ext: ".exe"
+            cross_linux_arm64: false
+            can_run_native: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="v$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install Rust target (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install aarch64 Linux cross-linker
+        if: matrix.cross_linux_arm64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Build single zero-dependency binary (embeds skills/noesis/SKILL.md)
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}" --bin noesis
+
+      - name: Smoke-test embedded SKILL.md & CLI on native runner
+        if: matrix.can_run_native
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/noesis${{ matrix.bin_ext }}"
+          "${BIN}" --help
+          "${BIN}" skills --format compact | grep -q "NOESIS"
+          "${BIN}" skills --format json | grep -q '"skill_md"'
+
+      - name: Package Unix release tarball (.tar.gz)
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          STAGE="dist/noesis-${TAG}-${{ matrix.target }}"
+          mkdir -p "${STAGE}/skills/noesis"
+          cp "target/${{ matrix.target }}/release/noesis" "${STAGE}/noesis"
+          chmod 755 "${STAGE}/noesis"
+          cp README.md LICENSE-MIT LICENSE-APACHE "${STAGE}/"
+          cp skills/noesis/SKILL.md "${STAGE}/skills/noesis/SKILL.md"
+          mkdir -p release-assets
+          tar -C dist -czf "release-assets/noesis-${TAG}-${{ matrix.target }}.tar.gz" "noesis-${TAG}-${{ matrix.target }}"
+
+      - name: Package Windows release archive (.zip)
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $name = "noesis-$tag-${{ matrix.target }}"
+          $stage = "dist\$name"
+          New-Item -ItemType Directory -Force -Path "$stage\skills\noesis" | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\noesis.exe" "$stage\noesis.exe"
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE "$stage\"
+          Copy-Item skills\noesis\SKILL.md "$stage\skills\noesis\SKILL.md"
+          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
+          Compress-Archive -Path "$stage" -DestinationPath "release-assets\$name.zip" -Force
+
+      - name: Upload built archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  release:
+    name: Checksums, Provenance Attestation & GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="v$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Download all 5 target archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Include POSIX cross-platform installer
+        run: |
+          cp scripts/install.sh release-assets/install.sh
+          chmod 755 release-assets/install.sh
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum noesis-*.tar.gz noesis-*.zip install.sh | tee SHA256SUMS.txt
+
+      - name: Install Cosign for keyless OIDC artifact signing
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign SHA256SUMS.txt with Cosign keyless OIDC (on tag releases)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          COSIGN_YES: "true"
+        run: |
+          cosign sign-blob \
+            --bundle release-assets/SHA256SUMS.txt.sigstore.json \
+            --output-signature release-assets/SHA256SUMS.txt.sig \
+            --output-certificate release-assets/SHA256SUMS.txt.pem \
+            release-assets/SHA256SUMS.txt
+
+      - name: Generate SLSA build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/noesis-*.tar.gz
+            release-assets/noesis-*.zip
+            release-assets/SHA256SUMS.txt
+
+      - name: Generate release notes
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          cat > release-notes.md <<EOF
+          ## Noesis (\`Νόησις\`) ${TAG}
+
+          Zero-dependency single-binary release embedding \`skills/noesis/SKILL.md\`, the built-in \`noesis mcp\` stdio server, Tier-1 \`x86_64\` JIT, Tier-2 Direct LLVM 18 IR compiler, formal Octagon/Presburger verifier, and Stage-2 self-hosting toolchain.
+
+          ### Quick Install (\`curl | sh\`)
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/${TAG}/scripts/install.sh | sh -s -- --version ${TAG}
+          \`\`\`
+
+          ### Verify Checksums & Provenance
+          \`\`\`sh
+          sha256sum -c SHA256SUMS.txt --ignore-missing
+          gh attestation verify noesis-${TAG}-x86_64-unknown-linux-gnu.tar.gz --repo ${{ github.repository }}
+          \`\`\`
+
+          ### AI Coding Agent Setup
+          \`\`\`sh
+          noesis skills install --agent all
+          noesis mcp
+          \`\`\`
+
+          ### Release Targets
+          - \`x86_64-unknown-linux-gnu\` (\`.tar.gz\`)
+          - \`aarch64-unknown-linux-gnu\` (\`.tar.gz\`)
+          - \`aarch64-apple-darwin\` (\`.tar.gz\`)
+          - \`x86_64-apple-darwin\` (\`.tar.gz\`)
+          - \`x86_64-pc-windows-msvc\` (\`.zip\`)
+          EOF
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          PRERELEASE_FLAG=""
+          if [ "${{ inputs.prerelease }}" = "true" ] || echo "${TAG}" | grep -qE -- '-(alpha|beta|rc)'; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          gh release create "${TAG}" \
+            release-assets/* \
+            --title "Noesis ${TAG}" \
+            --notes-file release-notes.md \
+            ${PRERELEASE_FLAG}
+
+  deploy-pages:
+    name: Deploy Interactive Docs & Benchmark Site to GitHub Pages
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.deploy_pages)
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+      - name: Upload static zero-CDN site artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
