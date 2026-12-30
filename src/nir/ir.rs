@@ -11,7 +11,10 @@ use std::fmt;
 use crate::ir::ReflexCell;
 use crate::nir::codec::encode_canonical_payload;
 use crate::nir::hash::{blake3_256, digest_to_hex};
-use crate::sys::ast::{CmpOp, ContractClause, ReduceKind, ScalarType};
+use crate::sys::ast::{
+    is_valid_align, is_valid_simd_spec, CmpOp, ContractClause, ReduceKind, ScalarType, SimdBinOp,
+    SimdCmpOp, SimdReduceOp,
+};
 
 /// Origin dialect of a lowered `NirModule`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -54,6 +57,7 @@ pub struct NirSchemaField {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NirSchema {
     pub name: String,
+    pub align: Option<u16>,
     pub fields: Vec<NirSchemaField>,
 }
 
@@ -66,8 +70,10 @@ impl NirSchema {
 /// Unified static type system for `NIR`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NirType {
-    /// Machine scalar primitive (`i8`..`i64`, `u8`..`u64`, `usize`, `f32`, `f64`, `bool`).
+    /// Machine scalar primitive (`i8`..`i128`, `u8`..`u128`, `usize`, `f16`, `bf16`, `f32`, `f64`, `bool`).
     Scalar(ScalarType),
+    /// Portable fixed-width SIMD vector (`vec<T, Lanes>`).
+    Vec(ScalarType, u16),
     /// Immutable linear slice capability (`ro<T>`).
     RoSlice(ScalarType),
     /// Exclusive mutable linear slice capability (`mut<T>`).
@@ -98,6 +104,7 @@ impl NirType {
     pub fn display_name(&self) -> String {
         match self {
             Self::Scalar(s) => s.name().to_string(),
+            Self::Vec(s, lanes) => format!("vec<{}, {lanes}>", s.name()),
             Self::RoSlice(s) => format!("ro<{}>", s.name()),
             Self::MutSlice(s) => format!("mut<{}>", s.name()),
             Self::Own(s) => format!("own<{}>", s.name()),
@@ -128,11 +135,17 @@ pub enum NirConst {
     I16(i16),
     I32(i32),
     I64(i64),
+    I128(i128),
     U8(u8),
     U16(u16),
     U32(u32),
     U64(u64),
+    U128(u128),
     Usize(u64),
+    /// IEEE-754 binary16 raw bit pattern.
+    F16(u16),
+    /// BFloat16 raw bit pattern.
+    BF16(u16),
     F32(f32),
     F64(f64),
     Bool(bool),
@@ -145,11 +158,15 @@ impl NirConst {
             Self::I16(_) => ScalarType::I16,
             Self::I32(_) => ScalarType::I32,
             Self::I64(_) => ScalarType::I64,
+            Self::I128(_) => ScalarType::I128,
             Self::U8(_) => ScalarType::U8,
             Self::U16(_) => ScalarType::U16,
             Self::U32(_) => ScalarType::U32,
             Self::U64(_) => ScalarType::U64,
+            Self::U128(_) => ScalarType::U128,
             Self::Usize(_) => ScalarType::Usize,
+            Self::F16(_) => ScalarType::F16,
+            Self::BF16(_) => ScalarType::BF16,
             Self::F32(_) => ScalarType::F32,
             Self::F64(_) => ScalarType::F64,
             Self::Bool(_) => ScalarType::Bool,
@@ -162,11 +179,15 @@ impl NirConst {
             Self::I16(v) => format!("{v}i16"),
             Self::I32(v) => format!("{v}i32"),
             Self::I64(v) => format!("{v}i64"),
+            Self::I128(v) => format!("{v}i128"),
             Self::U8(v) => format!("{v}u8"),
             Self::U16(v) => format!("{v}u16"),
             Self::U32(v) => format!("{v}u32"),
             Self::U64(v) => format!("{v}u64"),
+            Self::U128(v) => format!("{v}u128"),
             Self::Usize(v) => format!("{v}usize"),
+            Self::F16(bits) => format!("0x{bits:04x}f16"),
+            Self::BF16(bits) => format!("0x{bits:04x}bf16"),
             Self::F32(v) => format!("{v}f32"),
             Self::F64(v) => format!("{v}f64"),
             Self::Bool(v) => format!("{v}"),
@@ -218,6 +239,16 @@ pub enum NirBinOp {
     GtFloat,
     /// Float-valued strict less-than (`1.0` / `0.0`, broadcasts over `ReflexVec`; `!N1` `<`).
     LtFloat,
+    /// Zero-UB bitwise rotate-left.
+    Rotl,
+    /// Zero-UB bitwise rotate-right.
+    Rotr,
+    /// Zero-UB saturating integer addition.
+    AddSat,
+    /// Zero-UB saturating integer subtraction.
+    SubSat,
+    /// Widening integer multiplication high half.
+    MulHi,
 }
 
 impl NirBinOp {
@@ -242,6 +273,11 @@ impl NirBinOp {
             Self::VecIndex => "vec_index",
             Self::GtFloat => "gt_f64",
             Self::LtFloat => "lt_f64",
+            Self::Rotl => "rotl",
+            Self::Rotr => "rotr",
+            Self::AddSat => "add_sat",
+            Self::SubSat => "sub_sat",
+            Self::MulHi => "mul_hi",
         }
     }
 }
@@ -263,6 +299,14 @@ pub enum NirUnaryOp {
     ArgMax,
     /// Sum reduction over `ReflexVec` -> `f64` (`!N1` `Z`).
     Sum,
+    /// Zero-UB count leading zeros.
+    Clz,
+    /// Zero-UB count trailing zeros.
+    Ctz,
+    /// Byte swap.
+    Bswap,
+    /// Bit reverse.
+    Bitrev,
 }
 
 impl NirUnaryOp {
@@ -280,6 +324,10 @@ impl NirUnaryOp {
             Self::Popcnt => "popcnt",
             Self::ArgMax => "argmax",
             Self::Sum => "sum",
+            Self::Clz => "clz",
+            Self::Ctz => "ctz",
+            Self::Bswap => "bswap",
+            Self::Bitrev => "bitrev",
         }
     }
 }
@@ -381,6 +429,7 @@ pub enum NirInst {
         dst: ValueId,
         arena: ValueId,
         count: NirOperand,
+        align: Option<u16>,
     },
     /// Disjoint mutable slice partition (`split_mut`).
     SplitMut {
@@ -452,7 +501,11 @@ pub enum NirInst {
     /// Function postcondition contract (`ensures`).
     Ensures(ContractClause),
     /// Linear move-only heap allocation (`own_alloc`).
-    OwnAlloc { dst: ValueId, count: NirOperand },
+    OwnAlloc {
+        dst: ValueId,
+        count: NirOperand,
+        align: Option<u16>,
+    },
     /// Non-aliasing read-only borrow of a live `own<T>` (`own_ro`).
     OwnRo { dst: ValueId, owner: ValueId },
     /// Non-aliasing exclusive mutable borrow of a live `own<T>` (`own_mut`).
@@ -461,6 +514,67 @@ pub enum NirInst {
     OwnMove { dst: ValueId, src: ValueId },
     /// Linear heap deallocation consuming an `own<T>` (`own_free`).
     OwnFree { owner: ValueId },
+    /// Portable SIMD broadcast (`v_splat`): target `NirType::Vec(T, L)` stored in `value_types[dst]`.
+    VSplat { dst: ValueId, value: NirOperand },
+    /// Proven-in-bounds SIMD vector load (`v_load`).
+    VLoad {
+        dst: ValueId,
+        slice: ValueId,
+        index: NirOperand,
+    },
+    /// Proven-in-bounds SIMD vector store (`v_store`).
+    VStore {
+        slice: ValueId,
+        index: NirOperand,
+        value: NirOperand,
+    },
+    /// Elementwise binary SIMD ALU op (`v_add`..`v_xor`).
+    VBinOp {
+        dst: ValueId,
+        op: SimdBinOp,
+        lhs: NirOperand,
+        rhs: NirOperand,
+    },
+    /// Elementwise SIMD FMA (`v_fma`).
+    VFma {
+        dst: ValueId,
+        a: NirOperand,
+        b: NirOperand,
+        c: NirOperand,
+    },
+    /// Elementwise SIMD comparison (`v_cmp_*`).
+    VCmp {
+        dst: ValueId,
+        op: SimdCmpOp,
+        lhs: NirOperand,
+        rhs: NirOperand,
+    },
+    /// Masked SIMD lane select (`v_select`).
+    VSelect {
+        dst: ValueId,
+        mask: NirOperand,
+        on_true: NirOperand,
+        on_false: NirOperand,
+    },
+    /// Horizontal SIMD reduction (`v_hadd`, `v_hmax`, `v_hmin`).
+    VReduce {
+        dst: ValueId,
+        op: SimdReduceOp,
+        vec: NirOperand,
+    },
+    /// Statically checked SIMD lane extraction (`v_extract`).
+    VExtract {
+        dst: ValueId,
+        vec: NirOperand,
+        lane: u16,
+    },
+    /// Statically checked two-vector SIMD shuffle (`v_shuffle`).
+    VShuffle {
+        dst: ValueId,
+        lhs: NirOperand,
+        rhs: NirOperand,
+        indices: Vec<u16>,
+    },
 }
 
 impl NirInst {
@@ -495,11 +609,21 @@ impl NirInst {
             | Self::CellLookup { dst, .. }
             | Self::CellMatVec { dst, .. }
             | Self::VecPack { dst, .. }
-            | Self::SeqBufFinish { dst, .. } => vec![*dst],
+            | Self::SeqBufFinish { dst, .. }
+            | Self::VSplat { dst, .. }
+            | Self::VLoad { dst, .. }
+            | Self::VBinOp { dst, .. }
+            | Self::VFma { dst, .. }
+            | Self::VCmp { dst, .. }
+            | Self::VSelect { dst, .. }
+            | Self::VReduce { dst, .. }
+            | Self::VExtract { dst, .. }
+            | Self::VShuffle { dst, .. } => vec![*dst],
             Self::SplitMut { left, right, .. } => vec![*left, *right],
             Self::Call { dst, .. } => dst.iter().copied().collect(),
             Self::SlotStore { .. }
             | Self::SliceStore { .. }
+            | Self::VStore { .. }
             | Self::Prefetch { .. }
             | Self::GuardLe { .. }
             | Self::GuardPow2 { .. }
@@ -860,11 +984,32 @@ impl NirModule {
                         }
                         NirInst::GuardPow2 { op } => check_op(op, "guard_pow2")?,
                         NirInst::Requires(_) | NirInst::Ensures(_) => {}
-                        NirInst::ArenaAlloc { arena, count, .. } => {
+                        NirInst::ArenaAlloc {
+                            arena,
+                            count,
+                            align,
+                            ..
+                        } => {
+                            if let Some(a) = align {
+                                if !is_valid_align(*a) {
+                                    return Err(format!(
+                                        "function `{}` arena_alloc has invalid alignment {a}",
+                                        func.name
+                                    ));
+                                }
+                            }
                             check_val(*arena, "arena_alloc")?;
                             check_op(count, "arena_alloc.count")?;
                         }
-                        NirInst::OwnAlloc { count, .. } => {
+                        NirInst::OwnAlloc { count, align, .. } => {
+                            if let Some(a) = align {
+                                if !is_valid_align(*a) {
+                                    return Err(format!(
+                                        "function `{}` own_alloc has invalid alignment {a}",
+                                        func.name
+                                    ));
+                                }
+                            }
                             check_op(count, "own_alloc.count")?;
                         }
                         NirInst::OwnRo { owner, .. }
@@ -874,6 +1019,48 @@ impl NirModule {
                         }
                         NirInst::OwnMove { src, .. } => {
                             check_val(*src, "own_move")?;
+                        }
+                        NirInst::VSplat { value, .. } => {
+                            check_op(value, "v_splat.value")?;
+                        }
+                        NirInst::VLoad { slice, index, .. } => {
+                            check_val(*slice, "v_load.slice")?;
+                            check_op(index, "v_load.index")?;
+                        }
+                        NirInst::VStore {
+                            slice,
+                            index,
+                            value,
+                        } => {
+                            check_val(*slice, "v_store.slice")?;
+                            check_op(index, "v_store.index")?;
+                            check_op(value, "v_store.value")?;
+                        }
+                        NirInst::VBinOp { lhs, rhs, .. } | NirInst::VCmp { lhs, rhs, .. } => {
+                            check_op(lhs, "v_op.lhs")?;
+                            check_op(rhs, "v_op.rhs")?;
+                        }
+                        NirInst::VFma { a, b, c, .. } => {
+                            check_op(a, "v_fma.a")?;
+                            check_op(b, "v_fma.b")?;
+                            check_op(c, "v_fma.c")?;
+                        }
+                        NirInst::VSelect {
+                            mask,
+                            on_true,
+                            on_false,
+                            ..
+                        } => {
+                            check_op(mask, "v_select.mask")?;
+                            check_op(on_true, "v_select.true")?;
+                            check_op(on_false, "v_select.false")?;
+                        }
+                        NirInst::VReduce { vec, .. } | NirInst::VExtract { vec, .. } => {
+                            check_op(vec, "v_vec")?;
+                        }
+                        NirInst::VShuffle { lhs, rhs, .. } => {
+                            check_op(lhs, "v_shuffle.lhs")?;
+                            check_op(rhs, "v_shuffle.rhs")?;
                         }
                         NirInst::SplitMut { src, mid, .. } => {
                             check_val(*src, "split_mut")?;
@@ -1003,12 +1190,19 @@ impl NirModule {
     }
 
     fn validate_type(&self, ty: &NirType, fn_name: &str) -> Result<(), String> {
-        if let NirType::SoaRo(s) | NirType::SoaMut(s) = ty {
-            if self.schema(s).is_none() {
+        match ty {
+            NirType::SoaRo(s) | NirType::SoaMut(s) if self.schema(s).is_none() => {
                 return Err(format!(
                     "function `{fn_name}` references undefined SoA schema `{s}`"
                 ));
             }
+            NirType::Vec(elem, lanes) if !is_valid_simd_spec(*elem, *lanes) => {
+                return Err(format!(
+                    "function `{fn_name}` uses invalid SIMD vector type `vec<{}, {lanes}>`",
+                    elem.name()
+                ));
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -1026,7 +1220,11 @@ impl NirModule {
         }
 
         for schema in &self.schemas {
-            out.push_str(&format!("\nschema {} {{\n", schema.name));
+            if let Some(a) = schema.align {
+                out.push_str(&format!("\nschema align({a}) {} {{\n", schema.name));
+            } else {
+                out.push_str(&format!("\nschema {} {{\n", schema.name));
+            }
             for f in &schema.fields {
                 out.push_str(&format!("  {}: {}\n", f.name, f.ty.name()));
             }
@@ -1278,18 +1476,25 @@ fn format_inst(out: &mut String, func: &NirFunction, inst: &NirInst) {
         NirInst::Ensures(clause) => {
             out.push_str(&format!("ensures {clause}"));
         }
-        NirInst::ArenaAlloc { dst, arena, count } => {
+        NirInst::ArenaAlloc {
+            dst,
+            arena,
+            count,
+            align,
+        } => {
+            let align_s = align.map_or(String::new(), |a| format!(" align({a})"));
             out.push_str(&format!(
-                "%v{}: {} = arena_alloc %v{}, {}",
+                "%v{}: {} = arena_alloc{align_s} %v{}, {}",
                 dst.0,
                 ty_of(*dst),
                 arena.0,
                 count.format_short()
             ));
         }
-        NirInst::OwnAlloc { dst, count } => {
+        NirInst::OwnAlloc { dst, count, align } => {
+            let align_s = align.map_or(String::new(), |a| format!(" align({a})"));
             out.push_str(&format!(
-                "%v{}: {} = own_alloc {}",
+                "%v{}: {} = own_alloc{align_s} {}",
                 dst.0,
                 ty_of(*dst),
                 count.format_short()
@@ -1321,6 +1526,113 @@ fn format_inst(out: &mut String, func: &NirFunction, inst: &NirInst) {
         }
         NirInst::OwnFree { owner } => {
             out.push_str(&format!("own_free %v{}", owner.0));
+        }
+        NirInst::VSplat { dst, value } => {
+            out.push_str(&format!(
+                "%v{}: {} = v_splat {}",
+                dst.0,
+                ty_of(*dst),
+                value.format_short()
+            ));
+        }
+        NirInst::VLoad { dst, slice, index } => {
+            out.push_str(&format!(
+                "%v{}: {} = v_load %v{}[{}]",
+                dst.0,
+                ty_of(*dst),
+                slice.0,
+                index.format_short()
+            ));
+        }
+        NirInst::VStore {
+            slice,
+            index,
+            value,
+        } => {
+            out.push_str(&format!(
+                "v_store %v{}[{}], {}",
+                slice.0,
+                index.format_short(),
+                value.format_short()
+            ));
+        }
+        NirInst::VBinOp { dst, op, lhs, rhs } => {
+            out.push_str(&format!(
+                "%v{}: {} = {} {}, {}",
+                dst.0,
+                ty_of(*dst),
+                op.name(),
+                lhs.format_short(),
+                rhs.format_short()
+            ));
+        }
+        NirInst::VFma { dst, a, b, c } => {
+            out.push_str(&format!(
+                "%v{}: {} = v_fma {}, {}, {}",
+                dst.0,
+                ty_of(*dst),
+                a.format_short(),
+                b.format_short(),
+                c.format_short()
+            ));
+        }
+        NirInst::VCmp { dst, op, lhs, rhs } => {
+            out.push_str(&format!(
+                "%v{}: {} = {} {}, {}",
+                dst.0,
+                ty_of(*dst),
+                op.name(),
+                lhs.format_short(),
+                rhs.format_short()
+            ));
+        }
+        NirInst::VSelect {
+            dst,
+            mask,
+            on_true,
+            on_false,
+        } => {
+            out.push_str(&format!(
+                "%v{}: {} = v_select {}, {}, {}",
+                dst.0,
+                ty_of(*dst),
+                mask.format_short(),
+                on_true.format_short(),
+                on_false.format_short()
+            ));
+        }
+        NirInst::VReduce { dst, op, vec } => {
+            out.push_str(&format!(
+                "%v{}: {} = {} {}",
+                dst.0,
+                ty_of(*dst),
+                op.name(),
+                vec.format_short()
+            ));
+        }
+        NirInst::VExtract { dst, vec, lane } => {
+            out.push_str(&format!(
+                "%v{}: {} = v_extract {}, {lane}",
+                dst.0,
+                ty_of(*dst),
+                vec.format_short()
+            ));
+        }
+        NirInst::VShuffle {
+            dst,
+            lhs,
+            rhs,
+            indices,
+        } => {
+            let idx_s: Vec<String> = indices.iter().map(|i| i.to_string()).collect();
+            out.push_str(&format!(
+                "%v{}: {} = v_shuffle {}, {}, [{}]",
+                dst.0,
+                ty_of(*dst),
+                lhs.format_short(),
+                rhs.format_short(),
+                idx_s.join(",")
+            ));
         }
         NirInst::SplitMut {
             src,

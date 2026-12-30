@@ -10,8 +10,9 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::sys::ast::{
-    BinAluOp, CmpOp, Function, Operand, ReduceKind, Rhs, ScalarType, SchemaDef, Stmt, SysModule,
-    SysType, UnaryAluOp,
+    f32_to_bf16_bits, f32_to_f16_bits, BinAluOp, CmpOp, Function, Operand, ReduceKind, Rhs,
+    ScalarType, SchemaDef, SimdBinOp, SimdCmpOp, SimdReduceOp, Stmt, SysModule, SysType,
+    UnaryAluOp,
 };
 use crate::sys::prover::verify_sys_module;
 
@@ -111,9 +112,14 @@ fn own_c_type_name(elem: ScalarType) -> String {
     format!("noesis_own_{}", elem.name())
 }
 
+fn vec_c_type_name(elem: ScalarType, lanes: u16) -> String {
+    format!("noesis_v{lanes}_{}", elem.name())
+}
+
 fn c_value_type(ty: &SysType) -> String {
     match ty {
         SysType::Scalar(s) => s.c_type().to_string(),
+        SysType::Vec(elem, lanes) => vec_c_type_name(*elem, *lanes),
         SysType::Res(ok, err) => res_c_type_name(*ok, *err),
         SysType::Own(elem) => own_c_type_name(*elem),
         _ => "void".to_string(),
@@ -129,6 +135,563 @@ fn push_unique_res(out: &mut Vec<(ScalarType, ScalarType)>, ok: ScalarType, err:
 fn push_unique_own(out: &mut Vec<ScalarType>, elem: ScalarType) {
     if !out.contains(&elem) {
         out.push(elem);
+    }
+}
+
+fn push_unique_vec(out: &mut Vec<(ScalarType, u16)>, elem: ScalarType, lanes: u16) {
+    if !out.contains(&(elem, lanes)) {
+        out.push((elem, lanes));
+    }
+    if let Some(mask_elem) = elem.simd_mask_elem() {
+        if !out.contains(&(mask_elem, lanes)) {
+            out.push((mask_elem, lanes));
+        }
+    }
+}
+
+fn collect_vec_from_stmts(stmts: &[Stmt], out: &mut Vec<(ScalarType, u16)>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { ty, rhs, .. } => {
+                if let SysType::Vec(elem, lanes) = *ty {
+                    push_unique_vec(out, elem, lanes);
+                }
+                match rhs {
+                    Rhs::VSplat { elem_ty, lanes, .. } => push_unique_vec(out, *elem_ty, *lanes),
+                    Rhs::Reduce { body, .. } => collect_vec_from_stmts(body, out),
+                    _ => {}
+                }
+            }
+            Stmt::Var {
+                ty: SysType::Vec(elem, lanes),
+                ..
+            } => {
+                push_unique_vec(out, *elem, *lanes);
+            }
+            Stmt::ForRange { body, .. } | Stmt::WhileLt { body, .. } => {
+                collect_vec_from_stmts(body, out);
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_vec_from_stmts(then_body, out);
+                collect_vec_from_stmts(else_body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn emit_c_vec_typedefs(out: &mut String, vec_types: &[(ScalarType, u16)]) {
+    for &(elem, lanes) in vec_types {
+        let elem_bytes = usize::from(elem.byte_size().unwrap_or(4));
+        let total_bytes = elem_bytes * usize::from(lanes);
+        out.push_str(&format!(
+            "typedef {} {} __attribute__((vector_size({total_bytes})));\n",
+            elem.c_type(),
+            vec_c_type_name(elem, lanes)
+        ));
+    }
+    if !vec_types.is_empty() {
+        out.push('\n');
+    }
+}
+
+#[derive(Default)]
+struct ModuleCodegenFeatures {
+    uses_f16: bool,
+    uses_bf16: bool,
+    uses_aligned_own: bool,
+    uses_bit_intrinsics: bool,
+}
+
+impl ModuleCodegenFeatures {
+    fn note_scalar(&mut self, s: ScalarType) {
+        if s == ScalarType::F16 {
+            self.uses_f16 = true;
+        } else if s == ScalarType::BF16 {
+            self.uses_bf16 = true;
+        }
+    }
+
+    fn note_sys_type(&mut self, ty: &SysType) {
+        match ty {
+            SysType::Scalar(s) | SysType::RoSlice(s) | SysType::MutSlice(s) | SysType::Own(s) => {
+                self.note_scalar(*s)
+            }
+            SysType::Res(ok, err) => {
+                self.note_scalar(*ok);
+                self.note_scalar(*err);
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_stmts(&mut self, stmts: &[Stmt]) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::OwnAlloc { elem_ty, align, .. } => {
+                    self.note_scalar(*elem_ty);
+                    if align.is_some() {
+                        self.uses_aligned_own = true;
+                    }
+                }
+                Stmt::ArenaAlloc { elem_ty, .. }
+                | Stmt::OwnRo { elem_ty, .. }
+                | Stmt::OwnMut { elem_ty, .. }
+                | Stmt::OwnMove { elem_ty, .. }
+                | Stmt::ColRo { elem_ty, .. }
+                | Stmt::ColMut { elem_ty, .. } => self.note_scalar(*elem_ty),
+                Stmt::TryRet { dst_ty, .. } => self.note_scalar(*dst_ty),
+                Stmt::Var { ty, .. } => self.note_sys_type(ty),
+                Stmt::Let { ty, rhs, .. } => {
+                    self.note_sys_type(ty);
+                    match rhs {
+                        Rhs::Cast(target, _) => self.note_scalar(*target),
+                        Rhs::BinOp(
+                            BinAluOp::Rotl
+                            | BinAluOp::Rotr
+                            | BinAluOp::AddSat
+                            | BinAluOp::SubSat
+                            | BinAluOp::MulHi,
+                            _,
+                            _,
+                        ) => {
+                            self.uses_bit_intrinsics = true;
+                        }
+                        Rhs::UnaryOp(
+                            UnaryAluOp::Clz
+                            | UnaryAluOp::Ctz
+                            | UnaryAluOp::Bswap
+                            | UnaryAluOp::Bitrev,
+                            _,
+                        ) => {
+                            self.uses_bit_intrinsics = true;
+                        }
+                        Rhs::Reduce { acc_type, body, .. } => {
+                            self.note_scalar(*acc_type);
+                            self.scan_stmts(body);
+                        }
+                        _ => {}
+                    }
+                }
+                Stmt::ForRange { body, .. } | Stmt::WhileLt { body, .. } => self.scan_stmts(body),
+                Stmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    self.scan_stmts(then_body);
+                    self.scan_stmts(else_body);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn scan_module(module: &SysModule) -> Self {
+        let mut feats = Self::default();
+        for s in &module.schemas {
+            for f in &s.fields {
+                feats.note_scalar(f.ty);
+            }
+        }
+        for f in &module.functions {
+            for p in &f.params {
+                feats.note_sys_type(&p.ty);
+            }
+            feats.note_sys_type(&f.ret_type);
+            feats.scan_stmts(&f.body);
+        }
+        feats
+    }
+}
+
+fn emit_c_runtime_helpers(out: &mut String, feats: &ModuleCodegenFeatures) {
+    if feats.uses_f16 {
+        out.push_str(
+            r#"static inline float noesis_f16_to_f32(uint16_t h) {
+  uint32_t sign = ((uint32_t)(h & 0x8000U)) << 16;
+  uint32_t exp = (uint32_t)((h >> 10) & 0x1FU);
+  uint32_t frac = (uint32_t)(h & 0x03FFU);
+  uint32_t u;
+  if (exp == 0U) {
+    if (frac == 0U) {
+      u = sign;
+    } else {
+      int32_t e = 127 - 15 + 1;
+      while ((frac & 0x0400U) == 0U) {
+        frac <<= 1;
+        e -= 1;
+      }
+      frac &= 0x03FFU;
+      u = sign | (((uint32_t)e) << 23) | (frac << 13);
+    }
+  } else if (exp == 31U) {
+    u = sign | 0x7F800000U | (frac << 13);
+    if (frac != 0U) {
+      u |= 0x00400000U;
+    }
+  } else {
+    u = sign | ((exp + (127U - 15U)) << 23) | (frac << 13);
+  }
+  float f;
+  memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+static inline uint16_t noesis_f32_to_f16(float f) {
+  uint32_t u;
+  memcpy(&u, &f, sizeof(u));
+  uint16_t sign = (uint16_t)((u >> 16) & 0x8000U);
+  uint32_t exp = (u >> 23) & 0xFFU;
+  uint32_t frac = u & 0x007FFFFFU;
+  if (exp == 0xFFU) {
+    if (frac != 0U) {
+      return (uint16_t)(sign | 0x7E00U | (uint16_t)(frac >> 13));
+    }
+    return (uint16_t)(sign | 0x7C00U);
+  }
+  int32_t unbiased = (int32_t)exp - 127;
+  int32_t h_exp = unbiased + 15;
+  if (h_exp >= 31) {
+    return (uint16_t)(sign | 0x7C00U);
+  }
+  if (h_exp <= 0) {
+    if (h_exp < -10) {
+      return sign;
+    }
+    uint32_t mant = frac | 0x00800000U;
+    uint32_t shift = (uint32_t)(14 - h_exp);
+    uint32_t half_lsb = 1U << (shift - 1U);
+    uint32_t rem_mask = (1U << shift) - 1U;
+    uint32_t rem = mant & rem_mask;
+    uint32_t res = mant >> shift;
+    if (rem > half_lsb || (rem == half_lsb && (res & 1U) != 0U)) {
+      res += 1U;
+    }
+    return (uint16_t)(sign | (uint16_t)res);
+  }
+  uint32_t round_bits = frac & 0x1FFFU;
+  uint32_t h_mant = frac >> 13;
+  if (round_bits > 0x1000U || (round_bits == 0x1000U && (h_mant & 1U) != 0U)) {
+    h_mant += 1U;
+    if (h_mant == 0x0400U) {
+      h_mant = 0U;
+      h_exp += 1;
+      if (h_exp >= 31) {
+        return (uint16_t)(sign | 0x7C00U);
+      }
+    }
+  }
+  return (uint16_t)(sign | ((uint16_t)h_exp << 10) | (uint16_t)h_mant);
+}
+
+"#,
+        );
+    }
+
+    if feats.uses_bf16 {
+        out.push_str(
+            r#"static inline float noesis_bf16_to_f32(uint16_t h) {
+  uint32_t u = ((uint32_t)h) << 16;
+  float f;
+  memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+static inline uint16_t noesis_f32_to_bf16(float f) {
+  uint32_t u;
+  memcpy(&u, &f, sizeof(u));
+  if ((u & 0x7F800000U) == 0x7F800000U && (u & 0x007FFFFFU) != 0U) {
+    return (uint16_t)((u >> 16) | 0x0040U);
+  }
+  uint32_t lsb = (u >> 16) & 1U;
+  uint32_t rounding_bias = 0x7FFFU + lsb;
+  return (uint16_t)((u + rounding_bias) >> 16);
+}
+
+"#,
+        );
+    }
+
+    if feats.uses_aligned_own {
+        out.push_str(
+            r#"static inline void *noesis_alloc_aligned_zeroed(size_t align, size_t count, size_t elem_size) {
+  if (count == 0ULL) {
+    return (void *)0;
+  }
+  size_t bytes = 0;
+  if (__builtin_mul_overflow(count, elem_size, &bytes)) {
+    return (void *)0;
+  }
+  void *ptr = (void *)0;
+#if (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L) || defined(_GNU_SOURCE) || defined(__APPLE__)
+  if (posix_memalign(&ptr, align, bytes) != 0) {
+    return (void *)0;
+  }
+#else
+  size_t rem = bytes % align;
+  size_t alloc_bytes = bytes;
+  if (rem != 0ULL && __builtin_add_overflow(bytes, align - rem, &alloc_bytes)) {
+    return (void *)0;
+  }
+  ptr = aligned_alloc(align, alloc_bytes);
+  if (ptr == (void *)0) {
+    return (void *)0;
+  }
+#endif
+  memset(ptr, 0, bytes);
+  return ptr;
+}
+
+"#,
+        );
+    }
+
+    if feats.uses_bit_intrinsics {
+        out.push_str(
+            r#"static inline uint32_t noesis_clz8(uint8_t x) {
+  return (x == 0U) ? 8U : (uint32_t)(__builtin_clz((unsigned int)x) - (sizeof(unsigned int) * 8U - 8U));
+}
+static inline uint32_t noesis_clz16(uint16_t x) {
+  return (x == 0U) ? 16U : (uint32_t)(__builtin_clz((unsigned int)x) - (sizeof(unsigned int) * 8U - 16U));
+}
+static inline uint32_t noesis_clz32(uint32_t x) {
+  return (x == 0U) ? 32U : (uint32_t)(__builtin_clz((unsigned int)x) - (sizeof(unsigned int) * 8U - 32U));
+}
+static inline uint32_t noesis_clz64(uint64_t x) {
+  return (x == 0ULL) ? 64U : (uint32_t)(__builtin_clzll((unsigned long long)x) - (sizeof(unsigned long long) * 8U - 64U));
+}
+static inline uint32_t noesis_clz128(unsigned __int128 x) {
+  uint64_t hi = (uint64_t)(x >> 64);
+  return (hi != 0ULL) ? noesis_clz64(hi) : (64U + noesis_clz64((uint64_t)x));
+}
+static inline uint32_t noesis_clz_usize(size_t x) {
+  return (sizeof(size_t) == 8) ? noesis_clz64((uint64_t)x) : noesis_clz32((uint32_t)x);
+}
+
+static inline uint32_t noesis_ctz8(uint8_t x) {
+  return (x == 0U) ? 8U : (uint32_t)__builtin_ctz((unsigned int)x);
+}
+static inline uint32_t noesis_ctz16(uint16_t x) {
+  return (x == 0U) ? 16U : (uint32_t)__builtin_ctz((unsigned int)x);
+}
+static inline uint32_t noesis_ctz32(uint32_t x) {
+  return (x == 0U) ? 32U : (uint32_t)__builtin_ctz((unsigned int)x);
+}
+static inline uint32_t noesis_ctz64(uint64_t x) {
+  return (x == 0ULL) ? 64U : (uint32_t)__builtin_ctzll((unsigned long long)x);
+}
+static inline uint32_t noesis_ctz128(unsigned __int128 x) {
+  uint64_t lo = (uint64_t)x;
+  return (lo != 0ULL) ? noesis_ctz64(lo) : (64U + noesis_ctz64((uint64_t)(x >> 64)));
+}
+static inline uint32_t noesis_ctz_usize(size_t x) {
+  return (sizeof(size_t) == 8) ? noesis_ctz64((uint64_t)x) : noesis_ctz32((uint32_t)x);
+}
+
+static inline unsigned __int128 noesis_bswap128(unsigned __int128 x) {
+  return (((unsigned __int128)__builtin_bswap64((uint64_t)x)) << 64)
+       | ((unsigned __int128)__builtin_bswap64((uint64_t)(x >> 64)));
+}
+static inline size_t noesis_bswap_usize(size_t x) {
+  return (sizeof(size_t) == 8) ? (size_t)__builtin_bswap64((uint64_t)x) : (size_t)__builtin_bswap32((uint32_t)x);
+}
+
+static inline uint8_t noesis_bitrev8(uint8_t x) {
+#if defined(__clang__) && __has_builtin(__builtin_bitreverse8)
+  return __builtin_bitreverse8(x);
+#else
+  x = (uint8_t)(((x & 0xF0U) >> 4) | ((x & 0x0FU) << 4));
+  x = (uint8_t)(((x & 0xCCU) >> 2) | ((x & 0x33U) << 2));
+  x = (uint8_t)(((x & 0xAAU) >> 1) | ((x & 0x55U) << 1));
+  return x;
+#endif
+}
+static inline uint16_t noesis_bitrev16(uint16_t x) {
+#if defined(__clang__) && __has_builtin(__builtin_bitreverse16)
+  return __builtin_bitreverse16(x);
+#else
+  x = __builtin_bswap16(x);
+  x = (uint16_t)(((x & 0xF0F0U) >> 4) | ((x & 0x0F0FU) << 4));
+  x = (uint16_t)(((x & 0xCCCCU) >> 2) | ((x & 0x3333U) << 2));
+  x = (uint16_t)(((x & 0xAAAAU) >> 1) | ((x & 0x5555U) << 1));
+  return x;
+#endif
+}
+static inline uint32_t noesis_bitrev32(uint32_t x) {
+#if defined(__clang__) && __has_builtin(__builtin_bitreverse32)
+  return __builtin_bitreverse32(x);
+#else
+  x = __builtin_bswap32(x);
+  x = ((x & 0xF0F0F0F0U) >> 4) | ((x & 0x0F0F0F0FU) << 4);
+  x = ((x & 0xCCCCCCCCU) >> 2) | ((x & 0x33333333U) << 2);
+  x = ((x & 0xAAAAAAAAU) >> 1) | ((x & 0x55555555U) << 1);
+  return x;
+#endif
+}
+static inline uint64_t noesis_bitrev64(uint64_t x) {
+#if defined(__clang__) && __has_builtin(__builtin_bitreverse64)
+  return __builtin_bitreverse64(x);
+#else
+  x = __builtin_bswap64(x);
+  x = ((x & 0xF0F0F0F0F0F0F0F0ULL) >> 4) | ((x & 0x0F0F0F0F0F0F0F0FULL) << 4);
+  x = ((x & 0xCCCCCCCCCCCCCCCCULL) >> 2) | ((x & 0x3333333333333333ULL) << 2);
+  x = ((x & 0xAAAAAAAAAAAAAAAAULL) >> 1) | ((x & 0x5555555555555555ULL) << 1);
+  return x;
+#endif
+}
+static inline unsigned __int128 noesis_bitrev128(unsigned __int128 x) {
+  return (((unsigned __int128)noesis_bitrev64((uint64_t)x)) << 64)
+       | ((unsigned __int128)noesis_bitrev64((uint64_t)(x >> 64)));
+}
+static inline size_t noesis_bitrev_usize(size_t x) {
+  return (sizeof(size_t) == 8) ? (size_t)noesis_bitrev64((uint64_t)x) : (size_t)noesis_bitrev32((uint32_t)x);
+}
+
+static inline uint8_t noesis_rotl8(uint8_t x, unsigned int s) {
+  unsigned int r = s & 7U;
+  return (uint8_t)(((unsigned int)x << r) | ((unsigned int)x >> ((0U - r) & 7U)));
+}
+static inline uint16_t noesis_rotl16(uint16_t x, unsigned int s) {
+  unsigned int r = s & 15U;
+  return (uint16_t)(((unsigned int)x << r) | ((unsigned int)x >> ((0U - r) & 15U)));
+}
+static inline uint32_t noesis_rotl32(uint32_t x, unsigned int s) {
+  unsigned int r = s & 31U;
+  return (x << r) | (x >> ((0U - r) & 31U));
+}
+static inline uint64_t noesis_rotl64(uint64_t x, unsigned int s) {
+  unsigned int r = s & 63U;
+  return (x << r) | (x >> ((0U - r) & 63U));
+}
+static inline unsigned __int128 noesis_rotl128(unsigned __int128 x, unsigned int s) {
+  unsigned int r = s & 127U;
+  return (x << r) | (x >> ((0U - r) & 127U));
+}
+static inline size_t noesis_rotl_usize(size_t x, unsigned int s) {
+  return (sizeof(size_t) == 8) ? (size_t)noesis_rotl64((uint64_t)x, s) : (size_t)noesis_rotl32((uint32_t)x, s);
+}
+
+static inline uint8_t noesis_rotr8(uint8_t x, unsigned int s) {
+  unsigned int r = s & 7U;
+  return (uint8_t)(((unsigned int)x >> r) | ((unsigned int)x << ((0U - r) & 7U)));
+}
+static inline uint16_t noesis_rotr16(uint16_t x, unsigned int s) {
+  unsigned int r = s & 15U;
+  return (uint16_t)(((unsigned int)x >> r) | ((unsigned int)x << ((0U - r) & 15U)));
+}
+static inline uint32_t noesis_rotr32(uint32_t x, unsigned int s) {
+  unsigned int r = s & 31U;
+  return (x >> r) | (x << ((0U - r) & 31U));
+}
+static inline uint64_t noesis_rotr64(uint64_t x, unsigned int s) {
+  unsigned int r = s & 63U;
+  return (x >> r) | (x << ((0U - r) & 63U));
+}
+static inline unsigned __int128 noesis_rotr128(unsigned __int128 x, unsigned int s) {
+  unsigned int r = s & 127U;
+  return (x >> r) | (x << ((0U - r) & 127U));
+}
+static inline size_t noesis_rotr_usize(size_t x, unsigned int s) {
+  return (sizeof(size_t) == 8) ? (size_t)noesis_rotr64((uint64_t)x, s) : (size_t)noesis_rotr32((uint32_t)x, s);
+}
+
+#define NOESIS_DEF_USAT(SUFFIX, UTYPE) \
+static inline UTYPE noesis_add_sat_##SUFFIX(UTYPE a, UTYPE b) { \
+  UTYPE res; \
+  return __builtin_add_overflow(a, b, &res) ? (UTYPE)(~(UTYPE)0) : res; \
+} \
+static inline UTYPE noesis_sub_sat_##SUFFIX(UTYPE a, UTYPE b) { \
+  return (a > b) ? (UTYPE)(a - b) : (UTYPE)0; \
+}
+NOESIS_DEF_USAT(u8, uint8_t)
+NOESIS_DEF_USAT(u16, uint16_t)
+NOESIS_DEF_USAT(u32, uint32_t)
+NOESIS_DEF_USAT(u64, uint64_t)
+NOESIS_DEF_USAT(u128, unsigned __int128)
+NOESIS_DEF_USAT(usize, size_t)
+#undef NOESIS_DEF_USAT
+
+#define NOESIS_DEF_SSAT(SUFFIX, STYPE, UTYPE) \
+static inline STYPE noesis_add_sat_##SUFFIX(STYPE a, STYPE b) { \
+  STYPE res; \
+  if (__builtin_add_overflow(a, b, &res)) { \
+    UTYPE umax = (UTYPE)(~(UTYPE)0) >> 1; \
+    return (a >= 0) ? (STYPE)umax : (STYPE)(~umax); \
+  } \
+  return res; \
+} \
+static inline STYPE noesis_sub_sat_##SUFFIX(STYPE a, STYPE b) { \
+  STYPE res; \
+  if (__builtin_sub_overflow(a, b, &res)) { \
+    UTYPE umax = (UTYPE)(~(UTYPE)0) >> 1; \
+    return (a >= 0) ? (STYPE)umax : (STYPE)(~umax); \
+  } \
+  return res; \
+}
+NOESIS_DEF_SSAT(i8, int8_t, uint8_t)
+NOESIS_DEF_SSAT(i16, int16_t, uint16_t)
+NOESIS_DEF_SSAT(i32, int32_t, uint32_t)
+NOESIS_DEF_SSAT(i64, int64_t, uint64_t)
+NOESIS_DEF_SSAT(i128, __int128, unsigned __int128)
+#undef NOESIS_DEF_SSAT
+
+static inline uint8_t noesis_mul_hi_u8(uint8_t a, uint8_t b) {
+  return (uint8_t)(((uint16_t)a * (uint16_t)b) >> 8);
+}
+static inline int8_t noesis_mul_hi_i8(int8_t a, int8_t b) {
+  return (int8_t)(((uint16_t)((int16_t)a * (int16_t)b)) >> 8);
+}
+static inline uint16_t noesis_mul_hi_u16(uint16_t a, uint16_t b) {
+  return (uint16_t)(((uint32_t)a * (uint32_t)b) >> 16);
+}
+static inline int16_t noesis_mul_hi_i16(int16_t a, int16_t b) {
+  return (int16_t)(((uint32_t)((int32_t)a * (int32_t)b)) >> 16);
+}
+static inline uint32_t noesis_mul_hi_u32(uint32_t a, uint32_t b) {
+  return (uint32_t)(((uint64_t)a * (uint64_t)b) >> 32);
+}
+static inline int32_t noesis_mul_hi_i32(int32_t a, int32_t b) {
+  return (int32_t)(((uint64_t)((int64_t)a * (int64_t)b)) >> 32);
+}
+static inline uint64_t noesis_mul_hi_u64(uint64_t a, uint64_t b) {
+  return (uint64_t)(((unsigned __int128)a * (unsigned __int128)b) >> 64);
+}
+static inline int64_t noesis_mul_hi_i64(int64_t a, int64_t b) {
+  return (int64_t)(((unsigned __int128)((__int128)a * (__int128)b)) >> 64);
+}
+static inline size_t noesis_mul_hi_usize(size_t a, size_t b) {
+  return (sizeof(size_t) == 8) ? (size_t)noesis_mul_hi_u64((uint64_t)a, (uint64_t)b) : (size_t)noesis_mul_hi_u32((uint32_t)a, (uint32_t)b);
+}
+static inline unsigned __int128 noesis_mul_hi_u128(unsigned __int128 a, unsigned __int128 b) {
+  const uint64_t a0 = (uint64_t)a;
+  const uint64_t a1 = (uint64_t)(a >> 64);
+  const uint64_t b0 = (uint64_t)b;
+  const uint64_t b1 = (uint64_t)(b >> 64);
+  const unsigned __int128 p00 = (unsigned __int128)a0 * (unsigned __int128)b0;
+  const unsigned __int128 p01 = (unsigned __int128)a0 * (unsigned __int128)b1;
+  const unsigned __int128 p10 = (unsigned __int128)a1 * (unsigned __int128)b0;
+  const unsigned __int128 p11 = (unsigned __int128)a1 * (unsigned __int128)b1;
+  const unsigned __int128 mid = (p00 >> 64) + (unsigned __int128)(uint64_t)p01 + (unsigned __int128)(uint64_t)p10;
+  return p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
+}
+static inline __int128 noesis_mul_hi_i128(__int128 a, __int128 b) {
+  unsigned __int128 u = noesis_mul_hi_u128((unsigned __int128)a, (unsigned __int128)b);
+  if (a < 0) {
+    u -= (unsigned __int128)b;
+  }
+  if (b < 0) {
+    u -= (unsigned __int128)a;
+  }
+  return (__int128)u;
+}
+
+"#,
+        );
     }
 }
 
@@ -228,19 +791,25 @@ fn emit_c_translation_unit(module: &SysModule, prefix: &str) -> String {
         "/* AUTO-GENERATED BY NOESISC (!N2 NATIVE SYSTEMS BACKEND) — DO NOT EDIT BY HAND */\n",
     );
     out.push_str(
-        "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n#include <stdlib.h>\n#include <math.h>\n\n",
+        "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n#include <stdlib.h>\n#include <string.h>\n#include <math.h>\n\n",
     );
 
     let schemas = build_schema_map(module);
     let mut res_types = Vec::new();
     let mut own_types = Vec::new();
+    let mut vec_types = Vec::new();
     for f in &module.functions {
         collect_res_from_sig(f, &mut res_types);
         collect_res_from_stmts(&f.body, &mut res_types);
         collect_own_from_sig(f, &mut own_types);
+        collect_vec_from_stmts(&f.body, &mut vec_types);
     }
     emit_c_res_typedefs(&mut out, &res_types);
     emit_c_own_typedefs(&mut out, &own_types);
+    emit_c_vec_typedefs(&mut out, &vec_types);
+
+    let feats = ModuleCodegenFeatures::scan_module(module);
+    emit_c_runtime_helpers(&mut out, &feats);
 
     // Emit 64-byte cache-line aligned static Reflex Cells in `.rodata`
     for cell in &module.cells {
@@ -363,7 +932,7 @@ fn c_fn_prototype(
                     restrict_kw, p.reg, p.reg
                 ));
             }
-            SysType::Void => {}
+            SysType::Vec(_, _) | SysType::Void => {}
         }
     }
     let arg_list = if args.is_empty() {
@@ -465,36 +1034,86 @@ impl<'a> FnCodegen<'a> {
         }
     }
 
+    fn fmt_u128_c(v: u128) -> String {
+        let hi = (v >> 64) as u64;
+        let lo = v as u64;
+        if hi == 0 {
+            format!("((unsigned __int128){lo}ULL)")
+        } else {
+            format!("((((unsigned __int128)0x{hi:016x}ULL) << 64) | ((unsigned __int128)0x{lo:016x}ULL))")
+        }
+    }
+
+    fn fmt_i128_c(v: i128) -> String {
+        if v >= 0 && v <= i128::from(i64::MAX) {
+            format!("((__int128){v}LL)")
+        } else {
+            format!("((__int128){})", Self::fmt_u128_c(v as u128))
+        }
+    }
+
+    fn to_f32_expr(ty: ScalarType, expr: &str) -> String {
+        match ty {
+            ScalarType::F16 => format!("noesis_f16_to_f32({expr})"),
+            ScalarType::BF16 => format!("noesis_bf16_to_f32({expr})"),
+            _ => expr.to_string(),
+        }
+    }
+
+    fn from_f32_expr(ty: ScalarType, expr: &str) -> String {
+        match ty {
+            ScalarType::F16 => format!("noesis_f32_to_f16({expr})"),
+            ScalarType::BF16 => format!("noesis_f32_to_bf16({expr})"),
+            _ => expr.to_string(),
+        }
+    }
+
     fn fmt_op(&self, op: &Operand, ty: ScalarType) -> String {
         match op {
             Operand::Reg(r) => format!("r{r}"),
             Operand::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
             Operand::IntLit(v) => match ty {
+                ScalarType::I128 => Self::fmt_i128_c(*v),
+                ScalarType::U128 => Self::fmt_u128_c(*v as u128),
                 ScalarType::U64 => format!("{v}ULL"),
                 ScalarType::Usize => format!("((size_t){v}ULL)"),
-                ScalarType::I64 => format!("{v}LL"),
+                ScalarType::I64 => {
+                    if *v == i128::from(i64::MIN) {
+                        "(-9223372036854775807LL - 1LL)".to_string()
+                    } else {
+                        format!("{v}LL")
+                    }
+                }
                 ScalarType::U32 => format!("{v}U"),
                 _ => format!("(({} ){v})", ty.c_type()),
             },
-            Operand::FloatLit(fv) => {
-                let s = if fv.fract() == 0.0 {
-                    format!("{fv:.1}")
-                } else {
-                    format!("{fv:.9}")
-                };
-                if ty == ScalarType::F32 {
+            Operand::UIntLit(uv) => Self::fmt_u128_c(*uv),
+            Operand::FloatLit(fv) => match ty {
+                ScalarType::F16 => format!("((uint16_t)0x{:04x}U)", f32_to_f16_bits(*fv as f32)),
+                ScalarType::BF16 => format!("((uint16_t)0x{:04x}U)", f32_to_bf16_bits(*fv as f32)),
+                ScalarType::F32 => {
+                    let s = if fv.fract() == 0.0 {
+                        format!("{fv:.1}")
+                    } else {
+                        format!("{fv:.9}")
+                    };
                     format!("{s}f")
-                } else {
-                    s
                 }
-            }
+                _ => {
+                    if fv.fract() == 0.0 {
+                        format!("{fv:.1}")
+                    } else {
+                        format!("{fv:.9}")
+                    }
+                }
+            },
         }
     }
 
     fn fmt_value_op(&self, op: &Operand, ty: &SysType) -> String {
         match ty {
             SysType::Scalar(s) => self.fmt_op(op, *s),
-            SysType::Res(_, _) => format!("r{}", op.as_reg().unwrap()),
+            SysType::Vec(_, _) | SysType::Res(_, _) => format!("r{}", op.as_reg().unwrap()),
             SysType::Own(elem) => {
                 let r = op.as_reg().unwrap();
                 format!(
@@ -513,8 +1132,24 @@ impl<'a> FnCodegen<'a> {
                 _ => ScalarType::Usize,
             },
             Operand::BoolLit(_) => ScalarType::Bool,
-            Operand::IntLit(_) => ScalarType::I64,
+            Operand::IntLit(v) => {
+                if *v > i128::from(u64::MAX) || *v < i128::from(i64::MIN) {
+                    ScalarType::I128
+                } else {
+                    ScalarType::I64
+                }
+            }
+            Operand::UIntLit(_) => ScalarType::U128,
             Operand::FloatLit(_) => ScalarType::F64,
+        }
+    }
+
+    fn schema_align_of_table(&self, table_reg: u32) -> Option<u16> {
+        match self.reg_types.get(&table_reg) {
+            Some(SysType::SoaRo(sname) | SysType::SoaMut(sname)) => {
+                self.schemas.get(sname.as_str()).and_then(|s| s.align)
+            }
+            _ => None,
         }
     }
 
@@ -555,7 +1190,7 @@ impl<'a> FnCodegen<'a> {
                         "(r{r}_off == 0ULL ? r{r}_ptr : (r{r}_ptr + r{r}_off)), (r{r}_len - r{r}_off)"
                     ));
                 }
-                SysType::Void => {}
+                SysType::Vec(_, _) | SysType::Void => {}
             }
         }
         (c_args, moved_owns)
@@ -616,6 +1251,7 @@ impl<'a> FnCodegen<'a> {
                     dst_reg,
                     elem_ty,
                     count,
+                    align,
                 } => {
                     let c_ty = elem_ty.c_type();
                     let cnt_s = self.fmt_op(count, ScalarType::Usize);
@@ -626,11 +1262,20 @@ impl<'a> FnCodegen<'a> {
                     let def_ret = self.default_return_stmt();
                     self.reg_types.insert(*dst_reg, SysType::Own(*elem_ty));
                     self.live_own_regs.push(*dst_reg);
-                    out.push_str(&format!(
-                        "{pad}const size_t r{dst_reg}_len = {cnt_s};\n\
-                         {pad}{c_ty} * r{dst_reg}_ptr = (r{dst_reg}_len == 0ULL) ? ({c_ty} *)0 : ({c_ty} *)calloc(r{dst_reg}_len, sizeof({c_ty}));\n\
-                         {pad}if (__builtin_expect(r{dst_reg}_len != 0ULL && r{dst_reg}_ptr == ({c_ty} *)0, 0)) {{ {oom_cleanup}{def_ret} }}\n"
-                    ));
+                    if let Some(a) = align {
+                        out.push_str(&format!(
+                            "{pad}const size_t r{dst_reg}_len = {cnt_s};\n\
+                             {pad}{c_ty} * r{dst_reg}_ptr = ({c_ty} *)noesis_alloc_aligned_zeroed({a}ULL, r{dst_reg}_len, sizeof({c_ty}));\n\
+                             {pad}if (__builtin_expect(r{dst_reg}_len != 0ULL && r{dst_reg}_ptr == ({c_ty} *)0, 0)) {{ {oom_cleanup}{def_ret} }}\n\
+                             {pad}if (r{dst_reg}_ptr != ({c_ty} *)0) {{ r{dst_reg}_ptr = ({c_ty} *)__builtin_assume_aligned((void *)r{dst_reg}_ptr, {a}); }}\n"
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "{pad}const size_t r{dst_reg}_len = {cnt_s};\n\
+                             {pad}{c_ty} * r{dst_reg}_ptr = (r{dst_reg}_len == 0ULL) ? ({c_ty} *)0 : ({c_ty} *)calloc(r{dst_reg}_len, sizeof({c_ty}));\n\
+                             {pad}if (__builtin_expect(r{dst_reg}_len != 0ULL && r{dst_reg}_ptr == ({c_ty} *)0, 0)) {{ {oom_cleanup}{def_ret} }}\n"
+                        ));
+                    }
                 }
                 Stmt::OwnRo {
                     dst_reg,
@@ -730,21 +1375,24 @@ impl<'a> FnCodegen<'a> {
                     elem_ty,
                     arena_reg,
                     count,
+                    align,
                 } => {
                     self.tmp_counter += 1;
                     let id = self.tmp_counter;
                     let c_ty = elem_ty.c_type();
                     let cnt_s = self.fmt_op(count, ScalarType::Usize);
+                    let eff_align = u64::from(align.unwrap_or(64));
+                    let align_mask = eff_align - 1;
                     let def_ret = self.default_return_stmt();
                     self.reg_types.insert(*dst_reg, SysType::MutSlice(*elem_ty));
                     out.push_str(&format!(
                         "{pad}const size_t alloc_cnt_{id} = {cnt_s};\n\
-                         {pad}const size_t alloc_pad_{id} = (alloc_cnt_{id} == 0ULL) ? 0ULL : ((64ULL - (((uintptr_t)r{arena_reg}_ptr + r{arena_reg}_off) & 63ULL)) & 63ULL);\n\
+                         {pad}const size_t alloc_pad_{id} = (alloc_cnt_{id} == 0ULL) ? 0ULL : (({eff_align}ULL - (((uintptr_t)r{arena_reg}_ptr + r{arena_reg}_off) & {align_mask}ULL)) & {align_mask}ULL);\n\
                          {pad}size_t alloc_off_{id} = 0;\n\
                          {pad}size_t alloc_bytes_{id} = 0;\n\
                          {pad}size_t alloc_end_{id} = 0;\n\
                          {pad}if (__builtin_expect(__builtin_add_overflow(r{arena_reg}_off, alloc_pad_{id}, &alloc_off_{id}) || __builtin_mul_overflow(alloc_cnt_{id}, sizeof({c_ty}), &alloc_bytes_{id}) || __builtin_add_overflow(alloc_off_{id}, alloc_bytes_{id}, &alloc_end_{id}) || alloc_end_{id} > r{arena_reg}_len, 0)) {{ {def_ret} }}\n\
-                         {pad}{c_ty} * __restrict r{dst_reg}_ptr = (alloc_cnt_{id} == 0ULL) ? ({c_ty} *)0 : ({c_ty} *)__builtin_assume_aligned((void *)(r{arena_reg}_ptr + alloc_off_{id}), 64);\n\
+                         {pad}{c_ty} * __restrict r{dst_reg}_ptr = (alloc_cnt_{id} == 0ULL) ? ({c_ty} *)0 : ({c_ty} *)__builtin_assume_aligned((void *)(r{arena_reg}_ptr + alloc_off_{id}), {eff_align});\n\
                          {pad}const size_t r{dst_reg}_len = alloc_cnt_{id};\n\
                          {pad}r{arena_reg}_off = alloc_end_{id};\n"
                     ));
@@ -778,11 +1426,19 @@ impl<'a> FnCodegen<'a> {
                     field,
                 } => {
                     let c_ty = elem_ty.c_type();
+                    let schema_align = self.schema_align_of_table(*table_reg);
                     self.reg_types.insert(*dst_reg, SysType::RoSlice(*elem_ty));
-                    out.push_str(&format!(
-                        "{pad}const {c_ty} * __restrict r{dst_reg}_ptr = r{table_reg}_{field}_ptr;\n\
-                         {pad}const size_t r{dst_reg}_len = r{table_reg}_len;\n"
-                    ));
+                    if let Some(a) = schema_align {
+                        out.push_str(&format!(
+                            "{pad}const {c_ty} * __restrict r{dst_reg}_ptr = (const {c_ty} *)__builtin_assume_aligned((const void *)r{table_reg}_{field}_ptr, {a});\n\
+                             {pad}const size_t r{dst_reg}_len = r{table_reg}_len;\n"
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "{pad}const {c_ty} * __restrict r{dst_reg}_ptr = r{table_reg}_{field}_ptr;\n\
+                             {pad}const size_t r{dst_reg}_len = r{table_reg}_len;\n"
+                        ));
+                    }
                 }
                 Stmt::ColMut {
                     dst_reg,
@@ -791,11 +1447,19 @@ impl<'a> FnCodegen<'a> {
                     field,
                 } => {
                     let c_ty = elem_ty.c_type();
+                    let schema_align = self.schema_align_of_table(*table_reg);
                     self.reg_types.insert(*dst_reg, SysType::MutSlice(*elem_ty));
-                    out.push_str(&format!(
-                        "{pad}{c_ty} * __restrict r{dst_reg}_ptr = r{table_reg}_{field}_ptr;\n\
-                         {pad}const size_t r{dst_reg}_len = r{table_reg}_len;\n"
-                    ));
+                    if let Some(a) = schema_align {
+                        out.push_str(&format!(
+                            "{pad}{c_ty} * __restrict r{dst_reg}_ptr = ({c_ty} *)__builtin_assume_aligned((void *)r{table_reg}_{field}_ptr, {a});\n\
+                             {pad}const size_t r{dst_reg}_len = r{table_reg}_len;\n"
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "{pad}{c_ty} * __restrict r{dst_reg}_ptr = r{table_reg}_{field}_ptr;\n\
+                             {pad}const size_t r{dst_reg}_len = r{table_reg}_len;\n"
+                        ));
+                    }
                 }
                 Stmt::TryRet {
                     dst_reg,
@@ -835,6 +1499,18 @@ impl<'a> FnCodegen<'a> {
                     let val_s = self.fmt_op(value, elem_ty);
                     // ZERO bounds check: statically proven in-bounds by `prover.rs`!
                     out.push_str(&format!("{pad}r{slice_reg}_ptr[{idx_s}] = {val_s};\n"));
+                }
+                Stmt::VStore {
+                    slice_reg,
+                    index,
+                    value,
+                } => {
+                    let idx_s = self.fmt_op(index, ScalarType::Usize);
+                    let val_reg = value.as_reg().unwrap();
+                    // ZERO bounds check: `idx + L <= len(slice)` statically proven by `prover.rs`!
+                    out.push_str(&format!(
+                        "{pad}memcpy((void *)(r{slice_reg}_ptr + ({idx_s})), &r{val_reg}, sizeof(r{val_reg}));\n"
+                    ));
                 }
                 Stmt::Prefetch { slice_reg, index } => {
                     let idx_s = self.fmt_op(index, ScalarType::Usize);
@@ -877,8 +1553,18 @@ impl<'a> FnCodegen<'a> {
                         (_, Operand::Reg(rb)) => self.infer_op_scalar(&Operand::Reg(*rb)),
                         _ => ScalarType::Usize,
                     };
-                    let ls = self.fmt_op(lhs, common);
-                    let rs = self.fmt_op(rhs, common);
+                    let ls_raw = self.fmt_op(lhs, common);
+                    let rs_raw = self.fmt_op(rhs, common);
+                    let ls = if common.is_soft_float() {
+                        Self::to_f32_expr(common, &ls_raw)
+                    } else {
+                        ls_raw
+                    };
+                    let rs = if common.is_soft_float() {
+                        Self::to_f32_expr(common, &rs_raw)
+                    } else {
+                        rs_raw
+                    };
                     let lhs_ovf = match lhs {
                         Operand::Reg(r)
                             if common == ScalarType::Usize && self.add_const_noovf.contains(r) =>
@@ -961,6 +1647,254 @@ impl<'a> FnCodegen<'a> {
                         }
                     }
                 }
+                return;
+            }
+            Rhs::VSplat {
+                elem_ty,
+                lanes,
+                value,
+            } => {
+                self.tmp_counter += 1;
+                let id = self.tmp_counter;
+                let elem_c = elem_ty.c_type();
+                let vs = self.fmt_op(value, *elem_ty);
+                out.push_str(&format!(
+                    "{pad}{c_val_ty} tmp_{id};\n\
+                     {pad}{{\n\
+                     {pad}  const {elem_c} splat_v_{id} = {vs};\n\
+                     {pad}  for (size_t lane_{id} = 0; lane_{id} < {lanes}ULL; ++lane_{id}) {{ tmp_{id}[lane_{id}] = splat_v_{id}; }}\n\
+                     {pad}}}\n\
+                     {pad}const {c_val_ty} r{reg} = tmp_{id};\n"
+                ));
+                return;
+            }
+            Rhs::VLoad { slice_reg, index } => {
+                self.tmp_counter += 1;
+                let id = self.tmp_counter;
+                let idx_s = self.fmt_op(index, ScalarType::Usize);
+                // ZERO bounds check: `idx + L <= len(slice)` statically proven by `prover.rs`!
+                out.push_str(&format!(
+                    "{pad}{c_val_ty} tmp_{id};\n\
+                     {pad}memcpy(&tmp_{id}, (const void *)(r{slice_reg}_ptr + ({idx_s})), sizeof(tmp_{id}));\n\
+                     {pad}const {c_val_ty} r{reg} = tmp_{id};\n"
+                ));
+                return;
+            }
+            Rhs::VBinOp(op, a, b) => {
+                let (elem, lanes) = sys_ty.vec_spec().unwrap();
+                let ar = a.as_reg().unwrap();
+                let br = b.as_reg().unwrap();
+                match op {
+                    SimdBinOp::Add => {
+                        out.push_str(&format!(
+                            "{pad}const {c_val_ty} r{reg} = (r{ar} + r{br});\n"
+                        ));
+                    }
+                    SimdBinOp::Sub => {
+                        out.push_str(&format!(
+                            "{pad}const {c_val_ty} r{reg} = (r{ar} - r{br});\n"
+                        ));
+                    }
+                    SimdBinOp::Mul => {
+                        out.push_str(&format!(
+                            "{pad}const {c_val_ty} r{reg} = (r{ar} * r{br});\n"
+                        ));
+                    }
+                    SimdBinOp::And => {
+                        out.push_str(&format!(
+                            "{pad}const {c_val_ty} r{reg} = (r{ar} & r{br});\n"
+                        ));
+                    }
+                    SimdBinOp::Or => {
+                        out.push_str(&format!(
+                            "{pad}const {c_val_ty} r{reg} = (r{ar} | r{br});\n"
+                        ));
+                    }
+                    SimdBinOp::Xor => {
+                        out.push_str(&format!(
+                            "{pad}const {c_val_ty} r{reg} = (r{ar} ^ r{br});\n"
+                        ));
+                    }
+                    SimdBinOp::Div => {
+                        if elem.is_float() {
+                            out.push_str(&format!(
+                                "{pad}const {c_val_ty} r{reg} = (r{ar} / r{br});\n"
+                            ));
+                        } else {
+                            self.tmp_counter += 1;
+                            let id = self.tmp_counter;
+                            let ec = elem.c_type();
+                            let signed_guard = if elem.is_signed_int() {
+                                let min_expr = match elem {
+                                    ScalarType::I8 => "INT8_MIN",
+                                    ScalarType::I16 => "INT16_MIN",
+                                    ScalarType::I32 => "INT32_MIN",
+                                    ScalarType::I64 => "INT64_MIN",
+                                    _ => "0",
+                                };
+                                format!(
+                                    "(bv == 0 ? ({ec})0 : ((av == {min_expr} && bv == ({ec})-1) ? {min_expr} : ({ec})(av / bv)))"
+                                )
+                            } else {
+                                format!("(bv != 0 ? ({ec})(av / bv) : ({ec})0)")
+                            };
+                            out.push_str(&format!(
+                                "{pad}{c_val_ty} tmp_{id};\n\
+                                 {pad}for (size_t lane_{id} = 0; lane_{id} < {lanes}ULL; ++lane_{id}) {{\n\
+                                 {pad}  const {ec} av = r{ar}[lane_{id}];\n\
+                                 {pad}  const {ec} bv = r{br}[lane_{id}];\n\
+                                 {pad}  tmp_{id}[lane_{id}] = {signed_guard};\n\
+                                 {pad}}}\n\
+                                 {pad}const {c_val_ty} r{reg} = tmp_{id};\n"
+                            ));
+                        }
+                    }
+                    SimdBinOp::Min | SimdBinOp::Max => {
+                        self.tmp_counter += 1;
+                        let id = self.tmp_counter;
+                        let mty = vec_c_type_name(elem.simd_mask_elem().unwrap(), lanes);
+                        let cmp_s = if matches!(op, SimdBinOp::Min) {
+                            "<"
+                        } else {
+                            ">"
+                        };
+                        out.push_str(&format!(
+                            "{pad}{c_val_ty} tmp_{id};\n\
+                             {pad}{{\n\
+                             {pad}  const {mty} m_{id} = (r{ar} {cmp_s} r{br});\n\
+                             {pad}  {mty} ai_{id}, bi_{id};\n\
+                             {pad}  memcpy(&ai_{id}, &r{ar}, sizeof(ai_{id}));\n\
+                             {pad}  memcpy(&bi_{id}, &r{br}, sizeof(bi_{id}));\n\
+                             {pad}  const {mty} ri_{id} = (ai_{id} & m_{id}) | (bi_{id} & ~m_{id});\n\
+                             {pad}  memcpy(&tmp_{id}, &ri_{id}, sizeof(tmp_{id}));\n\
+                             {pad}}}\n\
+                             {pad}const {c_val_ty} r{reg} = tmp_{id};\n"
+                        ));
+                    }
+                }
+                return;
+            }
+            Rhs::VFma(a, b, c) => {
+                let ar = a.as_reg().unwrap();
+                let br = b.as_reg().unwrap();
+                let cr = c.as_reg().unwrap();
+                self.tmp_counter += 1;
+                let id = self.tmp_counter;
+                out.push_str(&format!(
+                    "{pad}{c_val_ty} tmp_{id};\n\
+                     {pad}{{\n\
+                     {pad}  #if defined(__clang__)\n\
+                     {pad}  #pragma clang fp contract(fast)\n\
+                     {pad}  #endif\n\
+                     {pad}  tmp_{id} = ((r{ar} * r{br}) + r{cr});\n\
+                     {pad}}}\n\
+                     {pad}const {c_val_ty} r{reg} = tmp_{id};\n"
+                ));
+                return;
+            }
+            Rhs::VCmp(op, a, b) => {
+                let ar = a.as_reg().unwrap();
+                let br = b.as_reg().unwrap();
+                let cmp_s = match op {
+                    SimdCmpOp::Lt => "<",
+                    SimdCmpOp::Le => "<=",
+                    SimdCmpOp::Eq => "==",
+                    SimdCmpOp::Gt => ">",
+                };
+                out.push_str(&format!(
+                    "{pad}const {c_val_ty} r{reg} = (r{ar} {cmp_s} r{br});\n"
+                ));
+                return;
+            }
+            Rhs::VSelect(mask, a, b) => {
+                self.tmp_counter += 1;
+                let id = self.tmp_counter;
+                let (elem, lanes) = sys_ty.vec_spec().unwrap();
+                let mty = vec_c_type_name(elem.simd_mask_elem().unwrap(), lanes);
+                let mr = mask.as_reg().unwrap();
+                let ar = a.as_reg().unwrap();
+                let br = b.as_reg().unwrap();
+                out.push_str(&format!(
+                    "{pad}{c_val_ty} tmp_{id};\n\
+                     {pad}{{\n\
+                     {pad}  const {mty} z_{id} = {{0}};\n\
+                     {pad}  const {mty} mb_{id} = (r{mr} != z_{id});\n\
+                     {pad}  {mty} ai_{id}, bi_{id};\n\
+                     {pad}  memcpy(&ai_{id}, &r{ar}, sizeof(ai_{id}));\n\
+                     {pad}  memcpy(&bi_{id}, &r{br}, sizeof(bi_{id}));\n\
+                     {pad}  const {mty} ri_{id} = (ai_{id} & mb_{id}) | (bi_{id} & ~mb_{id});\n\
+                     {pad}  memcpy(&tmp_{id}, &ri_{id}, sizeof(tmp_{id}));\n\
+                     {pad}}}\n\
+                     {pad}const {c_val_ty} r{reg} = tmp_{id};\n"
+                ));
+                return;
+            }
+            Rhs::VReduce(op, vec_op) => {
+                self.tmp_counter += 1;
+                let id = self.tmp_counter;
+                let vr = vec_op.as_reg().unwrap();
+                let (elem, lanes) = self.reg_types[&vr].vec_spec().unwrap();
+                let ec = elem.c_type();
+                let pragma = if matches!(op, SimdReduceOp::Add) && elem.is_float() {
+                    format!("{pad}  #if defined(__clang__)\n{pad}  #pragma clang fp reassociate(on)\n{pad}  #endif\n")
+                } else {
+                    String::new()
+                };
+                let step = match op {
+                    SimdReduceOp::Add => format!("acc_{id} += r{vr}[lane_{id}];"),
+                    SimdReduceOp::Max => {
+                        format!("acc_{id} = (r{vr}[lane_{id}] > acc_{id} ? r{vr}[lane_{id}] : acc_{id});")
+                    }
+                    SimdReduceOp::Min => {
+                        format!("acc_{id} = (r{vr}[lane_{id}] < acc_{id} ? r{vr}[lane_{id}] : acc_{id});")
+                    }
+                };
+                out.push_str(&format!(
+                    "{pad}{ec} acc_{id} = r{vr}[0];\n\
+                     {pad}{{\n\
+                     {pragma}\
+                     {pad}  for (size_t lane_{id} = 1; lane_{id} < {lanes}ULL; ++lane_{id}) {{\n\
+                     {pad}    {step}\n\
+                     {pad}  }}\n\
+                     {pad}}}\n\
+                     {pad}const {ec} r{reg} = acc_{id};\n"
+                ));
+                return;
+            }
+            Rhs::VExtract { vec, lane } => {
+                let vr = vec.as_reg().unwrap();
+                out.push_str(&format!(
+                    "{pad}const {c_val_ty} r{reg} = r{vr}[{lane}ULL];\n"
+                ));
+                return;
+            }
+            Rhs::VShuffle { lhs, rhs, indices } => {
+                let (_, lanes) = sys_ty.vec_spec().unwrap();
+                let ar = lhs.as_reg().unwrap();
+                let br = rhs.as_reg().unwrap();
+                let idx_csv = indices
+                    .iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let fallback_lanes = indices
+                    .iter()
+                    .map(|&idx| {
+                        if idx < lanes {
+                            format!("r{ar}[{idx}]")
+                        } else {
+                            format!("r{br}[{}]", idx - lanes)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!(
+                    "{pad}#if defined(__clang__)\n\
+                     {pad}const {c_val_ty} r{reg} = __builtin_shufflevector(r{ar}, r{br}, {idx_csv});\n\
+                     {pad}#else\n\
+                     {pad}const {c_val_ty} r{reg} = ({c_val_ty}){{ {fallback_lanes} }};\n\
+                     {pad}#endif\n"
+                ));
                 return;
             }
             Rhs::Ok(val_op) => {
@@ -1048,6 +1982,15 @@ impl<'a> FnCodegen<'a> {
 
         match rhs {
             Rhs::Const(_)
+            | Rhs::VSplat { .. }
+            | Rhs::VLoad { .. }
+            | Rhs::VBinOp(_, _, _)
+            | Rhs::VFma(_, _, _)
+            | Rhs::VCmp(_, _, _)
+            | Rhs::VSelect(_, _, _)
+            | Rhs::VReduce(_, _)
+            | Rhs::VExtract { .. }
+            | Rhs::VShuffle { .. }
             | Rhs::Ok(_)
             | Rhs::Err(_)
             | Rhs::IsOk(_)
@@ -1070,41 +2013,102 @@ impl<'a> FnCodegen<'a> {
             Rhs::BinOp(op, a, b) => {
                 let la = self.fmt_op(a, ty);
                 let rb = self.fmt_op(b, ty);
-                let expr = match op {
-                    BinAluOp::Add => format!("({la} + {rb})"),
-                    BinAluOp::Sub => format!("({la} - {rb})"),
-                    BinAluOp::Mul => format!("({la} * {rb})"),
-                    BinAluOp::Div => {
-                        if ty.is_float() {
-                            format!("({la} / {rb})")
-                        } else {
-                            format!("(({rb}) != 0 ? ({la} / {rb}) : 0)")
-                        }
-                    }
-                    BinAluOp::Rem => {
-                        if ty.is_float() {
-                            if ty == ScalarType::F32 {
-                                format!("fmodf({la}, {rb})")
+                let expr = if ty.is_soft_float() {
+                    let fa = Self::to_f32_expr(ty, &la);
+                    let fb = Self::to_f32_expr(ty, &rb);
+                    let fexpr = match op {
+                        BinAluOp::Add => format!("({fa} + {fb})"),
+                        BinAluOp::Sub => format!("({fa} - {fb})"),
+                        BinAluOp::Mul => format!("({fa} * {fb})"),
+                        BinAluOp::Div => format!("({fa} / {fb})"),
+                        BinAluOp::Rem => format!("fmodf({fa}, {fb})"),
+                        BinAluOp::Min => format!("(({fa}) < ({fb}) ? ({fa}) : ({fb}))"),
+                        BinAluOp::Max => format!("(({fa}) > ({fb}) ? ({fa}) : ({fb}))"),
+                        BinAluOp::Atan2 => format!("atan2f({fa}, {fb})"),
+                        _ => unreachable!(),
+                    };
+                    Self::from_f32_expr(ty, &fexpr)
+                } else {
+                    match op {
+                        BinAluOp::Add => format!("({la} + {rb})"),
+                        BinAluOp::Sub => format!("({la} - {rb})"),
+                        BinAluOp::Mul => format!("({la} * {rb})"),
+                        BinAluOp::Div => {
+                            if ty.is_float() {
+                                format!("({la} / {rb})")
                             } else {
-                                format!("fmod({la}, {rb})")
+                                format!("(({rb}) != 0 ? ({la} / {rb}) : 0)")
                             }
-                        } else {
-                            format!("(({rb}) != 0 ? ({la} % {rb}) : 0)")
                         }
-                    }
-                    BinAluOp::Min => format!("(({la}) < ({rb}) ? ({la}) : ({rb}))"),
-                    BinAluOp::Max => format!("(({la}) > ({rb}) ? ({la}) : ({rb}))"),
-                    BinAluOp::And => format!("({la} & {rb})"),
-                    BinAluOp::Or => format!("({la} | {rb})"),
-                    BinAluOp::Xor => format!("({la} ^ {rb})"),
-                    BinAluOp::Shl => format!("({la} << ({rb} & (sizeof({c_ty}) * 8 - 1)))"),
-                    BinAluOp::Shr => format!("({la} >> ({rb} & (sizeof({c_ty}) * 8 - 1)))"),
-                    BinAluOp::Atan2 => {
-                        if ty == ScalarType::F32 {
-                            format!("atan2f({la}, {rb})")
-                        } else {
-                            format!("atan2({la}, {rb})")
+                        BinAluOp::Rem => {
+                            if ty.is_float() {
+                                if ty == ScalarType::F32 {
+                                    format!("fmodf({la}, {rb})")
+                                } else {
+                                    format!("fmod({la}, {rb})")
+                                }
+                            } else {
+                                format!("(({rb}) != 0 ? ({la} % {rb}) : 0)")
+                            }
                         }
+                        BinAluOp::Min => format!("(({la}) < ({rb}) ? ({la}) : ({rb}))"),
+                        BinAluOp::Max => format!("(({la}) > ({rb}) ? ({la}) : ({rb}))"),
+                        BinAluOp::And => format!("({la} & {rb})"),
+                        BinAluOp::Or => format!("({la} | {rb})"),
+                        BinAluOp::Xor => format!("({la} ^ {rb})"),
+                        BinAluOp::Shl => {
+                            if ty == ScalarType::I128 {
+                                format!(
+                                    "((__int128)(((unsigned __int128)({la})) << ((unsigned int)({rb}) & 127U)))"
+                                )
+                            } else {
+                                format!("({la} << ({rb} & (sizeof({c_ty}) * 8 - 1)))")
+                            }
+                        }
+                        BinAluOp::Shr => {
+                            if ty == ScalarType::I128 || ty == ScalarType::U128 {
+                                format!("({la} >> ((unsigned int)({rb}) & 127U))")
+                            } else {
+                                format!("({la} >> ({rb} & (sizeof({c_ty}) * 8 - 1)))")
+                            }
+                        }
+                        BinAluOp::Atan2 => {
+                            if ty == ScalarType::F32 {
+                                format!("atan2f({la}, {rb})")
+                            } else {
+                                format!("atan2({la}, {rb})")
+                            }
+                        }
+                        BinAluOp::Rotl | BinAluOp::Rotr => {
+                            let kind = if matches!(op, BinAluOp::Rotl) {
+                                "rotl"
+                            } else {
+                                "rotr"
+                            };
+                            let (helper, u_cast) = match ty {
+                                ScalarType::I8 | ScalarType::U8 => {
+                                    (format!("noesis_{kind}8"), "uint8_t")
+                                }
+                                ScalarType::I16 | ScalarType::U16 => {
+                                    (format!("noesis_{kind}16"), "uint16_t")
+                                }
+                                ScalarType::I32 | ScalarType::U32 => {
+                                    (format!("noesis_{kind}32"), "uint32_t")
+                                }
+                                ScalarType::I64 | ScalarType::U64 => {
+                                    (format!("noesis_{kind}64"), "uint64_t")
+                                }
+                                ScalarType::I128 | ScalarType::U128 => {
+                                    (format!("noesis_{kind}128"), "unsigned __int128")
+                                }
+                                ScalarType::Usize => (format!("noesis_{kind}_usize"), "size_t"),
+                                _ => unreachable!(),
+                            };
+                            format!("(({c_ty}){helper}(({u_cast})({la}), (unsigned int)({rb})))")
+                        }
+                        BinAluOp::AddSat => format!("noesis_add_sat_{}({la}, {rb})", ty.name()),
+                        BinAluOp::SubSat => format!("noesis_sub_sat_{}({la}, {rb})", ty.name()),
+                        BinAluOp::MulHi => format!("noesis_mul_hi_{}({la}, {rb})", ty.name()),
                     }
                 };
                 out.push_str(&format!("{pad}const {c_ty} r{reg} = {expr};\n"));
@@ -1134,87 +2138,192 @@ impl<'a> FnCodegen<'a> {
                 let la = self.fmt_op(a, ty);
                 let mb = self.fmt_op(b, ty);
                 let rc = self.fmt_op(c, ty);
-                // Allow hardware FMA contraction cleanly inside scalar/SIMD loops
-                let expr = format!("(({la} * {mb}) + {rc})");
+                let expr = if ty.is_soft_float() {
+                    let fa = Self::to_f32_expr(ty, &la);
+                    let fb = Self::to_f32_expr(ty, &mb);
+                    let fc = Self::to_f32_expr(ty, &rc);
+                    Self::from_f32_expr(ty, &format!("(({fa} * {fb}) + {fc})"))
+                } else {
+                    format!("(({la} * {mb}) + {rc})")
+                };
                 out.push_str(&format!("{pad}const {c_ty} r{reg} = {expr};\n"));
             }
             Rhs::Clamp(x, lo, hi) => {
                 let xs = self.fmt_op(x, ty);
                 let los = self.fmt_op(lo, ty);
                 let his = self.fmt_op(hi, ty);
-                out.push_str(&format!(
-                    "{pad}const {c_ty} r{reg} = (({xs}) < ({los}) ? ({los}) : (({xs}) > ({his}) ? ({his}) : ({xs})));\n"
-                ));
+                if ty.is_soft_float() {
+                    self.tmp_counter += 1;
+                    let id = self.tmp_counter;
+                    let fx = Self::to_f32_expr(ty, &xs);
+                    let flo = Self::to_f32_expr(ty, &los);
+                    let fhi = Self::to_f32_expr(ty, &his);
+                    let clamped = format!(
+                        "(cx_{id} < clo_{id} ? clo_{id} : (cx_{id} > chi_{id} ? chi_{id} : cx_{id}))"
+                    );
+                    out.push_str(&format!(
+                        "{pad}const float cx_{id} = {fx}, clo_{id} = {flo}, chi_{id} = {fhi};\n\
+                         {pad}const {c_ty} r{reg} = {};\n",
+                        Self::from_f32_expr(ty, &clamped)
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "{pad}const {c_ty} r{reg} = (({xs}) < ({los}) ? ({los}) : (({xs}) > ({his}) ? ({his}) : ({xs})));\n"
+                    ));
+                }
             }
             Rhs::UnaryOp(uop, a) => {
-                let src_ty = if matches!(uop, UnaryAluOp::Popcnt) {
-                    self.infer_op_scalar(a)
-                } else {
-                    ty
+                let src_ty = match uop {
+                    UnaryAluOp::Popcnt => self.infer_op_scalar(a),
+                    UnaryAluOp::Clz | UnaryAluOp::Ctz => match a {
+                        Operand::Reg(_) => self.infer_op_scalar(a),
+                        _ => ty,
+                    },
+                    _ => ty,
                 };
                 let as_s = self.fmt_op(a, src_ty);
-                let expr = match uop {
-                    UnaryAluOp::Neg => format!("(-({as_s}))"),
-                    UnaryAluOp::Abs => {
-                        if ty == ScalarType::F32 {
-                            format!("fabsf({as_s})")
-                        } else if ty == ScalarType::F64 {
-                            format!("fabs({as_s})")
-                        } else {
-                            format!("(({as_s}) < 0 ? -({as_s}) : ({as_s}))")
+                let expr = if ty.is_soft_float() {
+                    let fa = Self::to_f32_expr(ty, &as_s);
+                    let fexpr = match uop {
+                        UnaryAluOp::Neg => format!("(-({fa}))"),
+                        UnaryAluOp::Abs => format!("fabsf({fa})"),
+                        UnaryAluOp::Sqrt => format!("sqrtf(({fa}) > 0.0f ? ({fa}) : 0.0f)"),
+                        UnaryAluOp::Sin => format!("sinf({fa})"),
+                        UnaryAluOp::Cos => format!("cosf({fa})"),
+                        UnaryAluOp::Tanh => format!("tanhf({fa})"),
+                        UnaryAluOp::Exp => format!("expf({fa})"),
+                        UnaryAluOp::Floor => format!("floorf({fa})"),
+                        _ => unreachable!(),
+                    };
+                    Self::from_f32_expr(ty, &fexpr)
+                } else {
+                    match uop {
+                        UnaryAluOp::Neg => format!("(-({as_s}))"),
+                        UnaryAluOp::Abs => {
+                            if ty == ScalarType::F32 {
+                                format!("fabsf({as_s})")
+                            } else if ty == ScalarType::F64 {
+                                format!("fabs({as_s})")
+                            } else {
+                                format!("(({as_s}) < 0 ? -({as_s}) : ({as_s}))")
+                            }
                         }
-                    }
-                    UnaryAluOp::Not => {
-                        if ty == ScalarType::Bool {
-                            format!("(!({as_s}))")
-                        } else {
-                            format!("(~({as_s}))")
+                        UnaryAluOp::Not => {
+                            if ty == ScalarType::Bool {
+                                format!("(!({as_s}))")
+                            } else {
+                                format!("(~({as_s}))")
+                            }
                         }
-                    }
-                    UnaryAluOp::Sqrt => {
-                        if ty == ScalarType::F32 {
-                            format!("sqrtf(({as_s}) > 0.0f ? ({as_s}) : 0.0f)")
-                        } else {
-                            format!("sqrt(({as_s}) > 0.0 ? ({as_s}) : 0.0)")
+                        UnaryAluOp::Sqrt => {
+                            if ty == ScalarType::F32 {
+                                format!("sqrtf(({as_s}) > 0.0f ? ({as_s}) : 0.0f)")
+                            } else {
+                                format!("sqrt(({as_s}) > 0.0 ? ({as_s}) : 0.0)")
+                            }
                         }
-                    }
-                    UnaryAluOp::Sin => {
-                        if ty == ScalarType::F32 {
-                            format!("sinf({as_s})")
-                        } else {
-                            format!("sin({as_s})")
+                        UnaryAluOp::Sin => {
+                            if ty == ScalarType::F32 {
+                                format!("sinf({as_s})")
+                            } else {
+                                format!("sin({as_s})")
+                            }
                         }
-                    }
-                    UnaryAluOp::Cos => {
-                        if ty == ScalarType::F32 {
-                            format!("cosf({as_s})")
-                        } else {
-                            format!("cos({as_s})")
+                        UnaryAluOp::Cos => {
+                            if ty == ScalarType::F32 {
+                                format!("cosf({as_s})")
+                            } else {
+                                format!("cos({as_s})")
+                            }
                         }
-                    }
-                    UnaryAluOp::Tanh => {
-                        if ty == ScalarType::F32 {
-                            format!("tanhf({as_s})")
-                        } else {
-                            format!("tanh({as_s})")
+                        UnaryAluOp::Tanh => {
+                            if ty == ScalarType::F32 {
+                                format!("tanhf({as_s})")
+                            } else {
+                                format!("tanh({as_s})")
+                            }
                         }
-                    }
-                    UnaryAluOp::Exp => {
-                        if ty == ScalarType::F32 {
-                            format!("expf({as_s})")
-                        } else {
-                            format!("exp({as_s})")
+                        UnaryAluOp::Exp => {
+                            if ty == ScalarType::F32 {
+                                format!("expf({as_s})")
+                            } else {
+                                format!("exp({as_s})")
+                            }
                         }
-                    }
-                    UnaryAluOp::Floor => {
-                        if ty == ScalarType::F32 {
-                            format!("floorf({as_s})")
-                        } else {
-                            format!("floor({as_s})")
+                        UnaryAluOp::Floor => {
+                            if ty == ScalarType::F32 {
+                                format!("floorf({as_s})")
+                            } else {
+                                format!("floor({as_s})")
+                            }
                         }
-                    }
-                    UnaryAluOp::Popcnt => {
-                        format!("(({c_ty})__builtin_popcountll((unsigned long long)({as_s})))")
+                        UnaryAluOp::Popcnt => match src_ty {
+                            ScalarType::I128 | ScalarType::U128 => format!(
+                                "(({c_ty})(__builtin_popcountll((unsigned long long)((unsigned __int128)({as_s}))) + __builtin_popcountll((unsigned long long)(((unsigned __int128)({as_s})) >> 64))))"
+                            ),
+                            ScalarType::I8 => {
+                                format!("(({c_ty})__builtin_popcountll((unsigned long long)(uint8_t)({as_s})))")
+                            }
+                            ScalarType::I16 => {
+                                format!("(({c_ty})__builtin_popcountll((unsigned long long)(uint16_t)({as_s})))")
+                            }
+                            ScalarType::I32 => {
+                                format!("(({c_ty})__builtin_popcountll((unsigned long long)(uint32_t)({as_s})))")
+                            }
+                            _ => format!(
+                                "(({c_ty})__builtin_popcountll((unsigned long long)({as_s})))"
+                            ),
+                        },
+                        UnaryAluOp::Clz | UnaryAluOp::Ctz => {
+                            let kind = if matches!(uop, UnaryAluOp::Clz) {
+                                "clz"
+                            } else {
+                                "ctz"
+                            };
+                            let (helper, u_cast) = match src_ty {
+                                ScalarType::I8 | ScalarType::U8 => (format!("noesis_{kind}8"), "uint8_t"),
+                                ScalarType::I16 | ScalarType::U16 => (format!("noesis_{kind}16"), "uint16_t"),
+                                ScalarType::I32 | ScalarType::U32 => (format!("noesis_{kind}32"), "uint32_t"),
+                                ScalarType::I64 | ScalarType::U64 => (format!("noesis_{kind}64"), "uint64_t"),
+                                ScalarType::I128 | ScalarType::U128 => {
+                                    (format!("noesis_{kind}128"), "unsigned __int128")
+                                }
+                                ScalarType::Usize => (format!("noesis_{kind}_usize"), "size_t"),
+                                _ => unreachable!(),
+                            };
+                            format!("(({c_ty}){helper}(({u_cast})({as_s})))")
+                        }
+                        UnaryAluOp::Bswap => match ty {
+                            ScalarType::I8 | ScalarType::U8 => format!("({as_s})"),
+                            ScalarType::I16 | ScalarType::U16 => {
+                                format!("(({c_ty})__builtin_bswap16((uint16_t)({as_s})))")
+                            }
+                            ScalarType::I32 | ScalarType::U32 => {
+                                format!("(({c_ty})__builtin_bswap32((uint32_t)({as_s})))")
+                            }
+                            ScalarType::I64 | ScalarType::U64 => {
+                                format!("(({c_ty})__builtin_bswap64((uint64_t)({as_s})))")
+                            }
+                            ScalarType::I128 | ScalarType::U128 => {
+                                format!("(({c_ty})noesis_bswap128((unsigned __int128)({as_s})))")
+                            }
+                            ScalarType::Usize => format!("noesis_bswap_usize((size_t)({as_s}))"),
+                            _ => unreachable!(),
+                        },
+                        UnaryAluOp::Bitrev => {
+                            let (helper, u_cast) = match ty {
+                                ScalarType::I8 | ScalarType::U8 => ("noesis_bitrev8", "uint8_t"),
+                                ScalarType::I16 | ScalarType::U16 => ("noesis_bitrev16", "uint16_t"),
+                                ScalarType::I32 | ScalarType::U32 => ("noesis_bitrev32", "uint32_t"),
+                                ScalarType::I64 | ScalarType::U64 => ("noesis_bitrev64", "uint64_t"),
+                                ScalarType::I128 | ScalarType::U128 => {
+                                    ("noesis_bitrev128", "unsigned __int128")
+                                }
+                                ScalarType::Usize => ("noesis_bitrev_usize", "size_t"),
+                                _ => unreachable!(),
+                            };
+                            format!("(({c_ty}){helper}(({u_cast})({as_s})))")
+                        }
                     }
                 };
                 out.push_str(&format!("{pad}const {c_ty} r{reg} = {expr};\n"));
@@ -1225,10 +2334,21 @@ impl<'a> FnCodegen<'a> {
                     (_, Operand::Reg(rb)) => self.infer_op_scalar(&Operand::Reg(*rb)),
                     (Operand::FloatLit(_), _) | (_, Operand::FloatLit(_)) => ScalarType::F64,
                     (Operand::BoolLit(_), _) | (_, Operand::BoolLit(_)) => ScalarType::Bool,
+                    (Operand::UIntLit(_), _) | (_, Operand::UIntLit(_)) => ScalarType::U128,
                     _ => ScalarType::I64,
                 };
-                let la = self.fmt_op(a, common);
-                let rb = self.fmt_op(b, common);
+                let la_raw = self.fmt_op(a, common);
+                let rb_raw = self.fmt_op(b, common);
+                let la = if common.is_soft_float() {
+                    Self::to_f32_expr(common, &la_raw)
+                } else {
+                    la_raw
+                };
+                let rb = if common.is_soft_float() {
+                    Self::to_f32_expr(common, &rb_raw)
+                } else {
+                    rb_raw
+                };
                 let op_s = match cmp {
                     CmpOp::Eq => "==",
                     CmpOp::Ne => "!=",
@@ -1273,9 +2393,23 @@ impl<'a> FnCodegen<'a> {
             Rhs::Cast(target, src) => {
                 let src_ty = self.infer_op_scalar(src);
                 let ss = self.fmt_op(src, src_ty);
+                let cast_expr = if src_ty == *target {
+                    format!("({ss})")
+                } else if src_ty.is_soft_float() && target.is_soft_float() {
+                    Self::from_f32_expr(*target, &Self::to_f32_expr(src_ty, &ss))
+                } else if src_ty.is_soft_float() {
+                    format!(
+                        "(({})({}))",
+                        target.c_type(),
+                        Self::to_f32_expr(src_ty, &ss)
+                    )
+                } else if target.is_soft_float() {
+                    Self::from_f32_expr(*target, &format!("((float)({ss}))"))
+                } else {
+                    format!("(({})({ss}))", target.c_type())
+                };
                 out.push_str(&format!(
-                    "{pad}const {} r{reg} = (({}){ss});\n",
-                    target.c_type(),
+                    "{pad}const {} r{reg} = {cast_expr};\n",
                     target.c_type()
                 ));
             }
@@ -1311,6 +2445,43 @@ impl<'a> FnCodegen<'a> {
                 let cnt_s = self.fmt_op(count, ScalarType::Usize);
                 self.reg_types
                     .insert(*idx_reg, SysType::Scalar(ScalarType::Usize));
+
+                if acc_type.is_soft_float() {
+                    out.push_str(&format!(
+                        "{pad}float {acc_var} = {};\n",
+                        Self::to_f32_expr(*acc_type, &init_s)
+                    ));
+                    out.push_str(&format!("{pad}{{\n"));
+                    out.push_str(&format!(
+                        "{pad}  for (size_t r{idx_reg} = 0; r{idx_reg} < {cnt_s}; ++r{idx_reg}) {{\n"
+                    ));
+                    self.emit_stmts(out, body, indent + 2);
+                    let y_raw = self.fmt_op(yield_op, *acc_type);
+                    let y_f = Self::to_f32_expr(*acc_type, &y_raw);
+                    out.push_str(&format!("{pad}    const float y_{id_tag} = {y_f};\n"));
+                    let update = match kind {
+                        ReduceKind::Add => format!("{acc_var} += y_{id_tag};"),
+                        ReduceKind::Max => {
+                            format!(
+                                "{acc_var} = (y_{id_tag} > {acc_var} ? y_{id_tag} : {acc_var});"
+                            )
+                        }
+                        ReduceKind::Min => {
+                            format!(
+                                "{acc_var} = (y_{id_tag} < {acc_var} ? y_{id_tag} : {acc_var});"
+                            )
+                        }
+                        ReduceKind::Xor => unreachable!(),
+                    };
+                    out.push_str(&format!("{pad}    {update}\n"));
+                    out.push_str(&format!("{pad}  }}\n"));
+                    out.push_str(&format!("{pad}}}\n"));
+                    out.push_str(&format!(
+                        "{pad}const {c_ty} r{reg} = {};\n",
+                        Self::from_f32_expr(*acc_type, &acc_var)
+                    ));
+                    return;
+                }
 
                 out.push_str(&format!("{pad}{c_ty} {acc_var} = {init_s};\n"));
 
@@ -1488,7 +2659,20 @@ fn infer_reduce_yield_upper_bound(
                     _ => op_bound(src, &bounds),
                 },
                 Rhs::Select(_, a, b) => Some(op_bound(a, &bounds)?.max(op_bound(b, &bounds)?)),
-                Rhs::UnaryOp(UnaryAluOp::Popcnt, _) => Some(64),
+                Rhs::UnaryOp(UnaryAluOp::Popcnt | UnaryAluOp::Clz | UnaryAluOp::Ctz, src) => {
+                    match src {
+                        Operand::Reg(sr)
+                            if matches!(
+                                types.get(sr),
+                                Some(SysType::Scalar(ScalarType::I128 | ScalarType::U128))
+                            ) =>
+                        {
+                            Some(128)
+                        }
+                        Operand::UIntLit(_) => Some(128),
+                        _ => Some(64),
+                    }
+                }
                 Rhs::BinOp(BinAluOp::And, a, b) => {
                     match (op_bound(a, &bounds), op_bound(b, &bounds)) {
                         (Some(x), Some(y)) => Some(x.min(y)),
@@ -1645,7 +2829,7 @@ fn emit_rust_ffi_wrapper(module: &SysModule, prefix: &str) -> String {
                 SysType::Arena => {
                     raw_params.push(format!("r{}_ptr: *mut u8, r{}_len: usize", p.reg, p.reg));
                 }
-                SysType::Void => {}
+                SysType::Vec(_, _) | SysType::Void => {}
             }
         }
         let ret_sig = match &f.ret_type {
@@ -1754,7 +2938,7 @@ fn emit_rust_ffi_wrapper(module: &SysModule, prefix: &str) -> String {
                     safe_params.push(format!("r{}: &mut [u8]", p.reg));
                     call_args.push(format!("r{}.as_mut_ptr(), r{}.len()", p.reg, p.reg));
                 }
-                SysType::Void => {}
+                SysType::Vec(_, _) | SysType::Void => {}
             }
         }
         let ret_sig = match &f.ret_type {

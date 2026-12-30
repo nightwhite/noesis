@@ -130,6 +130,23 @@ impl Diagnostic {
                     "%acc:f32 = reduce_add 0.0 %n %i\n  %v:f32 = ld %0 %i\n  yield %v".to_string(),
                 ),
             )
+        } else if msg.contains("alignment") {
+            (
+                "Alignment specifiers must be `align(16)`, `align(32)`, or `align(64)`."
+                    .to_string(),
+                Some("own_alloc align(64) %buf:own<f32> %n".to_string()),
+            )
+        } else if msg.contains("SIMD")
+            || msg.contains("vec<")
+            || msg.contains("v_splat")
+            || msg.contains("v_shuffle")
+            || msg.contains("v_extract")
+        {
+            (
+                "Portable SIMD uses `vec<T, L>` (`T` in `f32|f64|i8..i64|u8..u64`, `L` in `2|4|8|16|32|64`)."
+                    .to_string(),
+                Some("%v:vec<f32, 8> = v_splat f32 8 0.0".to_string()),
+            )
         } else if msg.contains("guard") {
             (
                 "Guard statements use `guard <= <lhs_operand> <rhs_operand>` with `usize` operands."
@@ -197,6 +214,16 @@ impl Diagnostic {
                         "%r_lim:usize = min %n <rows>\n// or: guard <= %n <rows>\nfor_range %r 0 %r_lim\n  %w:f32 = q8_ld ~0 %r %c\nend"
                             .to_string(),
                     ),
+                )
+            } else if msg.contains("v_load") || msg.contains("v_store") {
+                let slice = extract_slice_reg(msg).unwrap_or("%0");
+                (
+                    format!(
+                        "Prover could not statically discharge `index + L <= len({slice})` for SIMD `v_load`/`v_store`. Loop over `div len L` with `idx = mul %k L`, or guard `idx + L <= len({slice})`."
+                    ),
+                    Some(format!(
+                        "%len:usize = len {slice}\n%nv:usize = div %len 8\nfor_range %k 0 %nv\n  %idx:usize = mul %k 8\n  %v:vec<f32, 8> = v_load {slice} %idx\nend"
+                    )),
                 )
             } else {
                 let slice = extract_slice_reg(msg).unwrap_or("%0");
@@ -281,7 +308,7 @@ impl Diagnostic {
                 line: None,
                 message: err.message.clone(),
                 hint: format!(
-                    "Slice `{slice}` is `ro<T>` (immutable). Stores (`st`) require an exclusive `mut<T>` capability."
+                    "Slice `{slice}` is `ro<T>` (immutable). Stores (`st` / `v_store`) require an exclusive `mut<T>` capability."
                 ),
                 fix_template: Some(format!(
                     "// Change parameter `{slice}:ro<T>` to `{slice}:mut<T>` (or write to a separate `mut<T>` output slice)"

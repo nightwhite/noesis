@@ -18,8 +18,8 @@ use crate::nir::ir::{
     NirTerminator, NirType, NirUnaryOp, SlotId, ValueId,
 };
 use crate::sys::ast::{
-    BinAluOp, CmpOp, Function, Operand, Param, ReduceKind, Rhs, ScalarType, Stmt, SysModule,
-    SysType, UnaryAluOp,
+    f32_to_bf16_bits, f32_to_f16_bits, BinAluOp, CmpOp, Function, Operand, Param, ReduceKind, Rhs,
+    ScalarType, Stmt, SysModule, SysType, UnaryAluOp,
 };
 
 /// Lowers a parsed `!N2` [`SysModule`] into a unified, validated [`NirModule`].
@@ -29,6 +29,7 @@ pub fn lower_n2_module(module: &SysModule) -> Result<NirModule, String> {
         .iter()
         .map(|s| NirSchema {
             name: s.name.clone(),
+            align: s.align,
             fields: s
                 .fields
                 .iter()
@@ -68,6 +69,7 @@ pub fn lower_n2_module(module: &SysModule) -> Result<NirModule, String> {
 pub(crate) fn lower_sys_type(ty: &SysType) -> NirType {
     match ty {
         SysType::Scalar(s) => NirType::Scalar(*s),
+        SysType::Vec(elem, lanes) => NirType::Vec(*elem, *lanes),
         SysType::RoSlice(s) => NirType::RoSlice(*s),
         SysType::MutSlice(s) => NirType::MutSlice(*s),
         SysType::Own(s) => NirType::Own(*s),
@@ -94,6 +96,11 @@ fn lower_bin_alu(op: BinAluOp) -> NirBinOp {
         BinAluOp::Shl => NirBinOp::Shl,
         BinAluOp::Shr => NirBinOp::Shr,
         BinAluOp::Atan2 => NirBinOp::Atan2,
+        BinAluOp::Rotl => NirBinOp::Rotl,
+        BinAluOp::Rotr => NirBinOp::Rotr,
+        BinAluOp::AddSat => NirBinOp::AddSat,
+        BinAluOp::SubSat => NirBinOp::SubSat,
+        BinAluOp::MulHi => NirBinOp::MulHi,
     }
 }
 
@@ -109,6 +116,10 @@ fn lower_unary_alu(op: UnaryAluOp) -> NirUnaryOp {
         UnaryAluOp::Exp => NirUnaryOp::Exp,
         UnaryAluOp::Floor => NirUnaryOp::Floor,
         UnaryAluOp::Popcnt => NirUnaryOp::Popcnt,
+        UnaryAluOp::Clz => NirUnaryOp::Clz,
+        UnaryAluOp::Ctz => NirUnaryOp::Ctz,
+        UnaryAluOp::Bswap => NirUnaryOp::Bswap,
+        UnaryAluOp::Bitrev => NirUnaryOp::Bitrev,
     }
 }
 
@@ -255,16 +266,32 @@ impl<'a> N2FnBuilder<'a> {
                 ScalarType::I16 => NirConst::I16(*v as i16),
                 ScalarType::I32 => NirConst::I32(*v as i32),
                 ScalarType::I64 => NirConst::I64(*v as i64),
+                ScalarType::I128 => NirConst::I128(*v),
                 ScalarType::U8 => NirConst::U8(*v as u8),
                 ScalarType::U16 => NirConst::U16(*v as u16),
                 ScalarType::U32 => NirConst::U32(*v as u32),
                 ScalarType::U64 => NirConst::U64(*v as u64),
+                ScalarType::U128 => NirConst::U128(*v as u128),
                 ScalarType::Usize => NirConst::Usize(*v as u64),
+                ScalarType::F16 => NirConst::F16(f32_to_f16_bits(*v as f32)),
+                ScalarType::BF16 => NirConst::BF16(f32_to_bf16_bits(*v as f32)),
                 ScalarType::F32 => NirConst::F32(*v as f32),
                 ScalarType::F64 => NirConst::F64(*v as f64),
                 ScalarType::Bool => NirConst::Bool(*v != 0),
             }),
+            Operand::UIntLit(uv) => Ok(match ty {
+                ScalarType::U128 => NirConst::U128(*uv),
+                _ => {
+                    return Err(format!(
+                        "!N2 lowering error in `{}`: u128 literal used as `{}`",
+                        self.name,
+                        ty.name()
+                    ));
+                }
+            }),
             Operand::FloatLit(fv) => Ok(match ty {
+                ScalarType::F16 => NirConst::F16(f32_to_f16_bits(*fv as f32)),
+                ScalarType::BF16 => NirConst::BF16(f32_to_bf16_bits(*fv as f32)),
                 ScalarType::F32 => NirConst::F32(*fv as f32),
                 ScalarType::F64 => NirConst::F64(*fv),
                 _ => {
@@ -325,6 +352,12 @@ impl<'a> N2FnBuilder<'a> {
         match (a, b) {
             (Operand::FloatLit(_), _) | (_, Operand::FloatLit(_)) => ScalarType::F64,
             (Operand::BoolLit(_), _) | (_, Operand::BoolLit(_)) => ScalarType::Bool,
+            (Operand::UIntLit(_), _) | (_, Operand::UIntLit(_)) => ScalarType::U128,
+            (Operand::IntLit(v), _) | (_, Operand::IntLit(v))
+                if *v > i128::from(u64::MAX) || *v < i128::from(i64::MIN) =>
+            {
+                ScalarType::I128
+            }
             (Operand::IntLit(v), _) | (_, Operand::IntLit(v)) if *v > i128::from(i64::MAX) => {
                 ScalarType::U64
             }
@@ -340,8 +373,11 @@ impl<'a> N2FnBuilder<'a> {
             },
             Operand::BoolLit(_) => ScalarType::Bool,
             Operand::FloatLit(_) => ScalarType::F64,
+            Operand::UIntLit(_) => ScalarType::U128,
             Operand::IntLit(v) => {
-                if *v > i128::from(i64::MAX) {
+                if *v > i128::from(u64::MAX) || *v < i128::from(i64::MIN) {
+                    ScalarType::I128
+                } else if *v > i128::from(i64::MAX) {
                     ScalarType::U64
                 } else {
                     ScalarType::I64
@@ -394,6 +430,7 @@ impl<'a> N2FnBuilder<'a> {
                 elem_ty,
                 arena_reg,
                 count,
+                align,
             } => {
                 let (arena_vid, _) = self.resolve_reg_value(*arena_reg)?;
                 let cnt = self.lower_operand_scalar(count, ScalarType::Usize)?;
@@ -403,6 +440,7 @@ impl<'a> N2FnBuilder<'a> {
                     dst,
                     arena: arena_vid,
                     count: cnt,
+                    align: *align,
                 });
                 self.bindings
                     .insert(*dst_reg, RegBinding::Value(dst, dst_ty));
@@ -411,11 +449,16 @@ impl<'a> N2FnBuilder<'a> {
                 dst_reg,
                 elem_ty,
                 count,
+                align,
             } => {
                 let cnt = self.lower_operand_scalar(count, ScalarType::Usize)?;
                 let dst_ty = NirType::Own(*elem_ty);
                 let dst = self.alloc_value(dst_ty.clone());
-                self.emit(NirInst::OwnAlloc { dst, count: cnt });
+                self.emit(NirInst::OwnAlloc {
+                    dst,
+                    count: cnt,
+                    align: *align,
+                });
                 self.bindings
                     .insert(*dst_reg, RegBinding::Value(dst, dst_ty));
             }
@@ -648,6 +691,26 @@ impl<'a> N2FnBuilder<'a> {
                     slice: slice_vid,
                     index: idx_op,
                     value: val_op,
+                });
+            }
+            Stmt::VStore {
+                slice_reg,
+                index,
+                value,
+            } => {
+                let (slice_vid, _) = self.resolve_reg_value(*slice_reg)?;
+                let idx_op = self.lower_operand_scalar(index, ScalarType::Usize)?;
+                let val_reg = value.as_reg().ok_or_else(|| {
+                    format!(
+                        "!N2 lowering error in `{}`: `v_store` value must be a SIMD register",
+                        self.name
+                    )
+                })?;
+                let (val_vid, _) = self.resolve_reg_value(val_reg)?;
+                self.emit(NirInst::VStore {
+                    slice: slice_vid,
+                    index: idx_op,
+                    value: NirOperand::Value(val_vid),
                 });
             }
             Stmt::Prefetch { slice_reg, index } => {
@@ -1034,6 +1097,137 @@ impl<'a> N2FnBuilder<'a> {
                     dst,
                     slice,
                     index: idx_op,
+                });
+                self.bindings.insert(reg, RegBinding::Value(dst, dst_ty));
+            }
+            Rhs::VSplat {
+                elem_ty,
+                lanes: _,
+                value,
+            } => {
+                let val_op = self.lower_operand_scalar(value, *elem_ty)?;
+                let dst = self.alloc_value(dst_ty.clone());
+                self.emit(NirInst::VSplat { dst, value: val_op });
+                self.bindings.insert(reg, RegBinding::Value(dst, dst_ty));
+            }
+            Rhs::VLoad { slice_reg, index } => {
+                let (slice, _) = self.resolve_reg_value(*slice_reg)?;
+                let idx_op = self.lower_operand_scalar(index, ScalarType::Usize)?;
+                let dst = self.alloc_value(dst_ty.clone());
+                self.emit(NirInst::VLoad {
+                    dst,
+                    slice,
+                    index: idx_op,
+                });
+                self.bindings.insert(reg, RegBinding::Value(dst, dst_ty));
+            }
+            Rhs::VBinOp(op, a, b) => {
+                let lhs = self.lower_operand_typed(a, &dst_ty)?;
+                let rhs = self.lower_operand_typed(b, &dst_ty)?;
+                let dst = self.alloc_value(dst_ty.clone());
+                self.emit(NirInst::VBinOp {
+                    dst,
+                    op: *op,
+                    lhs,
+                    rhs,
+                });
+                self.bindings.insert(reg, RegBinding::Value(dst, dst_ty));
+            }
+            Rhs::VFma(a, b, c) => {
+                let av = self.lower_operand_typed(a, &dst_ty)?;
+                let bv = self.lower_operand_typed(b, &dst_ty)?;
+                let cv = self.lower_operand_typed(c, &dst_ty)?;
+                let dst = self.alloc_value(dst_ty.clone());
+                self.emit(NirInst::VFma {
+                    dst,
+                    a: av,
+                    b: bv,
+                    c: cv,
+                });
+                self.bindings.insert(reg, RegBinding::Value(dst, dst_ty));
+            }
+            Rhs::VCmp(op, a, b) => {
+                let (av, _) = self.resolve_reg_value(a.as_reg().ok_or_else(|| {
+                    format!(
+                        "!N2 lowering error in `{}`: `{}` lhs must be a SIMD register",
+                        self.name,
+                        op.name()
+                    )
+                })?)?;
+                let (bv, _) = self.resolve_reg_value(b.as_reg().ok_or_else(|| {
+                    format!(
+                        "!N2 lowering error in `{}`: `{}` rhs must be a SIMD register",
+                        self.name,
+                        op.name()
+                    )
+                })?)?;
+                let dst = self.alloc_value(dst_ty.clone());
+                self.emit(NirInst::VCmp {
+                    dst,
+                    op: *op,
+                    lhs: NirOperand::Value(av),
+                    rhs: NirOperand::Value(bv),
+                });
+                self.bindings.insert(reg, RegBinding::Value(dst, dst_ty));
+            }
+            Rhs::VSelect(mask, a, b) => {
+                let (mv, _) = self.resolve_reg_value(mask.as_reg().ok_or_else(|| {
+                    format!(
+                        "!N2 lowering error in `{}`: `v_select` mask must be a SIMD register",
+                        self.name
+                    )
+                })?)?;
+                let on_true = self.lower_operand_typed(a, &dst_ty)?;
+                let on_false = self.lower_operand_typed(b, &dst_ty)?;
+                let dst = self.alloc_value(dst_ty.clone());
+                self.emit(NirInst::VSelect {
+                    dst,
+                    mask: NirOperand::Value(mv),
+                    on_true,
+                    on_false,
+                });
+                self.bindings.insert(reg, RegBinding::Value(dst, dst_ty));
+            }
+            Rhs::VReduce(op, vec_op) => {
+                let (vv, _) = self.resolve_reg_value(vec_op.as_reg().ok_or_else(|| {
+                    format!(
+                        "!N2 lowering error in `{}`: `{}` operand must be a SIMD register",
+                        self.name,
+                        op.name()
+                    )
+                })?)?;
+                let dst = self.alloc_value(dst_ty.clone());
+                self.emit(NirInst::VReduce {
+                    dst,
+                    op: *op,
+                    vec: NirOperand::Value(vv),
+                });
+                self.bindings.insert(reg, RegBinding::Value(dst, dst_ty));
+            }
+            Rhs::VExtract { vec, lane } => {
+                let (vv, _) = self.resolve_reg_value(vec.as_reg().ok_or_else(|| {
+                    format!(
+                        "!N2 lowering error in `{}`: `v_extract` operand must be a SIMD register",
+                        self.name
+                    )
+                })?)?;
+                let dst = self.alloc_value(dst_ty.clone());
+                self.emit(NirInst::VExtract {
+                    dst,
+                    vec: NirOperand::Value(vv),
+                    lane: *lane,
+                });
+                self.bindings.insert(reg, RegBinding::Value(dst, dst_ty));
+            }
+            Rhs::VShuffle { lhs, rhs, indices } => {
+                let av = self.lower_operand_typed(lhs, &dst_ty)?;
+                let bv = self.lower_operand_typed(rhs, &dst_ty)?;
+                let dst = self.alloc_value(dst_ty.clone());
+                self.emit(NirInst::VShuffle {
+                    dst,
+                    lhs: av,
+                    rhs: bv,
+                    indices: indices.clone(),
                 });
                 self.bindings.insert(reg, RegBinding::Value(dst, dst_ty));
             }
