@@ -1,0 +1,68 @@
+# Drop-in GitHub Actions CI Template for a Hybrid Rust + Noesis Repository
+# Copy to `.github/workflows/rust-noesis-ci.yml` in your production Rust repo.
+#
+# Enforces the full Noesis Enterprise Safety & Packaging Gate on every PR:
+#   1. Formal proof verification (`noesis check --diag json`, 0 unsafe, 0 trusted)
+#   2. Safe Rust crate generation (`noesis::bind`, BindTarget::Rust, static `.a`)
+#   3. RFC 8032 Ed25519-signed `noesis::sys::lens::v2` JSON & HTML audit certificates
+#   4. Zero-unsafe Rust service build (`#![forbid(unsafe_code)]`), parity tests & P99 smoke bench
+
+name: Hybrid Rust + Noesis Data-Plane CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-C target-cpu=native"
+
+jobs:
+  verify-and-dogfood-rust:
+    name: Formal Proof, noesis::bind Rust Crate & Zero-Unsafe Service CI
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (rustfmt, clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Verify Clang 18 LLVM backend availability
+        run: clang --version
+
+      - name: Gate 1 — Formal safety & bounds proof (`noesis check` + `noesis lens`)
+        run: |
+          cargo run --release -- check examples/dogfood/rust_hybrid/kernels/data_plane.noe --diag json
+          cargo run --release -- lens examples/dogfood/rust_hybrid/kernels/data_plane.noe
+
+      - name: Gate 2 — Package Safe Rust crate via `noesis::bind` & sign Ed25519 audit certificate
+        run: |
+          cargo run --release --example dogfood_bench -- --bind-only /tmp/noesis-dogfood-out
+          mkdir -p examples/dogfood/rust_hybrid/generated
+          cp -r /tmp/noesis-dogfood-out/rust_hybrid/generated/data_plane_kernels examples/dogfood/rust_hybrid/generated/
+          cp -r /tmp/noesis-dogfood-out/rust_hybrid/generated/audit examples/dogfood/rust_hybrid/generated/
+
+      - name: Gate 3 — Test generated `data_plane_kernels` crate & audit `0 pub unsafe`
+        run: |
+          ! grep -q "pub unsafe" examples/dogfood/rust_hybrid/generated/data_plane_kernels/src/lib.rs
+          cargo test --manifest-path examples/dogfood/rust_hybrid/generated/data_plane_kernels/Cargo.toml
+
+      - name: Gate 4 — Build, Clippy, Parity Verify & P99 Smoke Bench on `#![forbid(unsafe_code)]` Rust Service
+        run: |
+          grep -q "#!\[forbid(unsafe_code)\]" examples/dogfood/rust_hybrid/src/main.rs
+          cargo clippy --manifest-path examples/dogfood/rust_hybrid/Cargo.toml --all-targets -- -D warnings
+          cargo run --release --manifest-path examples/dogfood/rust_hybrid/Cargo.toml -- --verify
+          cargo run --release --manifest-path examples/dogfood/rust_hybrid/Cargo.toml -- --bench --quick
+
+      - name: Upload Ed25519-signed `noesis lens v2` compliance certificates
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-hybrid-noesis-audit-certificates
+          path: |
+            examples/dogfood/rust_hybrid/generated/audit/data_plane_audit.signed.json
+            examples/dogfood/rust_hybrid/generated/audit/data_plane_audit.html
+          retention-days: 30
