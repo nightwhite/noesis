@@ -173,6 +173,8 @@ pub enum SysType {
     Res(ScalarType, ScalarType),
     /// Linear bump-allocation memory region (`*mut u8, len` + function-local offset cursor).
     Arena,
+    /// Linear move-only heap-allocated buffer capability (`own<T>`): exact-once consumption.
+    Own(ScalarType),
     /// Void return type for side-effecting buffer kernels.
     Void,
 }
@@ -190,6 +192,9 @@ impl SysType {
         }
         if let Some(inner) = s.strip_prefix("mut<").and_then(|x| x.strip_suffix('>')) {
             return ScalarType::parse(inner).map(Self::MutSlice);
+        }
+        if let Some(inner) = s.strip_prefix("own<").and_then(|x| x.strip_suffix('>')) {
+            return ScalarType::parse(inner).map(Self::Own);
         }
         if let Some(inner) = s.strip_prefix("soa_ro<").and_then(|x| x.strip_suffix('>')) {
             let name = inner.trim();
@@ -219,6 +224,7 @@ impl SysType {
             Self::Scalar(s) => s.name().to_string(),
             Self::RoSlice(s) => format!("ro<{}>", s.name()),
             Self::MutSlice(s) => format!("mut<{}>", s.name()),
+            Self::Own(s) => format!("own<{}>", s.name()),
             Self::SoaRo(name) => format!("soa_ro<{name}>"),
             Self::SoaMut(name) => format!("soa_mut<{name}>"),
             Self::Res(ok, err) => format!("res<{}, {}>", ok.name(), err.name()),
@@ -234,6 +240,13 @@ impl SysType {
         }
     }
 
+    pub fn own_elem(&self) -> Option<ScalarType> {
+        match self {
+            Self::Own(t) => Some(*t),
+            _ => None,
+        }
+    }
+
     pub fn is_value_type(&self) -> bool {
         matches!(self, Self::Scalar(_) | Self::Res(_, _))
     }
@@ -241,7 +254,7 @@ impl SysType {
     pub fn has_len(&self) -> bool {
         matches!(
             self,
-            Self::RoSlice(_) | Self::MutSlice(_) | Self::SoaRo(_) | Self::SoaMut(_)
+            Self::RoSlice(_) | Self::MutSlice(_) | Self::Own(_) | Self::SoaRo(_) | Self::SoaMut(_)
         )
     }
 }
@@ -370,9 +383,84 @@ pub enum Rhs {
     },
 }
 
+/// Comparison operator used in `requires` / `ensures` function contracts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractCmp {
+    Le,
+    Lt,
+    Ge,
+    Gt,
+    Eq,
+}
+
+impl ContractCmp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Le => "<=",
+            Self::Lt => "<",
+            Self::Ge => ">=",
+            Self::Gt => ">",
+            Self::Eq => "==",
+        }
+    }
+}
+
+/// Term appearing in a `requires` or `ensures` contract clause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContractExpr {
+    /// Formal parameter register `%r` (must be `:usize`)
+    Param(u32),
+    /// Non-negative integer literal constant
+    IntLit(u64),
+    /// Length of a slice, SoA table, or `own<T>` parameter: `len(%r)`
+    Len(u32),
+    /// Return value of the function (`ret`, valid only in `ensures`)
+    RetVal,
+    /// Length of an `own<T>` return value (`len(ret)`, valid only in `ensures`)
+    RetLen,
+}
+
+impl std::fmt::Display for ContractExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Param(r) => write!(f, "%{r}"),
+            Self::IntLit(v) => write!(f, "{v}"),
+            Self::Len(r) => write!(f, "len(%{r})"),
+            Self::RetVal => write!(f, "ret"),
+            Self::RetLen => write!(f, "len(ret)"),
+        }
+    }
+}
+
+/// Single function precondition (`requires`) or postcondition (`ensures`) predicate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContractClause {
+    Cmp {
+        op: ContractCmp,
+        lhs: ContractExpr,
+        rhs: ContractExpr,
+    },
+    Pow2(ContractExpr),
+}
+
+impl std::fmt::Display for ContractClause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cmp { op, lhs, rhs } => write!(f, "{} {} {}", lhs, op.symbol(), rhs),
+            Self::Pow2(e) => write!(f, "pow2({e})"),
+        }
+    }
+}
+
 /// Statement in an `!N2` function or loop block.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
+    /// Function header precondition contract:
+    /// `requires <=|<|>=|>|== <expr> <expr>` or `requires pow2 <expr>`
+    Requires(ContractClause),
+    /// Function header postcondition contract:
+    /// `ensures <=|<|>=|>|== ret|len(ret) <expr>`
+    Ensures(ContractClause),
     /// Entry/control guard `guard <= <lhs> <rhs>`: emits a single branch outside hot loops
     /// returning safe zero/void if violated, and grants the Symbolic Bounds Prover `lhs <= rhs`!
     GuardLe { lhs: Operand, rhs: Operand },
@@ -387,6 +475,37 @@ pub enum Stmt {
         arena_reg: u32,
         count: Operand,
     },
+    /// Linear heap allocation of a zeroed move-only buffer:
+    /// `own_alloc %dst:own<T> <count_op>`
+    OwnAlloc {
+        dst_reg: u32,
+        elem_ty: ScalarType,
+        count: Operand,
+    },
+    /// Non-aliasing read-only slice borrow of a live `own<T>`:
+    /// `own_ro %slice:ro<T> %owner`
+    OwnRo {
+        dst_reg: u32,
+        elem_ty: ScalarType,
+        owner_reg: u32,
+    },
+    /// Non-aliasing exclusive mutable slice borrow of a live `own<T>`:
+    /// `own_mut %slice:mut<T> %owner`
+    OwnMut {
+        dst_reg: u32,
+        elem_ty: ScalarType,
+        owner_reg: u32,
+    },
+    /// Linear ownership transfer from `%src` to `%dst` (`%src` becomes consumed):
+    /// `own_move %dst:own<T> %src`
+    OwnMove {
+        dst_reg: u32,
+        elem_ty: ScalarType,
+        src_reg: u32,
+    },
+    /// Linear deallocation consuming `%owner`:
+    /// `own_free %owner`
+    OwnFree { owner_reg: u32 },
     /// Disjoint linear mutable slice partitioning:
     /// `split_mut %src <mid_op> -> %left %right`
     /// Consumes `%src` (`mut<T>`) and yields two disjoint `mut<T>` slices.
@@ -421,7 +540,9 @@ pub enum Stmt {
         dst_ty: ScalarType,
         res_reg: u32,
     },
-    /// SSA immutable value binding `%reg:ValueType = <Rhs>` (`Scalar` or `Res`)
+    /// Side-effecting call to a `void`-returning internal function: `call <fn_name> [args...]`
+    CallVoid { callee: String, args: Vec<Operand> },
+    /// SSA immutable value binding `%reg:ValueType = <Rhs>` (`Scalar`, `Res`, or `Own` from `call`)
     Let { reg: u32, ty: SysType, rhs: Rhs },
     /// Explicit mutable stack binding `var %reg:ValueType = <init_op>` (Rust `let mut` equivalent;
     /// zero heap allocation, promoted to SSA phi registers by LLVM mem2reg).
@@ -481,6 +602,42 @@ pub struct Function {
     pub params: Vec<Param>,
     pub ret_type: SysType,
     pub body: Vec<Stmt>,
+}
+
+impl Function {
+    /// Returns all leading `requires` contract clauses declared in this function header.
+    pub fn requires_clauses(&self) -> Vec<&ContractClause> {
+        self.body
+            .iter()
+            .take_while(|s| matches!(s, Stmt::Requires(_) | Stmt::Ensures(_)))
+            .filter_map(|s| match s {
+                Stmt::Requires(c) => Some(c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns all leading `ensures` contract clauses declared in this function header.
+    pub fn ensures_clauses(&self) -> Vec<&ContractClause> {
+        self.body
+            .iter()
+            .take_while(|s| matches!(s, Stmt::Requires(_) | Stmt::Ensures(_)))
+            .filter_map(|s| match s {
+                Stmt::Ensures(c) => Some(c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns the executable body slice after leading header contract clauses.
+    pub fn executable_body(&self) -> &[Stmt] {
+        let start = self
+            .body
+            .iter()
+            .take_while(|s| matches!(s, Stmt::Requires(_) | Stmt::Ensures(_)))
+            .count();
+        &self.body[start..]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
