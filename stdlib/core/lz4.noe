@@ -1,0 +1,495 @@
+!N2
+
+// ============================================================================
+// noesis::core::lz4 — Zero-Unsafe LZ4 Block Compressor & Decompressor
+// ============================================================================
+// True `no_std`, 0 `unsafe`, 0 runtime bounds checks, 0 heap allocations.
+//
+// Standard LZ4 block format:
+//   Each sequence:
+//     1. Token byte: high nibble = lit_len (0..=15), low nibble = match_len - 4 (0..=15).
+//     2. Extended lit_len bytes (255, ..., rem) if high nibble == 15.
+//     3. `lit_len` verbatim literal bytes.
+//     4. If at end of block (`in_pos == in_len`), stop.
+//     5. 16-bit little-endian match offset (`1 <= offset <= out_pos`).
+//     6. Extended match_len bytes (255, ..., rem) if low nibble == 15.
+//     7. Byte-by-byte match copy of `match_len` bytes from `out_pos - offset` (supports RLE overlap).
+//
+// Error codes (`res<usize, u32>`):
+//   1 = LZ4_ERR_DST_TOO_SMALL
+//   2 = LZ4_ERR_TRUNCATED_INPUT
+//   3 = LZ4_ERR_INVALID_OFFSET
+//   4 = LZ4_ERR_OVERFLOW
+
+// Worst-case compressed output size bound for an input of length `%0`.
+fn lz4_max_compressed_size %0:usize -> usize
+  %1:usize = div %0 255
+  %2:usize = add %0 %1
+  %3:usize = add %2 16
+  ret %3
+end
+
+// Zero-unsafe LZ4 block compressor.
+//   %0:ro<u8>  = uncompressed input slice
+//   %1:mut<u8> = compressed output buffer
+//   %2:arena   = caller scratch arena (>= 4,160 B for 1024-entry u32 hash table)
+// Returns `ok compressed_len` or `err 1` (LZ4_ERR_DST_TOO_SMALL).
+fn lz4_compress_block %0:ro<u8> %1:mut<u8> %2:arena -> res<usize, u32>
+  %3:usize = len %0
+  %4:usize = len %1
+  %5:bool = eq %3 0
+  if_cond %5
+    %6:res<usize, u32> = ok 0
+    ret %6
+  end
+  arena_alloc align(64) %7:mut<u32> %2 1024
+  for_range %8 0 1024
+    st %7 %8 0
+  end
+  var %9:usize = 0
+  var %10:usize = 0
+  var %11:usize = 0
+  while_lt %9 %3
+    %12:usize = add %9 4
+    %13:bool = le %12 %3
+    if_cond %13
+      %14:usize = add %9 1
+      %15:usize = add %9 2
+      %16:usize = add %9 3
+      %17:u8 = ld %0 %9
+      %18:u8 = ld %0 %14
+      %19:u8 = ld %0 %15
+      %20:u8 = ld %0 %16
+      %21:u32 = cast u32 %17
+      %22:u32 = cast u32 %18
+      %23:u32 = shl %22 8
+      %24:u32 = cast u32 %19
+      %25:u32 = shl %24 16
+      %26:u32 = cast u32 %20
+      %27:u32 = shl %26 24
+      %28:u32 = or %21 %23
+      %29:u32 = or %25 %27
+      %30:u32 = or %28 %29
+      %31:u32 = mul %30 2654435761
+      %32:u32 = shr %31 22
+      %33:usize = cast usize %32
+      %34:usize = and %33 1023
+      %35:u32 = ld %7 %34
+      %36:usize = add %9 1
+      %37:bool = lt %36 0xFFFFFFFF
+      if_cond %37
+        %38:u32 = cast u32 %36
+        st %7 %34 %38
+      end
+      var %39:bool = false
+      var %40:usize = 0
+      %41:bool = lt 0 %35
+      if_cond %41
+        %42:u32 = sub %35 1
+        %43:usize = cast usize %42
+        %44:bool = lt %43 %9
+        if_cond %44
+          %45:usize = sub %9 %43
+          %46:bool = le %45 65535
+          if_cond %46
+            %47:usize = add %43 4
+            %48:bool = le %47 %3
+            if_cond %48
+              %49:usize = add %43 1
+              %50:usize = add %43 2
+              %51:usize = add %43 3
+              %52:u8 = ld %0 %43
+              %53:u8 = ld %0 %49
+              %54:u8 = ld %0 %50
+              %55:u8 = ld %0 %51
+              %56:bool = eq %52 %17
+              %57:bool = eq %53 %18
+              %58:bool = eq %54 %19
+              %59:bool = eq %55 %20
+              %60:bool = and %56 %57
+              %61:bool = and %58 %59
+              %62:bool = and %60 %61
+              if_cond %62
+                set %39 = true
+                set %40 = %43
+              end
+            end
+          end
+        end
+      end
+      if_cond %39
+        // Extend match length beyond initial 4 matching bytes
+        var %63:usize = 4
+        %64:usize = add %40 4
+        %65:usize = add %9 4
+        var %66:usize = %64
+        var %67:usize = %65
+        while_lt %67 %3
+          %68:bool = lt %66 %3
+          if_cond %68
+            %69:u8 = ld %0 %66
+            %70:u8 = ld %0 %67
+            %71:bool = eq %69 %70
+            if_cond %71
+              %72:usize = add %63 1
+              %73:usize = add %66 1
+              %74:usize = add %67 1
+              set %63 = %72
+              set %66 = %73
+              set %67 = %74
+            else_br
+              break_loop
+            end
+          else_br
+            break_loop
+          end
+        end
+        // Compute sequence header fields
+        %75:bool = le %10 %9
+        if_cond %75
+          %76:usize = sub %9 %10
+          %77:usize = sub %63 4
+          %78:usize = min %76 15
+          %79:usize = min %77 15
+          %80:u8 = cast u8 %78
+          %81:u8 = shl %80 4
+          %82:u8 = cast u8 %79
+          %83:u8 = or %81 %82
+          // Emit token byte
+          %84:bool = lt %11 %4
+          if_cond %84
+            st %1 %11 %83
+            %85:usize = add %11 1
+            set %11 = %85
+          else_br
+            %86:res<usize, u32> = err 1
+            ret %86
+          end
+          // Emit extended literal length if lit_len >= 15
+          %87:bool = le 15 %76
+          if_cond %87
+            %88:usize = sub %76 15
+            var %89:usize = %88
+            while_lt 254 %89
+              %90:bool = lt %11 %4
+              if_cond %90
+                st %1 %11 255
+                %91:usize = add %11 1
+                set %11 = %91
+                %92:usize = sub %89 255
+                set %89 = %92
+              else_br
+                %93:res<usize, u32> = err 1
+                ret %93
+              end
+            end
+            %94:bool = lt %11 %4
+            if_cond %94
+              %95:u8 = cast u8 %89
+              st %1 %11 %95
+              %96:usize = add %11 1
+              set %11 = %96
+            else_br
+              %97:res<usize, u32> = err 1
+              ret %97
+            end
+          end
+          // Copy literal bytes `src[anchor..ip]` -> `dst[op..]`
+          for_range %101 %10 %9
+            %102:bool = lt %11 %4
+            if_cond %102
+              %104:u8 = ld %0 %101
+              st %1 %11 %104
+              %105:usize = add %11 1
+              set %11 = %105
+            else_br
+              %106:res<usize, u32> = err 1
+              ret %106
+            end
+          end
+          // Emit 16-bit little-endian match offset (`ip - cand`)
+          %108:usize = sub %9 %40
+          %109:usize = add %11 2
+          %111:bool = le %109 %4
+          if_cond %111
+            %112:usize = and %108 255
+            %113:u8 = cast u8 %112
+            %114:usize = shr %108 8
+            %115:usize = and %114 255
+            %116:u8 = cast u8 %115
+            %117:usize = add %11 1
+            st %1 %11 %113
+            st %1 %117 %116
+            set %11 = %109
+          else_br
+            %119:res<usize, u32> = err 1
+            ret %119
+          end
+          // Emit extended match length if `ml - 4 >= 15`
+          %121:bool = le 15 %77
+          if_cond %121
+            %122:usize = sub %77 15
+            var %123:usize = %122
+            while_lt 254 %123
+              %124:bool = lt %11 %4
+              if_cond %124
+                st %1 %11 255
+                %125:usize = add %11 1
+                set %11 = %125
+                %126:usize = sub %123 255
+                set %123 = %126
+              else_br
+                %127:res<usize, u32> = err 1
+                ret %127
+              end
+            end
+            %128:bool = lt %11 %4
+            if_cond %128
+              %129:u8 = cast u8 %123
+              st %1 %11 %129
+              %130:usize = add %11 1
+              set %11 = %130
+            else_br
+              %131:res<usize, u32> = err 1
+              ret %131
+            end
+          end
+          // Advance `ip` and `anchor` past matched bytes
+          %132:usize = add %9 %63
+          set %9 = %132
+          set %10 = %132
+          continue_loop
+        end
+      end
+      %133:usize = add %9 1
+      set %9 = %133
+    else_br
+      break_loop
+    end
+  end
+  // Emit trailing literals sequence if `anchor < src_len`
+  %134:bool = lt %10 %3
+  if_cond %134
+    %135:usize = sub %3 %10
+    %136:usize = min %135 15
+    %137:u8 = cast u8 %136
+    %138:u8 = shl %137 4
+    %139:bool = lt %11 %4
+    if_cond %139
+      st %1 %11 %138
+      %140:usize = add %11 1
+      set %11 = %140
+    else_br
+      %141:res<usize, u32> = err 1
+      ret %141
+    end
+    %142:bool = le 15 %135
+    if_cond %142
+      %143:usize = sub %135 15
+      var %144:usize = %143
+      while_lt 254 %144
+        %145:bool = lt %11 %4
+        if_cond %145
+          st %1 %11 255
+          %146:usize = add %11 1
+          set %11 = %146
+          %147:usize = sub %144 255
+          set %144 = %147
+        else_br
+          %148:res<usize, u32> = err 1
+          ret %148
+        end
+      end
+      %149:bool = lt %11 %4
+      if_cond %149
+        %150:u8 = cast u8 %144
+        st %1 %11 %150
+        %151:usize = add %11 1
+        set %11 = %151
+      else_br
+        %152:res<usize, u32> = err 1
+        ret %152
+      end
+    end
+    for_range %156 %10 %3
+      %157:bool = lt %11 %4
+      if_cond %157
+        %159:u8 = ld %0 %156
+        st %1 %11 %159
+        %160:usize = add %11 1
+        set %11 = %160
+      else_br
+        %161:res<usize, u32> = err 1
+        ret %161
+      end
+    end
+  end
+  %163:res<usize, u32> = ok %11
+  ret %163
+end
+
+// Zero-unsafe LZ4 block decompressor with full bounds, overlap & corruption safety.
+//   %0:ro<u8>  = compressed LZ4 block
+//   %1:mut<u8> = decompressed output buffer
+// Returns `ok decompressed_len` or `err 1..=4`.
+fn lz4_decompress_block %0:ro<u8> %1:mut<u8> -> res<usize, u32>
+  %2:usize = len %0
+  %3:usize = len %1
+  var %4:usize = 0
+  var %5:usize = 0
+  while_lt %4 %2
+    %6:u8 = ld %0 %4
+    %7:usize = add %4 1
+    set %4 = %7
+    %8:u8 = shr %6 4
+    %9:usize = cast usize %8
+    var %10:usize = %9
+    %11:bool = eq %9 15
+    if_cond %11
+      var %12:bool = true
+      while_lt 0 1
+        if_cond %12
+          %13:bool = lt %4 %2
+          if_cond %13
+            %14:u8 = ld %0 %4
+            %15:usize = add %4 1
+            set %4 = %15
+            %16:usize = cast usize %14
+            %17:usize = sub %2 %4
+            %18:bool = lt %17 %10
+            if_cond %18
+              %19:res<usize, u32> = err 2
+              ret %19
+            end
+            %20:usize = add %10 %16
+            set %10 = %20
+            %21:bool = eq %14 255
+            set %12 = %21
+          else_br
+            %22:res<usize, u32> = err 2
+            ret %22
+          end
+        else_br
+          break_loop
+        end
+      end
+    end
+    // Copy `%10` literal bytes from `in[%4..]` to `out[%5..]`
+    for_range %28 0 %10
+      %29:bool = lt %4 %2
+      if_cond %29
+        %30:bool = lt %5 %3
+        if_cond %30
+          %31:u8 = ld %0 %4
+          st %1 %5 %31
+          %32:usize = add %4 1
+          %33:usize = add %5 1
+          set %4 = %32
+          set %5 = %33
+        else_br
+          %34:res<usize, u32> = err 1
+          ret %34
+        end
+      else_br
+        %36:res<usize, u32> = err 2
+        ret %36
+      end
+    end
+    // Standard LZ4 end-of-block right after final literals
+    %37:bool = eq %4 %2
+    if_cond %37
+      break_loop
+    end
+    // Read 16-bit little-endian match offset
+    %38:usize = add %4 2
+    %39:bool = le %38 %2
+    if_cond %39
+      %40:usize = add %4 1
+      %41:u8 = ld %0 %4
+      %42:u8 = ld %0 %40
+      set %4 = %38
+      %44:usize = cast usize %41
+      %45:usize = cast usize %42
+      %46:usize = shl %45 8
+      %47:usize = or %44 %46
+      %48:bool = eq %47 0
+      if_cond %48
+        %49:res<usize, u32> = err 3
+        ret %49
+      end
+      %50:bool = lt %5 %47
+      if_cond %50
+        %51:res<usize, u32> = err 3
+        ret %51
+      end
+      %52:u8 = and %6 15
+      %53:usize = cast usize %52
+      %54:usize = add %53 4
+      var %55:usize = %54
+      %56:bool = eq %52 15
+      if_cond %56
+        var %57:bool = true
+        while_lt 0 1
+          if_cond %57
+            %58:bool = lt %4 %2
+            if_cond %58
+              %59:u8 = ld %0 %4
+              %60:usize = add %4 1
+              set %4 = %60
+              %61:usize = cast usize %59
+              %62:bool = le %5 %3
+              if_cond %62
+                %63:usize = sub %3 %5
+                %64:bool = lt %63 %55
+                if_cond %64
+                  %65:res<usize, u32> = err 1
+                  ret %65
+                end
+                %66:usize = add %55 %61
+                set %55 = %66
+              else_br
+                %67:res<usize, u32> = err 1
+                ret %67
+              end
+              %68:bool = eq %59 255
+              set %57 = %68
+            else_br
+              %69:res<usize, u32> = err 2
+              ret %69
+            end
+          else_br
+            break_loop
+          end
+        end
+      end
+      // Byte-by-byte match copy supporting overlapping RLE matches (`offset < match_len`)
+      %73:usize = sub %5 %47
+      var %74:usize = %73
+      for_range %76 0 %55
+        %77:bool = lt %74 %3
+        if_cond %77
+          %78:bool = lt %5 %3
+          if_cond %78
+            %79:u8 = ld %1 %74
+            st %1 %5 %79
+            %80:usize = add %74 1
+            %81:usize = add %5 1
+            set %74 = %80
+            set %5 = %81
+          else_br
+            %82:res<usize, u32> = err 1
+            ret %82
+          end
+        else_br
+          %83:res<usize, u32> = err 4
+          ret %83
+        end
+      end
+    else_br
+      %84:res<usize, u32> = err 2
+      ret %84
+    end
+  end
+  %85:res<usize, u32> = ok %5
+  ret %85
+end
