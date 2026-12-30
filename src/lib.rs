@@ -29,6 +29,7 @@ pub mod sync_os;
 pub mod sys;
 pub mod tune;
 pub mod vm;
+pub mod workspace_tools;
 
 pub use binary::{decode_binary, encode_binary, BinaryError};
 pub use ir::{BinaryOp, Expr, Module, ReflexCell, UnaryOp, Value};
