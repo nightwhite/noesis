@@ -2,7 +2,7 @@
 
 > **为大模型自注意力机制而非人类视网膜设计：不挑任何模型（零样本秒懂）、无 `unsafe` 编译期形式化内存与边界安全、实测原生性能全面超越安全 Rust。**
 >
-> [English](README.md) | [简体中文](README.zh-CN.md) | [语言规范白皮书 v0.2](docs/SPEC.md)
+> [English](README.md) | [简体中文](README.zh-CN.md) | [语言规范白皮书 v0.2](docs/SPEC.md) | [路线图 (v0.1 → v1.0)](docs/ROADMAP.md) | [实时项目看板 (Live Project Board)](docs/PROJECT_BOARD.md)
 
 ---
 
