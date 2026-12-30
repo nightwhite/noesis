@@ -12,6 +12,7 @@
 
 pub mod base85;
 pub mod binary;
+pub mod io_pal;
 pub mod ir;
 pub mod jit;
 pub mod lens;
