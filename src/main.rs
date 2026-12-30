@@ -3,6 +3,9 @@ use std::fs;
 use std::path::Path;
 use std::process;
 
+use noesis::jit::{JitArg, JitModule};
+use noesis::nir::NirType;
+use noesis::sys::ast::ScalarType;
 use noesis::sys::{
     check_source_report, compile_shared_lib, emit_llm_prompt_card, emit_n2_gbnf,
     emit_native_sources, escape_json_str, parse_sys_noe, render_sys_lens_report, verify_sys_module,
@@ -10,8 +13,9 @@ use noesis::sys::{
 };
 use noesis::{
     decode_binary, decode_noeb_v2, emit_noe, encode_binary, encode_noeb_v2, is_sys_dialect,
-    load_module_bytes, load_nir_bytes, lower_source_to_nir, parse_noe, render_lens_report,
-    render_nir_lens_report, NirInterp, NoesisVm, Value, NOEB_V2_MAGIC,
+    load_module_bytes, load_nir_bytes, lower_n1_module, lower_n2_module, lower_source_to_nir,
+    parse_noe, render_lens_report, render_nir_lens_report, NirInterp, NoesisVm, Value,
+    NOEB_V2_MAGIC,
 };
 
 enum CliError {
@@ -37,6 +41,7 @@ fn print_usage() {
          \x20               [--prefix noesis] [--emit-c f.c] [--emit-h f.h] [--emit-rs f_ffi.rs]\n\
          \x20 noesis lens   <module.noe|module.noeb>                      Project formal safety, bounds & math audit certificate\n\
          \x20 noesis run    <capsule.noe|capsule.noeb> [--input f0,f1,...] [--trace] [--fuel N]\n\
+         \x20 noesis run    --jit <module.noe|module.noeb> [--fn <name>] [--args a,b,...]\n\
          \x20 noesis pack   <input.noe> -o <output.noeb> [--v2|--v1]\n\
          \x20 noesis unpack <input.noeb> [-o <output.noe>]\n"
     );
@@ -399,28 +404,46 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err("missing <module.noe|module.noeb> path".to_string());
     }
-    let path = &args[0];
-    let mut inputs: Vec<f64> = Vec::new();
+    let mut path: Option<&str> = None;
+    let mut use_jit = false;
+    let mut fn_name: Option<String> = None;
+    let mut raw_jit_args: Vec<String> = Vec::new();
+    let mut raw_inputs: Vec<String> = Vec::new();
     let mut emit_trace = false;
     let mut fuel_limit: u64 = 1_000_000;
 
-    let mut i = 1usize;
+    let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--jit" => {
+                use_jit = true;
+            }
+            "--fn" => {
+                i += 1;
+                let name = args
+                    .get(i)
+                    .ok_or_else(|| "missing function name after --fn".to_string())?;
+                fn_name = Some(name.clone());
+            }
+            arg if arg.starts_with("--fn=") => {
+                fn_name = Some(arg["--fn=".len()..].to_string());
+            }
+            "--args" => {
+                i += 1;
+                let csv = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --args".to_string())?;
+                raw_jit_args.extend(split_cli_csv_args(csv));
+            }
+            arg if arg.starts_with("--args=") => {
+                raw_jit_args.extend(split_cli_csv_args(&arg["--args=".len()..]));
+            }
             "--input" | "-i" => {
                 i += 1;
                 let csv = args
                     .get(i)
                     .ok_or_else(|| "missing value after --input".to_string())?;
-                if !csv.trim().is_empty() {
-                    for part in csv.split(',') {
-                        let v: f64 = part
-                            .trim()
-                            .parse()
-                            .map_err(|_| format!("invalid float input `{part}`"))?;
-                        inputs.push(v);
-                    }
-                }
+                raw_inputs.push(csv.clone());
             }
             "--trace" => {
                 emit_trace = true;
@@ -432,9 +455,41 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                     .ok_or_else(|| "missing value after --fuel".to_string())?;
                 fuel_limit = f.parse().map_err(|_| format!("invalid fuel limit `{f}`"))?;
             }
-            flag => return Err(format!("unrecognized flag `{flag}`")),
+            flag if flag.starts_with('-') => {
+                return Err(format!("unrecognized flag `{flag}`"));
+            }
+            pos => {
+                if path.is_some() {
+                    return Err(format!("unexpected argument `{pos}`"));
+                }
+                path = Some(pos);
+            }
         }
         i += 1;
+    }
+
+    let path = path.ok_or_else(|| "missing <module.noe|module.noeb> path".to_string())?;
+
+    if use_jit {
+        if raw_jit_args.is_empty() && !raw_inputs.is_empty() {
+            for csv in &raw_inputs {
+                raw_jit_args.extend(split_cli_csv_args(csv));
+            }
+        }
+        return run_jit(path, fn_name.as_deref(), &raw_jit_args);
+    }
+
+    let mut inputs: Vec<f64> = Vec::new();
+    for csv in &raw_inputs {
+        if !csv.trim().is_empty() {
+            for part in csv.split(',') {
+                let v: f64 = part
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid float input `{part}`"))?;
+                inputs.push(v);
+            }
+        }
     }
 
     let raw = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
@@ -469,6 +524,263 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if emit_trace {
         eprintln!("{}", trace.to_json());
     }
+    Ok(())
+}
+
+/// Splits a comma-separated CLI `--args` list while preserving bracketed arrays `[a,b,c]`.
+fn split_cli_csv_args(csv: &str) -> Vec<String> {
+    let trimmed = csv.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    for ch in trimmed.chars() {
+        match ch {
+            '[' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ']' => {
+                depth = depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                parts.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur.trim().to_string());
+    }
+    parts
+}
+
+fn parse_int_radixed_u128(s: &str) -> Result<u128, String> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u128::from_str_radix(hex, 16).map_err(|_| format!("invalid hex integer `{t}`"))
+    } else {
+        t.parse::<u128>()
+            .map_err(|_| format!("invalid unsigned integer `{t}`"))
+    }
+}
+
+fn parse_int_radixed_i128(s: &str) -> Result<i128, String> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        i128::from_str_radix(hex, 16).map_err(|_| format!("invalid hex integer `{t}`"))
+    } else {
+        t.parse::<i128>()
+            .map_err(|_| format!("invalid signed integer `{t}`"))
+    }
+}
+
+fn parse_scalar_cli_arg(ty: ScalarType, tok: &str) -> Result<JitArg, String> {
+    let t = tok.trim();
+    Ok(match ty {
+        ScalarType::I8 => JitArg::I8(
+            i8::try_from(parse_int_radixed_i128(t)?)
+                .map_err(|_| format!("`{t}` out of i8 range"))?,
+        ),
+        ScalarType::I16 => JitArg::I16(
+            i16::try_from(parse_int_radixed_i128(t)?)
+                .map_err(|_| format!("`{t}` out of i16 range"))?,
+        ),
+        ScalarType::I32 => JitArg::I32(
+            i32::try_from(parse_int_radixed_i128(t)?)
+                .map_err(|_| format!("`{t}` out of i32 range"))?,
+        ),
+        ScalarType::I64 => JitArg::I64(
+            i64::try_from(parse_int_radixed_i128(t)?)
+                .map_err(|_| format!("`{t}` out of i64 range"))?,
+        ),
+        ScalarType::I128 => JitArg::I128(parse_int_radixed_i128(t)?),
+        ScalarType::U8 => JitArg::U8(
+            u8::try_from(parse_int_radixed_u128(t)?)
+                .map_err(|_| format!("`{t}` out of u8 range"))?,
+        ),
+        ScalarType::U16 => JitArg::U16(
+            u16::try_from(parse_int_radixed_u128(t)?)
+                .map_err(|_| format!("`{t}` out of u16 range"))?,
+        ),
+        ScalarType::U32 => JitArg::U32(
+            u32::try_from(parse_int_radixed_u128(t)?)
+                .map_err(|_| format!("`{t}` out of u32 range"))?,
+        ),
+        ScalarType::U64 => JitArg::U64(
+            u64::try_from(parse_int_radixed_u128(t)?)
+                .map_err(|_| format!("`{t}` out of u64 range"))?,
+        ),
+        ScalarType::U128 => JitArg::U128(parse_int_radixed_u128(t)?),
+        ScalarType::Usize => JitArg::Usize(
+            usize::try_from(parse_int_radixed_u128(t)?)
+                .map_err(|_| format!("`{t}` out of usize range"))?,
+        ),
+        ScalarType::F16 => JitArg::F16(noesis::sys::ast::f32_to_f16_bits(
+            t.parse::<f32>()
+                .map_err(|_| format!("invalid f16 float `{t}`"))?,
+        )),
+        ScalarType::BF16 => JitArg::BF16(noesis::sys::ast::f32_to_bf16_bits(
+            t.parse::<f32>()
+                .map_err(|_| format!("invalid bf16 float `{t}`"))?,
+        )),
+        ScalarType::F32 => JitArg::F32(
+            t.parse::<f32>()
+                .map_err(|_| format!("invalid f32 float `{t}`"))?,
+        ),
+        ScalarType::F64 => JitArg::F64(
+            t.parse::<f64>()
+                .map_err(|_| format!("invalid f64 float `{t}`"))?,
+        ),
+        ScalarType::Bool => match t {
+            "true" | "1" => JitArg::Bool(true),
+            "false" | "0" => JitArg::Bool(false),
+            _ => return Err(format!("invalid bool `{t}` (expected `true` or `false`)")),
+        },
+    })
+}
+
+fn parse_slice_bytes(elem: ScalarType, tok: &str) -> Result<(Vec<u8>, usize), String> {
+    let inner = tok
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| format!("expected bracketed slice `[a,b,...]`, got `{tok}`"))?
+        .trim();
+    if inner.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let items: Vec<&str> = inner.split(',').map(str::trim).collect();
+    let mut bytes = Vec::new();
+    for item in &items {
+        match parse_scalar_cli_arg(elem, item)? {
+            JitArg::I8(v) => bytes.extend_from_slice(&v.to_le_bytes()),
+            JitArg::I16(v) => bytes.extend_from_slice(&v.to_le_bytes()),
+            JitArg::I32(v) => bytes.extend_from_slice(&v.to_le_bytes()),
+            JitArg::I64(v) => bytes.extend_from_slice(&v.to_le_bytes()),
+            JitArg::I128(v) => bytes.extend_from_slice(&v.to_le_bytes()),
+            JitArg::U8(v) => bytes.extend_from_slice(&v.to_le_bytes()),
+            JitArg::U16(v) => bytes.extend_from_slice(&v.to_le_bytes()),
+            JitArg::U32(v) => bytes.extend_from_slice(&v.to_le_bytes()),
+            JitArg::U64(v) => bytes.extend_from_slice(&v.to_le_bytes()),
+            JitArg::U128(v) => bytes.extend_from_slice(&v.to_le_bytes()),
+            JitArg::Usize(v) => bytes.extend_from_slice(&(v as u64).to_le_bytes()),
+            JitArg::F16(v) => bytes.extend_from_slice(&v.to_le_bytes()),
+            JitArg::BF16(v) => bytes.extend_from_slice(&v.to_le_bytes()),
+            JitArg::F32(v) => bytes.extend_from_slice(&v.to_le_bytes()),
+            JitArg::F64(v) => bytes.extend_from_slice(&v.to_le_bytes()),
+            JitArg::Bool(v) => bytes.push(u8::from(v)),
+            _ => unreachable!(),
+        }
+    }
+    Ok((bytes, items.len()))
+}
+
+fn run_jit(path: &str, fn_name: Option<&str>, raw_args: &[String]) -> Result<(), String> {
+    let raw = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    let nir = if raw.starts_with(NOEB_V2_MAGIC) {
+        decode_noeb_v2(&raw).map_err(|e| e.to_string())?
+    } else if raw.starts_with(b"NOE\x01") {
+        let m = decode_binary(&raw).map_err(|e| e.to_string())?;
+        lower_n1_module(&m)?
+    } else {
+        let src = String::from_utf8(raw).map_err(|e| format!("invalid UTF-8 in `{path}`: {e}"))?;
+        if is_sys_dialect(&src) {
+            let sys_mod = parse_sys_noe(&src).map_err(|e| e.to_string())?;
+            verify_sys_module(&sys_mod).map_err(|e| e.to_string())?;
+            lower_n2_module(&sys_mod)?
+        } else {
+            let m = parse_noe(&src).map_err(|e| e.to_string())?;
+            lower_n1_module(&m)?
+        }
+    };
+
+    let jit = JitModule::compile(&nir).map_err(|e| e.to_string())?;
+    let target_fn = fn_name
+        .or_else(|| jit.entry_name())
+        .ok_or_else(|| format!("module `{path}` contains no functions"))?;
+    let meta = jit
+        .function_meta(target_fn)
+        .ok_or_else(|| format!("function `{target_fn}` not found in `{path}`"))?
+        .clone();
+
+    if raw_args.len() != meta.params.len() {
+        return Err(format!(
+            "function `{target_fn}` expects {} argument(s), got {}",
+            meta.params.len(),
+            raw_args.len()
+        ));
+    }
+
+    // Keep backing slice/arena buffers alive across `call_dynamic`.
+    enum OwnedArg {
+        Direct(JitArg),
+        RoBuf(Vec<u8>, usize),
+        MutBuf(Vec<u8>, usize),
+        ArenaBuf(Vec<u8>),
+    }
+
+    let mut owned_args: Vec<OwnedArg> = Vec::with_capacity(meta.params.len());
+    for (param_ty, tok) in meta.params.iter().zip(raw_args.iter()) {
+        match param_ty {
+            NirType::Scalar(s) => {
+                owned_args.push(OwnedArg::Direct(parse_scalar_cli_arg(*s, tok)?));
+            }
+            NirType::RoSlice(s) => {
+                let (buf, len) = parse_slice_bytes(*s, tok)?;
+                owned_args.push(OwnedArg::RoBuf(buf, len));
+            }
+            NirType::MutSlice(s) => {
+                let (buf, len) = parse_slice_bytes(*s, tok)?;
+                owned_args.push(OwnedArg::MutBuf(buf, len));
+            }
+            NirType::Arena => {
+                let cap: usize = tok
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("expected arena byte capacity, got `{tok}`"))?;
+                owned_args.push(OwnedArg::ArenaBuf(vec![0u8; cap]));
+            }
+            other => {
+                return Err(format!(
+                    "CLI `--args` cannot construct parameter type `{}` (invoke via Rust `JitModule` API)",
+                    other.display_name()
+                ));
+            }
+        }
+    }
+
+    let jit_args: Vec<JitArg> = owned_args
+        .iter_mut()
+        .map(|oa| match oa {
+            OwnedArg::Direct(a) => a.clone(),
+            OwnedArg::RoBuf(buf, len) => JitArg::RoSlice {
+                ptr: buf.as_ptr(),
+                len: *len,
+            },
+            OwnedArg::MutBuf(buf, len) => JitArg::MutSlice {
+                ptr: buf.as_mut_ptr(),
+                len: *len,
+            },
+            OwnedArg::ArenaBuf(buf) => JitArg::Arena {
+                ptr: buf.as_mut_ptr(),
+                len: buf.len(),
+            },
+        })
+        .collect();
+
+    let result = jit
+        .call_dynamic(target_fn, &jit_args)
+        .map_err(|e| e.to_string())?;
+    println!("{result}");
+    println!(
+        "jit: fn={target_fn} compile_time_us={} code_bytes={}",
+        jit.compile_time_us, jit.code_bytes
+    );
     Ok(())
 }
 

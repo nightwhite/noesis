@@ -13,6 +13,7 @@
 pub mod base85;
 pub mod binary;
 pub mod ir;
+pub mod jit;
 pub mod lens;
 pub mod nir;
 pub mod parser;
