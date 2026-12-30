@@ -159,6 +159,11 @@ fn find_python_include_dir() -> Option<PathBuf> {
     }
 }
 
+fn detect_clang() -> String {
+    noesis::nir::detect_llvm_clang()
+        .expect("an LLVM Clang driver (`clang-18` or `clang`) must be installed on PATH")
+}
+
 fn run_checked(cmd: &mut Command, label: &str) -> String {
     let out = cmd
         .output()
@@ -778,7 +783,7 @@ fn python_cpython_c_extension_compiles_and_executes_natively() {
 
     let ext_so = tmp.path().join("_systems_kernels_py.so");
     run_checked(
-        Command::new("clang-18")
+        Command::new(detect_clang())
             .args([
                 "-std=gnu11",
                 "-O2",
@@ -891,7 +896,7 @@ int main(void) {
     // Link against static archive `lib/libsystems_kernels.a`
     let static_bin = tmp.path().join("harness_static");
     run_checked(
-        Command::new("clang-18")
+        Command::new(detect_clang())
             .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
             .arg(format!("-I{}", pkg_dir.join("include").display()))
             .arg(&harness_c)
@@ -906,7 +911,7 @@ int main(void) {
     // Link against shared library `lib/libsystems_kernels.so`
     let shared_bin = tmp.path().join("harness_shared");
     run_checked(
-        Command::new("clang-18")
+        Command::new(detect_clang())
             .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
             .arg(format!("-I{}", pkg_dir.join("include").display()))
             .arg(&harness_c)
@@ -977,7 +982,7 @@ int main() {
 
     let bin = tmp.path().join("harness_cpp");
     run_checked(
-        Command::new("clang-18")
+        Command::new(detect_clang())
             .args([
                 "-x",
                 "c++",
@@ -1077,7 +1082,7 @@ fn node_napi_package_structure_syntax_and_real_node_addon_execution() {
     fs::create_dir_all(&rel_dir).unwrap();
     let addon_node = rel_dir.join("systems_kernels.node");
     run_checked(
-        Command::new("clang-18")
+        Command::new(detect_clang())
             .args([
                 "-std=gnu11",
                 "-O2",
@@ -1168,7 +1173,7 @@ fn node_napi_soa_res_and_typescript_declarations_completeness() {
     let rel_dir = pkg_dir.join("build/Release");
     fs::create_dir_all(&rel_dir).unwrap();
     run_checked(
-        Command::new("clang-18")
+        Command::new(detect_clang())
             .args([
                 "-std=gnu11",
                 "-O2",
@@ -1515,7 +1520,7 @@ end
         .unwrap();
         let bin = tmp.path().join(format!("bin_{tag}"));
         run_checked(
-            Command::new("clang-18")
+            Command::new(detect_clang())
                 .args(["-std=c11", "-Wall", "-Werror"])
                 .arg(format!("-I{}", c_dir.join("include").display()))
                 .arg(&test_c)

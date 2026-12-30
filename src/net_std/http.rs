@@ -1690,7 +1690,7 @@ impl HttpServer {
                     // Reap already-finished worker threads so memory stays bounded.
                     workers.retain(|h| !h.is_finished());
 
-                    conns_for_accept.fetch_add(1, Ordering::Relaxed);
+                    conns_for_accept.fetch_add(1, Ordering::Release);
                     active_for_accept.fetch_add(1, Ordering::Relaxed);
 
                     let router_c = Arc::clone(&router);
@@ -1796,11 +1796,13 @@ fn serve_connection(
                     if write_response_into_buf(&resp, keep_alive, is_head, &mut tx_buf).is_err() {
                         break;
                     }
+                    // Publish before writing to the socket so a client that has already read
+                    // the response observes the updated counter without a scheduling race.
+                    requests_served.fetch_add(1, Ordering::Release);
                     match stream.write_all_owned(&mut ring, tx_buf) {
                         Ok(returned) => tx_buf = returned,
                         Err(_) => break,
                     }
-                    requests_served.fetch_add(1, Ordering::Relaxed);
 
                     valid_start += parsed.consumed;
                     if valid_start == valid_end {
@@ -1927,11 +1929,11 @@ impl HttpServerHandle {
     }
 
     pub fn requests_served(&self) -> u64 {
-        self.requests_served.load(Ordering::Relaxed)
+        self.requests_served.load(Ordering::Acquire)
     }
 
     pub fn connections_accepted(&self) -> u64 {
-        self.connections_accepted.load(Ordering::Relaxed)
+        self.connections_accepted.load(Ordering::Acquire)
     }
 
     pub fn active_connections(&self) -> usize {

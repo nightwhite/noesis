@@ -307,7 +307,8 @@ impl HostEnvironment {
             .unwrap_or(1);
         let os_arch = format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH);
         let rustc_version = run_version_cmd("rustc", &["--version"]);
-        let clang_version = run_version_cmd("clang-18", &["--version"]);
+        let clang_bin = noesis::nir::detect_llvm_clang().unwrap_or_else(|_| "clang".to_string());
+        let clang_version = run_version_cmd(&clang_bin, &["--version"]);
         let io_backend = CompletionRing::new(8)
             .map(|r| r.backend_kind())
             .unwrap_or(BackendKind::EpollFallback);

@@ -1977,10 +1977,10 @@ fn serve_https_connection(
                     {
                         break;
                     }
+                    requests_served.fetch_add(1, Ordering::Release);
                     if tls.write_app_data(tx_buf.as_slice()).is_err() {
                         break;
                     }
-                    requests_served.fetch_add(1, Ordering::Relaxed);
                     if !keep_alive {
                         let _ = tls.send_close_notify();
                         break;
@@ -2056,7 +2056,7 @@ impl HttpsServerHandle {
     }
 
     pub fn requests_served(&self) -> u64 {
-        self.requests_served.load(Ordering::Relaxed)
+        self.requests_served.load(Ordering::Acquire)
     }
 
     pub fn tls_handshakes_ok(&self) -> u64 {

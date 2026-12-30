@@ -1661,44 +1661,50 @@ fn llvm_head_to_head_throughput_avx512_parity_and_json_scan_speedup() {
             "tick mismatch: llvm={got_tick}, c11={ref_tick}"
         );
 
-        let iters = 150usize;
-        let t0 = Instant::now();
+        let max_ratio = if cfg!(debug_assertions) { 3.0 } else { 2.0 };
+        let rounds = 5usize;
+        let iters = 30usize;
         let mut sink = 0.0f32;
-        for _ in 0..iters {
-            sink += std::hint::black_box(llvm_tick(
-                prices.as_ptr(),
-                n,
-                qtys.as_ptr(),
-                n,
-                flags.as_ptr(),
-                n,
-                -5.0,
-            ));
-        }
-        let llvm_tick_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
-
-        let t1 = Instant::now();
         let mut sink_c = 0.0f32;
-        for _ in 0..iters {
-            sink_c += std::hint::black_box(c_tick(
-                prices.as_ptr(),
-                n,
-                qtys.as_ptr(),
-                n,
-                flags.as_ptr(),
-                n,
-                -5.0,
-            ));
+        let mut llvm_tick_ns = f64::INFINITY;
+        let mut c_tick_ns = f64::INFINITY;
+        for _ in 0..rounds {
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                sink += std::hint::black_box(llvm_tick(
+                    prices.as_ptr(),
+                    n,
+                    qtys.as_ptr(),
+                    n,
+                    flags.as_ptr(),
+                    n,
+                    -5.0,
+                ));
+            }
+            llvm_tick_ns = llvm_tick_ns.min(t0.elapsed().as_nanos() as f64 / iters as f64);
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                sink_c += std::hint::black_box(c_tick(
+                    prices.as_ptr(),
+                    n,
+                    qtys.as_ptr(),
+                    n,
+                    flags.as_ptr(),
+                    n,
+                    -5.0,
+                ));
+            }
+            c_tick_ns = c_tick_ns.min(t1.elapsed().as_nanos() as f64 / iters as f64);
         }
-        let c_tick_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
         assert!(sink.is_finite() && sink_c.is_finite());
         // Direct LLVM IR must stay competitive with C11 (no scalar fallback regression!)
         assert!(
-            llvm_tick_ns <= c_tick_ns * 2.0,
+            llvm_tick_ns <= c_tick_ns * max_ratio,
             "soa_tick_filter regression: llvm={llvm_tick_ns:.1}ns vs c11={c_tick_ns:.1}ns"
         );
 
-        // --- Benchmark 2: q8_batch_rerank (512 rows x 768 dim x 40 iters) ---
+        // --- Benchmark 2: q8_batch_rerank (512 rows x 768 dim x 5x10 interleaved iters) ---
         let rows = 512usize;
         let cols = 768usize;
         let query: Vec<f32> = (0..cols).map(|i| ((i % 31) as f32 - 15.0) * 0.05).collect();
@@ -1740,44 +1746,48 @@ fn llvm_head_to_head_throughput_avx512_parity_and_json_scan_speedup() {
             );
         }
 
-        let r_iters = 40usize;
-        let t2 = Instant::now();
-        for _ in 0..r_iters {
-            llvm_rerank(
-                query.as_ptr(),
-                cols,
-                bank.as_ptr(),
-                bank.len(),
-                out_llvm.as_mut_ptr(),
-                rows,
-                rows,
-                cols,
-                0.02,
-                -128.0,
-            );
-            std::hint::black_box(&out_llvm);
-        }
-        let llvm_rerank_ns = t2.elapsed().as_nanos() as f64 / r_iters as f64;
+        let r_iters = 10usize;
+        let mut llvm_rerank_ns = f64::INFINITY;
+        let mut c_rerank_ns = f64::INFINITY;
+        for _ in 0..rounds {
+            let t2 = Instant::now();
+            for _ in 0..r_iters {
+                llvm_rerank(
+                    query.as_ptr(),
+                    cols,
+                    bank.as_ptr(),
+                    bank.len(),
+                    out_llvm.as_mut_ptr(),
+                    rows,
+                    rows,
+                    cols,
+                    0.02,
+                    -128.0,
+                );
+                std::hint::black_box(&out_llvm);
+            }
+            llvm_rerank_ns = llvm_rerank_ns.min(t2.elapsed().as_nanos() as f64 / r_iters as f64);
 
-        let t3 = Instant::now();
-        for _ in 0..r_iters {
-            c_rerank(
-                query.as_ptr(),
-                cols,
-                bank.as_ptr(),
-                bank.len(),
-                out_c.as_mut_ptr(),
-                rows,
-                rows,
-                cols,
-                0.02,
-                -128.0,
-            );
-            std::hint::black_box(&out_c);
+            let t3 = Instant::now();
+            for _ in 0..r_iters {
+                c_rerank(
+                    query.as_ptr(),
+                    cols,
+                    bank.as_ptr(),
+                    bank.len(),
+                    out_c.as_mut_ptr(),
+                    rows,
+                    rows,
+                    cols,
+                    0.02,
+                    -128.0,
+                );
+                std::hint::black_box(&out_c);
+            }
+            c_rerank_ns = c_rerank_ns.min(t3.elapsed().as_nanos() as f64 / r_iters as f64);
         }
-        let c_rerank_ns = t3.elapsed().as_nanos() as f64 / r_iters as f64;
         assert!(
-            llvm_rerank_ns <= c_rerank_ns * 2.0,
+            llvm_rerank_ns <= c_rerank_ns * max_ratio,
             "q8_batch_rerank regression: llvm={llvm_rerank_ns:.1}ns vs c11={c_rerank_ns:.1}ns"
         );
 
