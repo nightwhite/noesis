@@ -10,6 +10,7 @@
 //! - **`!N1` Compact Reflex Capsule Dialect**: Bracket-free prefix Polish SSA + inline `@Q8`
 //!   quantized parameter cells compiling to sub-250-byte `.noeb` capsules for Heuristic Learning.
 
+pub mod async_rt;
 pub mod base85;
 pub mod binary;
 pub mod bind;
