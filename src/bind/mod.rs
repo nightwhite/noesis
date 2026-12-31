@@ -3,7 +3,7 @@
 //!
 //! Compiles any verified Noesis [`NirModule`] (or `.noe` / `.noeb` v2 artifact)
 //! directly through the Tier-2 LLVM 18 backend into drop-in, zero-copy native
-//! packages across five target ecosystems with **zero external Cargo dependencies**:
+//! packages across six target ecosystems with **zero external Cargo dependencies**:
 //! - [`BindTarget::Rust`]   — Complete publishable Safe Rust crate (`Cargo.toml`, `build.rs`,
 //!   precompiled `.a`/`.so`, zero-`unsafe` public `src/lib.rs`, typed `SoA` views,
 //!   `Result<T, E>` mapping, unit test scaffold).
@@ -20,11 +20,15 @@
 //! - [`BindTarget::Wasm`]   — WebAssembly `wasm32-simd128` package (`.o` / linked `.wasm`,
 //!   ES module `index.mjs` with zero-copy `WebAssembly.Memory` TypedArray views,
 //!   strict `index.d.ts`, and `package.json`).
+//! - [`BindTarget::TypeScript`] — Zero-dependency TypeScript contract, typed Fetch/JSON-RPC
+//!   client & JSON Schema Draft 2020-12 package (`index.d.ts`, `client.ts`, `client.mjs`,
+//!   `schema.json`, and `package.json`).
 
 pub mod c_pkg;
 pub mod node_napi;
 pub mod python_wheel;
 pub mod rust_crate;
+pub mod ts_pkg;
 pub mod wasm_pkg;
 
 use std::collections::HashMap;
@@ -40,6 +44,8 @@ use crate::nir::llvm::{
 use crate::nir::{load_nir_bytes, lower_n2_module, lower_source_to_nir, NOEB_V2_MAGIC};
 use crate::sec_std::crypto::sha256;
 use crate::sys::ast::ScalarType;
+use crate::sys::frontend::n3::{is_n3_source, lower_n3_to_n2_with_map, remap_n2_error_line};
+use crate::sys::prover::ProofCertificate;
 use crate::sys::{parse_sys_noe, verify_sys_module};
 
 /// Supported polyglot binding package targets for `noesis bind --lang <target>`.
@@ -55,6 +61,8 @@ pub enum BindTarget {
     C,
     /// WebAssembly `wasm32-simd128` package (`.o`/`.wasm`, `index.mjs`, `index.d.ts`, `package.json`).
     Wasm,
+    /// Zero-dependency TypeScript contract, typed Fetch/JSON-RPC client & JSON Schema package.
+    TypeScript,
 }
 
 impl BindTarget {
@@ -66,6 +74,7 @@ impl BindTarget {
             Self::Node => "node",
             Self::C => "c",
             Self::Wasm => "wasm",
+            Self::TypeScript => "ts",
         }
     }
 
@@ -74,20 +83,22 @@ impl BindTarget {
         match s.trim().to_ascii_lowercase().as_str() {
             "rust" | "rs" | "crate" => Some(Self::Rust),
             "python" | "py" | "wheel" | "whl" => Some(Self::Python),
-            "node" | "nodejs" | "napi" | "n-api" | "js" | "ts" => Some(Self::Node),
+            "node" | "nodejs" | "napi" | "n-api" | "js" => Some(Self::Node),
             "c" | "cpp" | "c++" | "cxx" | "native" => Some(Self::C),
             "wasm" | "wasm32" | "wasm32-simd128" | "webassembly" => Some(Self::Wasm),
+            "ts" | "typescript" | "dts" => Some(Self::TypeScript),
             _ => None,
         }
     }
 
-    /// All five supported targets in canonical order.
-    pub const ALL: [BindTarget; 5] = [
+    /// All six supported targets in canonical order.
+    pub const ALL: [BindTarget; 6] = [
         BindTarget::Rust,
         BindTarget::Python,
         BindTarget::Node,
         BindTarget::C,
         BindTarget::Wasm,
+        BindTarget::TypeScript,
     ];
 }
 
@@ -290,6 +301,14 @@ pub fn generate_binding_package(
     module: &NirModule,
     options: &BindOptions,
 ) -> Result<BindArtifactSet, BindError> {
+    generate_binding_package_with_proof(module, options, None)
+}
+
+fn generate_binding_package_with_proof(
+    module: &NirModule,
+    options: &BindOptions,
+    proof: Option<&ProofCertificate>,
+) -> Result<BindArtifactSet, BindError> {
     let meta = validate_options(options)?;
     validate_bindable_module(module)?;
 
@@ -306,6 +325,7 @@ pub fn generate_binding_package(
         BindTarget::Node => node_napi::generate_node_napi_package(module, options, &meta)?,
         BindTarget::C => c_pkg::generate_c_package(module, options, &meta)?,
         BindTarget::Wasm => wasm_pkg::generate_wasm_package(module, options, &meta)?,
+        BindTarget::TypeScript => ts_pkg::generate_ts_package(module, options, &meta, proof)?,
     };
 
     set.files
@@ -313,23 +333,263 @@ pub fn generate_binding_package(
     Ok(set)
 }
 
-/// Parses, formally verifies (for `!N2`), lowers to NIR, and generates a polyglot
+/// Parses, formally verifies (for `!N3` and `!N2`), lowers to NIR, and generates a polyglot
 /// binding package directly from UTF-8 `.noe` source code.
 pub fn generate_binding_package_from_source(
     source: &str,
     options: &BindOptions,
 ) -> Result<BindArtifactSet, BindError> {
-    let nir = if is_sys_dialect(source) {
+    if is_n3_source(source) {
+        let (n2_src, line_map) = lower_n3_for_bind(source)?;
+        let sys_mod = parse_sys_noe(&n2_src)
+            .map_err(|e| BindError::Parse(remap_n2_error_line(&e.to_string(), &line_map)))?;
+        let proof = verify_sys_module(&sys_mod)
+            .map_err(|e| BindError::Verify(remap_n2_error_line(&e.to_string(), &line_map)))?;
+        let nir = lower_n2_module(&sys_mod).map_err(BindError::Lower)?;
+        generate_binding_package_with_proof(&nir, options, Some(&proof))
+    } else if is_sys_dialect(source) {
         let sys_mod = parse_sys_noe(source).map_err(|e| BindError::Parse(e.to_string()))?;
-        verify_sys_module(&sys_mod).map_err(|e| BindError::Verify(e.to_string()))?;
-        lower_n2_module(&sys_mod).map_err(BindError::Lower)?
+        let proof = verify_sys_module(&sys_mod).map_err(|e| BindError::Verify(e.to_string()))?;
+        let nir = lower_n2_module(&sys_mod).map_err(BindError::Lower)?;
+        generate_binding_package_with_proof(&nir, options, Some(&proof))
     } else {
-        lower_source_to_nir(source).map_err(BindError::Lower)?
-    };
-    generate_binding_package(&nir, options)
+        let nir = lower_source_to_nir(source).map_err(BindError::Lower)?;
+        generate_binding_package(&nir, options)
+    }
 }
 
-/// Loads a `.noe` source file or `.noeb` v2 binary capsule from disk, verifies `!N2`
+/// Lowers `!N3` source (including optional top-level `schema` definitions in either brace
+/// `{ field: type, ... }` or `!N2` `schema ... end` form) into canonical `!N2` with a
+/// 1:1 line map back to the original `!N3` source lines.
+fn lower_n3_for_bind(source: &str) -> Result<(String, Vec<usize>), BindError> {
+    let raw_lines: Vec<&str> = source.lines().collect();
+    let mut stripped_lines: Vec<String> = Vec::with_capacity(raw_lines.len());
+    let mut extracted_schemas: Vec<(usize, Vec<String>)> = Vec::new();
+
+    let mut brace_depth: usize = 0;
+    let mut i = 0usize;
+    while i < raw_lines.len() {
+        let line = raw_lines[i];
+        let trimmed = strip_line_comment(line).trim();
+        if brace_depth == 0
+            && trimmed
+                .strip_prefix("schema")
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        {
+            let start_line = i + 1;
+            let (schema_n2_lines, consumed) = parse_n3_schema_block(&raw_lines, i)?;
+            extracted_schemas.push((start_line, schema_n2_lines));
+            for _ in 0..consumed {
+                stripped_lines.push(String::new());
+            }
+            i += consumed;
+            continue;
+        }
+        for ch in trimmed.chars() {
+            match ch {
+                '{' => brace_depth = brace_depth.saturating_add(1),
+                '}' => brace_depth = brace_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        stripped_lines.push(line.to_string());
+        i += 1;
+    }
+
+    if extracted_schemas.is_empty() {
+        let lowered =
+            lower_n3_to_n2_with_map(source).map_err(|e| BindError::Parse(e.to_string()))?;
+        return Ok((lowered.n2_source, lowered.line_map));
+    }
+
+    let stripped_src = format!("{}\n", stripped_lines.join("\n"));
+    let lowered =
+        lower_n3_to_n2_with_map(&stripped_src).map_err(|e| BindError::Parse(e.to_string()))?;
+
+    let mut combined_lines: Vec<String> = Vec::new();
+    let mut combined_map: Vec<usize> = Vec::new();
+    let mut lowered_iter = lowered.n2_source.lines().zip(lowered.line_map);
+
+    if let Some((hdr, hdr_line)) = lowered_iter.next() {
+        combined_lines.push(hdr.to_string());
+        combined_map.push(hdr_line);
+    } else {
+        combined_lines.push("!N2".to_string());
+        combined_map.push(1);
+    }
+
+    for (src_line, schema_lines) in extracted_schemas {
+        for sl in schema_lines {
+            combined_lines.push(sl);
+            combined_map.push(src_line);
+        }
+    }
+
+    for (line, src_line) in lowered_iter {
+        combined_lines.push(line.to_string());
+        combined_map.push(src_line);
+    }
+
+    let mut out = combined_lines.join("\n");
+    out.push('\n');
+    Ok((out, combined_map))
+}
+
+fn strip_line_comment(line: &str) -> &str {
+    line.split("//").next().unwrap_or(line)
+}
+
+fn parse_n3_schema_block(lines: &[&str], start: usize) -> Result<(Vec<String>, usize), BindError> {
+    let first = strip_line_comment(lines[start]).trim();
+    let line_no = start + 1;
+
+    // Collect either a `{ ... }` block or a `!N2`-style `schema ... end` block.
+    let mut consumed = 1usize;
+    let mut header_part = first.to_string();
+    let mut body_text = String::new();
+    let is_brace_form = if let Some(brace_pos) = first.find('{') {
+        header_part = first[..brace_pos].trim().to_string();
+        let after = &first[brace_pos + 1..];
+        if let Some(close_pos) = after.find('}') {
+            body_text.push_str(&after[..close_pos]);
+        } else {
+            body_text.push_str(after);
+            body_text.push('\n');
+            let mut closed = false;
+            while start + consumed < lines.len() {
+                let cur = strip_line_comment(lines[start + consumed]).trim();
+                consumed += 1;
+                if let Some(close_pos) = cur.find('}') {
+                    body_text.push_str(&cur[..close_pos]);
+                    closed = true;
+                    break;
+                }
+                body_text.push_str(cur);
+                body_text.push('\n');
+            }
+            if !closed {
+                return Err(BindError::Parse(format!(
+                    "line {line_no}: unterminated `schema` block (missing `}}`)"
+                )));
+            }
+        }
+        true
+    } else {
+        // Check if the next non-empty line opens `{`, otherwise parse `!N2`-style until `end`.
+        let mut look = start + 1;
+        while look < lines.len() && strip_line_comment(lines[look]).trim().is_empty() {
+            look += 1;
+        }
+        if look < lines.len() && strip_line_comment(lines[look]).trim().starts_with('{') {
+            consumed = (look - start) + 1;
+            let open_line = strip_line_comment(lines[look]).trim();
+            let after = &open_line[1..];
+            if let Some(close_pos) = after.find('}') {
+                body_text.push_str(&after[..close_pos]);
+            } else {
+                body_text.push_str(after);
+                body_text.push('\n');
+                let mut closed = false;
+                while start + consumed < lines.len() {
+                    let cur = strip_line_comment(lines[start + consumed]).trim();
+                    consumed += 1;
+                    if let Some(close_pos) = cur.find('}') {
+                        body_text.push_str(&cur[..close_pos]);
+                        closed = true;
+                        break;
+                    }
+                    body_text.push_str(cur);
+                    body_text.push('\n');
+                }
+                if !closed {
+                    return Err(BindError::Parse(format!(
+                        "line {line_no}: unterminated `schema` block (missing `}}`)"
+                    )));
+                }
+            }
+            true
+        } else {
+            let mut closed = false;
+            while start + consumed < lines.len() {
+                let cur = strip_line_comment(lines[start + consumed]).trim();
+                consumed += 1;
+                if cur == "end" {
+                    closed = true;
+                    break;
+                }
+                if !cur.is_empty() {
+                    body_text.push_str(cur);
+                    body_text.push('\n');
+                }
+            }
+            if !closed {
+                return Err(BindError::Parse(format!(
+                    "line {line_no}: unterminated `schema` block (expected `{{ ... }}` or `end`)"
+                )));
+            }
+            false
+        }
+    };
+
+    // Parse header tokens: `schema [align(N)] <Name>` or `schema <Name> [@align(N)|align(N)]`
+    let hdr_tokens: Vec<&str> = header_part.split_whitespace().collect();
+    let (align_spec, schema_name) = match hdr_tokens.as_slice() {
+        ["schema", name] => (None, *name),
+        ["schema", tok1, tok2] => {
+            let t1 = tok1.trim_start_matches('@');
+            let t2 = tok2.trim_start_matches('@');
+            if t1.starts_with("align(") {
+                (Some(t1.to_string()), *tok2)
+            } else if t2.starts_with("align(") {
+                (Some(t2.to_string()), *tok1)
+            } else {
+                return Err(BindError::Parse(format!(
+                    "line {line_no}: invalid schema header `{header_part}`"
+                )));
+            }
+        }
+        _ => {
+            return Err(BindError::Parse(format!(
+                "line {line_no}: invalid schema header `{header_part}`"
+            )));
+        }
+    };
+
+    let mut out = Vec::new();
+    if let Some(align) = align_spec {
+        out.push(format!("schema {align} {schema_name}"));
+    } else {
+        out.push(format!("schema {schema_name}"));
+    }
+
+    let entries: Vec<&str> = if is_brace_form {
+        body_text
+            .split([',', ';', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        body_text
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+
+    for entry in entries {
+        let (fname, fty) = entry.split_once(':').ok_or_else(|| {
+            BindError::Parse(format!(
+                "line {line_no}: invalid schema field `{entry}` (expected `field: type`)"
+            ))
+        })?;
+        out.push(format!("  {}:{}", fname.trim(), fty.trim()));
+    }
+    out.push("end".to_string());
+
+    Ok((out, consumed))
+}
+
+/// Loads a `.noe` source file or `.noeb` v2 binary capsule from disk, verifies `!N3`/`!N2`
 /// proofs when given `.noe` source, and generates the requested polyglot binding package.
 pub fn generate_binding_package_from_file(
     path: &Path,
