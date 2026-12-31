@@ -31,10 +31,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+pub mod n3_selfhost;
 pub mod native;
 pub use native::{
-    compile_n2_zero_llvm_so, load_noesisc_native_from_fs, noesisc_native_source,
-    run_zero_llvm_bootstrap, LoadedNativeCompiler, LoadedNativeUserLib, ZeroLlvmBootstrapReport,
+    compile_and_load_n2_zero_llvm, compile_n2_zero_llvm_bytes, compile_n2_zero_llvm_so,
+    load_noesisc_native_from_fs, noesisc_native_source, run_zero_llvm_bootstrap,
+    LoadedNativeCompiler, LoadedNativeUserLib, ZeroLlvmBootstrapReport,
     NATIVE_DEFAULT_ARENA_CAPACITY, NATIVE_DEFAULT_OUTPUT_CAPACITY, NOESISC_NATIVE_MODULES,
 };
 

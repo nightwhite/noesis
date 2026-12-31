@@ -1,0 +1,2401 @@
+!N3
+
+// =============================================================================
+// `selfhost/n3_lower/main.noe` — Pure-`!N3` Self-Hosted `!N3 -> !N2` Compiler
+// =============================================================================
+// Zero `unsafe`, zero `trusted`, zero heap allocations (linear arena only).
+// Compiles `!N3` source bytes (including ITSELF!) into deterministic canonical
+// `!N2` IR that passes Octagon formal verification and Zero-LLVM native codegen.
+//
+// Exported C-ABI symbol: `noesis_n3_lower_compile`
+// Returns: >= 0 exact `!N2` byte length in `out`, or negative error code:
+//   -1 missing `!N3` header, -2 syntax/lex error, -3 symbol/type error, -4 overflow.
+// =============================================================================
+
+// ---------- Bounds-proven arena & byte helpers ----------
+
+fn m_get(mem: mut<usize>, idx: usize) -> usize {
+    if idx < #mem {
+        ret mem[idx]
+    }
+    ret 0
+}
+
+fn m_set(mem: mut<usize>, idx: usize, v: usize) {
+    if idx < #mem {
+        mem[idx] = v
+    }
+}
+
+fn s_get(src: ro<u8>, idx: usize) -> u8 {
+    if idx < #src {
+        ret src[idx]
+    }
+    ret 0
+}
+
+fn pack4(a: u8, b: u8, c: u8, d: u8) -> u64 {
+    let x0 = u64(a)
+    let x1 = u64(b) << 8
+    let x2 = u64(c) << 16
+    let x3 = u64(d) << 24
+    ret x0 | x1 | x2 | x3
+}
+
+fn tok_pack_lo(src: ro<u8>, off: usize, len: usize) -> u64 {
+    var acc: u64 = 0
+    var n: usize = len
+    if n > 8 {
+        n = 8
+    }
+    var i: usize = 0
+    while i < n {
+        let b = u64(s_get(src, off + i))
+        let sh = u64(i * 8)
+        acc = acc | (b << sh)
+        i += 1
+    }
+    ret acc
+}
+
+fn span_eq(src: ro<u8>, off1: usize, len1: usize, off2: usize, len2: usize) -> bool {
+    if len1 != len2 {
+        ret false
+    }
+    var i: usize = 0
+    while i < len1 {
+        if s_get(src, off1 + i) != s_get(src, off2 + i) {
+            ret false
+        }
+        i += 1
+    }
+    ret true
+}
+
+// ---------- Output emitter helpers ----------
+
+fn em1(out: mut<u8>, mem: mut<usize>, b: u8) {
+    let p = m_get(mem, 0)
+    if p < #out {
+        out[p] = b
+        m_set(mem, 0, p + 1)
+    } else {
+        m_set(mem, 1, 1)
+    }
+}
+
+fn em_w(out: mut<u8>, mem: mut<usize>, packed: u64, n: usize) {
+    var i: usize = 0
+    while i < n {
+        let sh = u64(i * 8)
+        let b = u8((packed >> sh) & 255)
+        em1(out, mem, b)
+        i += 1
+    }
+}
+
+fn em_nl(out: mut<u8>, mem: mut<usize>) {
+    em1(out, mem, '\n')
+}
+
+fn em_sp(out: mut<u8>, mem: mut<usize>) {
+    em1(out, mem, ' ')
+}
+
+fn em_indent(out: mut<u8>, mem: mut<usize>) {
+    let d = m_get(mem, 13)
+    var i: usize = 0
+    while i < d {
+        em1(out, mem, ' ')
+        em1(out, mem, ' ')
+        i += 1
+    }
+}
+
+fn em_span(src: ro<u8>, out: mut<u8>, mem: mut<usize>) {
+    // Uses mem[14] = off, mem[15] = len to stay <= 6 ABI regs
+    let off = m_get(mem, 14)
+    let len = m_get(mem, 15)
+    var i: usize = 0
+    while i < len {
+        em1(out, mem, s_get(src, off + i))
+        i += 1
+    }
+}
+
+fn em_uint(out: mut<u8>, mem: mut<usize>, v: usize) {
+    if v == 0 {
+        em1(out, mem, '0')
+        ret
+    }
+    var cur: usize = v
+    var cnt: usize = 0
+    // Store reversed digits at mem[96..120]
+    while cur > 0 {
+        let d = cur % 10
+        m_set(mem, 96 + cnt, d + 48)
+        cur = cur / 10
+        cnt += 1
+    }
+    while cnt > 0 {
+        cnt -= 1
+        let ch = u8(m_get(mem, 96 + cnt))
+        em1(out, mem, ch)
+    }
+}
+
+fn em_reg(out: mut<u8>, mem: mut<usize>, r: usize) {
+    em1(out, mem, '%')
+    em_uint(out, mem, r)
+}
+
+fn em_ty(out: mut<u8>, mem: mut<usize>, ty: usize) {
+    if ty == 0 {
+        em_w(out, mem, pack4('v', 'o', 'i', 'd'), 4)
+        ret
+    }
+    if ty == 1 {
+        em_w(out, mem, pack4('u', '8', 0, 0), 2)
+        ret
+    }
+    if ty == 2 {
+        em_w(out, mem, pack4('u', '3', '2', 0), 3)
+        ret
+    }
+    if ty == 3 {
+        em_w(out, mem, pack4('u', '6', '4', 0), 3)
+        ret
+    }
+    if ty == 4 {
+        em_w(out, mem, pack4('i', '3', '2', 0), 3)
+        ret
+    }
+    if ty == 5 {
+        em_w(out, mem, pack4('i', '6', '4', 0), 3)
+        ret
+    }
+    if ty == 6 {
+        em_w(out, mem, pack4('u', 's', 'i', 'z'), 4)
+        em1(out, mem, 'e')
+        ret
+    }
+    if ty == 7 {
+        em_w(out, mem, pack4('f', '3', '2', 0), 3)
+        ret
+    }
+    if ty == 8 {
+        em_w(out, mem, pack4('f', '6', '4', 0), 3)
+        ret
+    }
+    if ty == 9 {
+        em_w(out, mem, pack4('b', 'o', 'o', 'l'), 4)
+        ret
+    }
+    if ty == 10 {
+        em_w(out, mem, pack4('a', 'r', 'e', 'n'), 4)
+        em1(out, mem, 'a')
+        ret
+    }
+    if ty >= 20 && ty < 40 {
+        em_w(out, mem, pack4('r', 'o', '<', 0), 3)
+        em_ty(out, mem, ty - 20)
+        em1(out, mem, '>')
+        ret
+    }
+    if ty >= 40 && ty < 60 {
+        em_w(out, mem, pack4('m', 'u', 't', '<'), 4)
+        em_ty(out, mem, ty - 40)
+        em1(out, mem, '>')
+        ret
+    }
+    em_w(out, mem, pack4('i', '6', '4', 0), 3)
+}
+
+fn em_opnd(src: ro<u8>, out: mut<u8>, mem: mut<usize>) {
+    // Emits operand stored in mem[20]=kind, mem[21]=val
+    let kind = m_get(mem, 20)
+    let val = m_get(mem, 21)
+    if kind == 0 {
+        em_reg(out, mem, val)
+        ret
+    }
+    if kind == 1 {
+        em_uint(out, mem, val)
+        ret
+    }
+    if kind == 2 {
+        if val != 0 {
+            em_w(out, mem, pack4('t', 'r', 'u', 'e'), 4)
+        } else {
+            em_w(out, mem, pack4('f', 'a', 'l', 's'), 4)
+            em1(out, mem, 'e')
+        }
+        ret
+    }
+    if kind == 3 {
+        let base = 4096 + val * 4
+        m_set(mem, 14, m_get(mem, base + 1))
+        m_set(mem, 15, m_get(mem, base + 2))
+        em_span(src, out, mem)
+        ret
+    }
+    // kind == 4: negative integer literal
+    em1(out, mem, '-')
+    em_uint(out, mem, val)
+}
+
+fn fresh_reg(mem: mut<usize>) -> usize {
+    let r = m_get(mem, 5)
+    m_set(mem, 5, r + 1)
+    ret r
+}
+
+// ---------- Token helpers ----------
+
+fn tk_push(mem: mut<usize>, kind: usize, off: usize, len: usize, val: usize) {
+    let n = m_get(mem, 3)
+    if n < 48000 {
+        let base = 4096 + n * 4
+        m_set(mem, base, kind)
+        m_set(mem, base + 1, off)
+        m_set(mem, base + 2, len)
+        m_set(mem, base + 3, val)
+        m_set(mem, 3, n + 1)
+    } else {
+        m_set(mem, 1, 1)
+    }
+}
+
+fn cur_kind(mem: mut<usize>) -> usize {
+    let p = m_get(mem, 4)
+    let n = m_get(mem, 3)
+    if p < n {
+        ret m_get(mem, 4096 + p * 4)
+    }
+    ret 0
+}
+
+fn peek_kind(mem: mut<usize>, delta: usize) -> usize {
+    let p = m_get(mem, 4) + delta
+    let n = m_get(mem, 3)
+    if p < n {
+        ret m_get(mem, 4096 + p * 4)
+    }
+    ret 0
+}
+
+fn cur_off(mem: mut<usize>) -> usize {
+    let p = m_get(mem, 4)
+    ret m_get(mem, 4096 + p * 4 + 1)
+}
+
+fn cur_len(mem: mut<usize>) -> usize {
+    let p = m_get(mem, 4)
+    ret m_get(mem, 4096 + p * 4 + 2)
+}
+
+fn cur_val(mem: mut<usize>) -> usize {
+    let p = m_get(mem, 4)
+    ret m_get(mem, 4096 + p * 4 + 3)
+}
+
+fn bump(mem: mut<usize>) {
+    let p = m_get(mem, 4)
+    let n = m_get(mem, 3)
+    if p < n {
+        m_set(mem, 4, p + 1)
+    }
+}
+
+fn skip_nl(mem: mut<usize>) {
+    while cur_kind(mem) == 1 || cur_kind(mem) == 18 {
+        bump(mem)
+    }
+}
+
+fn is_ident_start(b: u8) -> bool {
+    if b >= 'a' && b <= 'z' {
+        ret true
+    }
+    if b >= 'A' && b <= 'Z' {
+        ret true
+    }
+    if b == '_' {
+        ret true
+    }
+    ret false
+}
+
+fn is_digit(b: u8) -> bool {
+    ret b >= '0' && b <= '9'
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    if is_ident_start(b) {
+        ret true
+    }
+    ret is_digit(b)
+}
+
+fn hex_val(b: u8) -> usize {
+    if b >= '0' && b <= '9' {
+        ret usize(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        ret usize(b - 'a') + 10
+    }
+    if b >= 'A' && b <= 'F' {
+        ret usize(b - 'A') + 10
+    }
+    ret 99
+}
+
+fn escape_char(e: u8) -> usize {
+    if e == 'n' {
+        ret 10
+    }
+    if e == 'r' {
+        ret 13
+    }
+    if e == 't' {
+        ret 9
+    }
+    if e == '0' {
+        ret 0
+    }
+    ret usize(e)
+}
+
+fn single_char_tok(b: u8) -> usize {
+    if b == '(' {
+        ret 10
+    }
+    if b == ')' {
+        ret 11
+    }
+    if b == '{' {
+        ret 12
+    }
+    if b == '}' {
+        ret 13
+    }
+    if b == '[' {
+        ret 14
+    }
+    if b == ']' {
+        ret 15
+    }
+    if b == ',' {
+        ret 16
+    }
+    if b == ':' {
+        ret 17
+    }
+    if b == ';' {
+        ret 18
+    }
+    if b == '.' {
+        ret 19
+    }
+    if b == '#' {
+        ret 20
+    }
+    if b == '?' {
+        ret 21
+    }
+    if b == '+' {
+        ret 30
+    }
+    if b == '-' {
+        ret 31
+    }
+    if b == '*' {
+        ret 32
+    }
+    if b == '/' {
+        ret 33
+    }
+    if b == '%' {
+        ret 34
+    }
+    if b == '&' {
+        ret 35
+    }
+    if b == '|' {
+        ret 36
+    }
+    if b == '^' {
+        ret 37
+    }
+    if b == '<' {
+        ret 42
+    }
+    if b == '>' {
+        ret 44
+    }
+    if b == '!' {
+        ret 48
+    }
+    if b == '=' {
+        ret 50
+    }
+    ret 99
+}
+
+// ---------- Lexer ----------
+
+fn tokenize_all(src: ro<u8>, mem: mut<usize>) {
+    let n = #src
+    var i: usize = 0
+    while i < n {
+        let b = s_get(src, i)
+        if b == ' ' || b == '\t' || b == '\r' {
+            i += 1
+            continue
+        }
+        if b == '\n' {
+            tk_push(mem, 1, i, 1, 0)
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < n && s_get(src, i + 1) == '/' {
+            i += 2
+            while i < n && s_get(src, i) != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if b == '\'' {
+            let start = i
+            i += 1
+            var ch: usize = 0
+            if i < n && s_get(src, i) == '\\' {
+                i += 1
+                ch = escape_char(s_get(src, i))
+                i += 1
+            } else {
+                ch = usize(s_get(src, i))
+                i += 1
+            }
+            if i < n && s_get(src, i) == '\'' {
+                i += 1
+            }
+            tk_push(mem, 5, start, i - start, ch)
+            continue
+        }
+        if b == '"' {
+            let start = i + 1
+            i += 1
+            while i < n && s_get(src, i) != '"' {
+                if s_get(src, i) == '\\' && i + 1 < n {
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            let slen = i - start
+            if i < n {
+                i += 1
+            }
+            tk_push(mem, 6, start, slen, 0)
+            continue
+        }
+        if is_digit(b) {
+            let start = i
+            if b == '0' && i + 1 < n && (s_get(src, i + 1) == 'x' || s_get(src, i + 1) == 'X') {
+                i += 2
+                var hv: usize = 0
+                while i < n && hex_val(s_get(src, i)) < 16 {
+                    hv = hv * 16 + hex_val(s_get(src, i))
+                    i += 1
+                }
+                tk_push(mem, 3, start, i - start, hv)
+                continue
+            }
+            var v: usize = 0
+            while i < n && is_digit(s_get(src, i)) {
+                v = v * 10 + usize(s_get(src, i) - '0')
+                i += 1
+            }
+            if i + 1 < n && s_get(src, i) == '.' && is_digit(s_get(src, i + 1)) {
+                i += 1
+                while i < n && is_digit(s_get(src, i)) {
+                    i += 1
+                }
+                tk_push(mem, 4, start, i - start, 0)
+                continue
+            }
+            tk_push(mem, 3, start, i - start, v)
+            continue
+        }
+        if is_ident_start(b) {
+            let start = i
+            i += 1
+            while i < n && is_ident_cont(s_get(src, i)) {
+                i += 1
+            }
+            tk_push(mem, 2, start, i - start, 0)
+            continue
+        }
+        // Multi-char & single-char operators
+        let b1 = s_get(src, i + 1)
+        let b2 = s_get(src, i + 2)
+        if b == '<' && b1 == '<' && b2 == '=' {
+            tk_push(mem, 59, i, 3, 0)
+            i += 3
+            continue
+        }
+        if b == '>' && b1 == '>' && b2 == '=' {
+            tk_push(mem, 60, i, 3, 0)
+            i += 3
+            continue
+        }
+        if b == '-' && b1 == '>' {
+            tk_push(mem, 22, i, 2, 0)
+            i += 2
+            continue
+        }
+        if b == '=' && b1 == '>' {
+            tk_push(mem, 23, i, 2, 0)
+            i += 2
+            continue
+        }
+        if b == '.' && b1 == '.' {
+            tk_push(mem, 24, i, 2, 0)
+            i += 2
+            continue
+        }
+        if b == '*' && b1 == '?' {
+            tk_push(mem, 25, i, 2, 0)
+            i += 2
+            continue
+        }
+        if b == '<' && b1 == '<' {
+            tk_push(mem, 38, i, 2, 0)
+            i += 2
+            continue
+        }
+        if b == '>' && b1 == '>' {
+            tk_push(mem, 39, i, 2, 0)
+            i += 2
+            continue
+        }
+        if b == '=' && b1 == '=' {
+            tk_push(mem, 40, i, 2, 0)
+            i += 2
+            continue
+        }
+        if b == '!' && b1 == '=' {
+            tk_push(mem, 41, i, 2, 0)
+            i += 2
+            continue
+        }
+        if b == '<' && b1 == '=' {
+            tk_push(mem, 43, i, 2, 0)
+            i += 2
+            continue
+        }
+        if b == '>' && b1 == '=' {
+            tk_push(mem, 45, i, 2, 0)
+            i += 2
+            continue
+        }
+        if b == '&' && b1 == '&' {
+            tk_push(mem, 46, i, 2, 0)
+            i += 2
+            continue
+        }
+        if b == '|' && b1 == '|' {
+            tk_push(mem, 47, i, 2, 0)
+            i += 2
+            continue
+        }
+        if b == '+' && b1 == '=' {
+            tk_push(mem, 51, i, 2, 0)
+            i += 2
+            continue
+        }
+        if b == '-' && b1 == '=' {
+            tk_push(mem, 52, i, 2, 0)
+            i += 2
+            continue
+        }
+        if b == '*' && b1 == '=' {
+            tk_push(mem, 53, i, 2, 0)
+            i += 2
+            continue
+        }
+        if b == '/' && b1 == '=' {
+            tk_push(mem, 54, i, 2, 0)
+            i += 2
+            continue
+        }
+        if b == '%' && b1 == '=' {
+            tk_push(mem, 55, i, 2, 0)
+            i += 2
+            continue
+        }
+        if b == '&' && b1 == '=' {
+            tk_push(mem, 56, i, 2, 0)
+            i += 2
+            continue
+        }
+        if b == '|' && b1 == '=' {
+            tk_push(mem, 57, i, 2, 0)
+            i += 2
+            continue
+        }
+        if b == '^' && b1 == '=' {
+            tk_push(mem, 58, i, 2, 0)
+            i += 2
+            continue
+        }
+        let sk = single_char_tok(b)
+        tk_push(mem, sk, i, 1, 0)
+        i += 1
+    }
+    tk_push(mem, 0, n, 0, 0)
+}
+
+// ---------- Keyword & Type Classification ----------
+
+fn kw_code(src: ro<u8>, off: usize, len: usize) -> usize {
+    let w = tok_pack_lo(src, off, len)
+    if len == 2 {
+        if w == pack4('f', 'n', 0, 0) {
+            ret 1
+        }
+        if w == pack4('i', 'f', 0, 0) {
+            ret 2
+        }
+        if w == pack4('i', 'n', 0, 0) {
+            ret 3
+        }
+        if w == pack4('r', 'o', 0, 0) {
+            ret 4
+        }
+        ret 0
+    }
+    if len == 3 {
+        if w == pack4('p', 'u', 'b', 0) {
+            ret 5
+        }
+        if w == pack4('l', 'e', 't', 0) {
+            ret 6
+        }
+        if w == pack4('v', 'a', 'r', 0) {
+            ret 7
+        }
+        if w == pack4('r', 'e', 't', 0) {
+            ret 8
+        }
+        if w == pack4('f', 'o', 'r', 0) {
+            ret 9
+        }
+        if w == pack4('m', 'u', 't', 0) {
+            ret 10
+        }
+        if w == pack4('s', 'u', 'm', 0) {
+            ret 11
+        }
+        if w == pack4('m', 'i', 'n', 0) {
+            ret 12
+        }
+        if w == pack4('m', 'a', 'x', 0) {
+            ret 13
+        }
+        ret 0
+    }
+    if len == 4 {
+        if w == pack4('e', 'l', 's', 'e') {
+            ret 14
+        }
+        if w == pack4('t', 'r', 'u', 'e') {
+            ret 15
+        }
+        if w == pack4('r', 'm', 'a', 'x') {
+            ret 16
+        }
+        if w == pack4('r', 'm', 'i', 'n') {
+            ret 17
+        }
+        if w == pack4('r', 'x', 'o', 'r') {
+            ret 18
+        }
+        ret 0
+    }
+    if len == 5 {
+        if w == (pack4('w', 'h', 'i', 'l') | (pack4('e', 0, 0, 0) << 32)) {
+            ret 19
+        }
+        if w == (pack4('g', 'u', 'a', 'r') | (pack4('d', 0, 0, 0) << 32)) {
+            ret 20
+        }
+        if w == (pack4('b', 'r', 'e', 'a') | (pack4('k', 0, 0, 0) << 32)) {
+            ret 21
+        }
+        if w == (pack4('f', 'a', 'l', 's') | (pack4('e', 0, 0, 0) << 32)) {
+            ret 22
+        }
+        ret 0
+    }
+    if len == 8 {
+        if w == (pack4('c', 'o', 'n', 't') | (pack4('i', 'n', 'u', 'e') << 32)) {
+            ret 23
+        }
+        ret 0
+    }
+    if len == 11 {
+        // "arena_alloc"
+        if w == (pack4('a', 'r', 'e', 'n') | (pack4('a', '_', 'a', 'l') << 32)) {
+            ret 24
+        }
+        ret 0
+    }
+    ret 0
+}
+
+fn scalar_ty_code(src: ro<u8>, off: usize, len: usize) -> usize {
+    let w = tok_pack_lo(src, off, len)
+    if len == 2 && w == pack4('u', '8', 0, 0) {
+        ret 1
+    }
+    if len == 3 {
+        if w == pack4('u', '3', '2', 0) {
+            ret 2
+        }
+        if w == pack4('u', '6', '4', 0) {
+            ret 3
+        }
+        if w == pack4('i', '3', '2', 0) {
+            ret 4
+        }
+        if w == pack4('i', '6', '4', 0) {
+            ret 5
+        }
+        if w == pack4('f', '3', '2', 0) {
+            ret 7
+        }
+        if w == pack4('f', '6', '4', 0) {
+            ret 8
+        }
+        ret 0
+    }
+    if len == 4 {
+        if w == pack4('b', 'o', 'o', 'l') {
+            ret 9
+        }
+        if w == pack4('v', 'o', 'i', 'd') {
+            ret 100
+        }
+        ret 0
+    }
+    if len == 5 {
+        if w == (pack4('u', 's', 'i', 'z') | (pack4('e', 0, 0, 0) << 32)) {
+            ret 6
+        }
+        if w == (pack4('a', 'r', 'e', 'n') | (pack4('a', 0, 0, 0) << 32)) {
+            ret 10
+        }
+        ret 0
+    }
+    ret 0
+}
+
+fn parse_type(src: ro<u8>, mem: mut<usize>) -> usize {
+    if cur_kind(mem) != 2 {
+        m_set(mem, 2, 2)
+        ret 5
+    }
+    let off = cur_off(mem)
+    let len = cur_len(mem)
+    let kw = kw_code(src, off, len)
+    bump(mem)
+    if kw == 4 || kw == 10 {
+        // ro<T> or mut<T>
+        if cur_kind(mem) == 42 {
+            bump(mem)
+        }
+        let inner = parse_type(src, mem)
+        if cur_kind(mem) == 44 {
+            bump(mem)
+        }
+        if kw == 4 {
+            ret 20 + inner
+        }
+        ret 40 + inner
+    }
+    let st = scalar_ty_code(src, off, len)
+    if st == 100 {
+        ret 0
+    }
+    if st > 0 {
+        ret st
+    }
+    m_set(mem, 2, 3)
+    ret 5
+}
+
+// ---------- Symbol & Function Tables ----------
+
+fn fn_add(mem: mut<usize>, off: usize, len: usize, ret_ty: usize) {
+    let n = m_get(mem, 6)
+    if n < 128 {
+        let base = 128 + n * 4
+        m_set(mem, base, off)
+        m_set(mem, base + 1, len)
+        m_set(mem, base + 2, ret_ty)
+        m_set(mem, base + 3, 0)
+        m_set(mem, 6, n + 1)
+    }
+}
+
+fn fn_lookup_ret(src: ro<u8>, mem: mut<usize>, off: usize, len: usize) -> usize {
+    let n = m_get(mem, 6)
+    var i: usize = 0
+    while i < n {
+        let base = 128 + i * 4
+        if span_eq(src, off, len, m_get(mem, base), m_get(mem, base + 1)) {
+            ret m_get(mem, base + 2)
+        }
+        i += 1
+    }
+    ret 999
+}
+
+fn sym_push(mem: mut<usize>, off: usize, len: usize, reg_and_ty: usize) {
+    // reg_and_ty = reg | (ty << 16) | (is_mut << 24)
+    let n = m_get(mem, 7)
+    if n < 512 {
+        let base = 1024 + n * 4
+        m_set(mem, base, off)
+        m_set(mem, base + 1, len)
+        m_set(mem, base + 2, reg_and_ty & 65535)
+        m_set(mem, base + 3, reg_and_ty >> 16)
+        m_set(mem, 7, n + 1)
+    }
+}
+
+fn sym_find(src: ro<u8>, mem: mut<usize>, off: usize, len: usize) -> usize {
+    // Search backwards for inner-most lexical binding. Returns idx+1 or 0 if not found.
+    var i: usize = m_get(mem, 7)
+    while i > 0 {
+        i -= 1
+        let base = 1024 + i * 4
+        if span_eq(src, off, len, m_get(mem, base), m_get(mem, base + 1)) {
+            ret i + 1
+        }
+    }
+    ret 0
+}
+
+// ---------- Pass 1: Scan Function Signatures ----------
+
+fn scan_fn_sigs(src: ro<u8>, mem: mut<usize>) {
+    m_set(mem, 4, 0)
+    skip_nl(mem)
+    // Expect `!N3`
+    if cur_kind(mem) != 48 {
+        m_set(mem, 2, 1)
+        ret
+    }
+    bump(mem)
+    if cur_kind(mem) != 2 || tok_pack_lo(src, cur_off(mem), cur_len(mem)) != pack4('N', '3', 0, 0) {
+        m_set(mem, 2, 1)
+        ret
+    }
+    bump(mem)
+    var depth: usize = 0
+    while cur_kind(mem) != 0 {
+        let k = cur_kind(mem)
+        if k == 12 {
+            depth += 1
+            bump(mem)
+            continue
+        }
+        if k == 13 {
+            if depth > 0 {
+                depth -= 1
+            }
+            bump(mem)
+            continue
+        }
+        if depth == 0 && k == 2 && kw_code(src, cur_off(mem), cur_len(mem)) == 1 {
+            // `fn <name>(...) [-> RetTy] {`
+            bump(mem)
+            let name_off = cur_off(mem)
+            let name_len = cur_len(mem)
+            bump(mem)
+            if cur_kind(mem) == 10 {
+                bump(mem)
+                var pdepth: usize = 1
+                while cur_kind(mem) != 0 && pdepth > 0 {
+                    if cur_kind(mem) == 10 {
+                        pdepth += 1
+                    } else if cur_kind(mem) == 11 {
+                        pdepth -= 1
+                    }
+                    bump(mem)
+                }
+            }
+            var ret_ty: usize = 0
+            if cur_kind(mem) == 22 {
+                bump(mem)
+                ret_ty = parse_type(src, mem)
+            }
+            fn_add(mem, name_off, name_len, ret_ty)
+            continue
+        }
+        bump(mem)
+    }
+}
+
+// ---------- Expression Emitter Helpers ----------
+
+fn em_binop_name(out: mut<u8>, mem: mut<usize>, op: usize) {
+    if op == 30 {
+        em_w(out, mem, pack4('a', 'd', 'd', 0), 3)
+        ret
+    }
+    if op == 31 {
+        em_w(out, mem, pack4('s', 'u', 'b', 0), 3)
+        ret
+    }
+    if op == 32 {
+        em_w(out, mem, pack4('m', 'u', 'l', 0), 3)
+        ret
+    }
+    if op == 25 {
+        em_w(out, mem, pack4('m', 'u', 'l', '_'), 4)
+        em_w(out, mem, pack4('c', 'h', 'e', 'c'), 4)
+        em_w(out, mem, pack4('k', 'e', 'd', 0), 3)
+        ret
+    }
+    if op == 33 {
+        em_w(out, mem, pack4('d', 'i', 'v', 0), 3)
+        ret
+    }
+    if op == 34 {
+        em_w(out, mem, pack4('r', 'e', 'm', 0), 3)
+        ret
+    }
+    if op == 35 || op == 46 {
+        em_w(out, mem, pack4('a', 'n', 'd', 0), 3)
+        ret
+    }
+    if op == 36 || op == 47 {
+        em_w(out, mem, pack4('o', 'r', 0, 0), 2)
+        ret
+    }
+    if op == 37 {
+        em_w(out, mem, pack4('x', 'o', 'r', 0), 3)
+        ret
+    }
+    if op == 38 {
+        em_w(out, mem, pack4('s', 'h', 'l', 0), 3)
+        ret
+    }
+    if op == 39 {
+        em_w(out, mem, pack4('s', 'h', 'r', 0), 3)
+        ret
+    }
+    if op == 40 {
+        em_w(out, mem, pack4('e', 'q', 0, 0), 2)
+        ret
+    }
+    if op == 41 {
+        em_w(out, mem, pack4('n', 'e', 0, 0), 2)
+        ret
+    }
+    if op == 42 {
+        em_w(out, mem, pack4('l', 't', 0, 0), 2)
+        ret
+    }
+    if op == 43 {
+        em_w(out, mem, pack4('l', 'e', 0, 0), 2)
+        ret
+    }
+    if op == 44 {
+        em_w(out, mem, pack4('g', 't', 0, 0), 2)
+        ret
+    }
+    if op == 45 {
+        em_w(out, mem, pack4('g', 'e', 0, 0), 2)
+        ret
+    }
+}
+
+fn materialize_if_needed(src: ro<u8>, out: mut<u8>, mem: mut<usize>, target_ty: usize) -> usize {
+    // Ensures current expr in mem[9..13] is a register (snapshotting mut var if target_ty >= 100).
+    let snap = target_ty >= 100
+    var ty: usize = target_ty
+    if snap {
+        ty = target_ty - 100
+    }
+    let kind = m_get(mem, 11)
+    let val = m_get(mem, 9)
+    let ety = m_get(mem, 10)
+    let is_mut = m_get(mem, 12)
+    if ty == 0 {
+        ty = ety
+    }
+    if ty == 0 {
+        ty = 6
+    }
+    if kind == 0 && (!snap || is_mut == 0) {
+        m_set(mem, 10, ty)
+        ret val
+    }
+    let r = fresh_reg(mem)
+    em_indent(out, mem)
+    em_reg(out, mem, r)
+    em1(out, mem, ':')
+    em_ty(out, mem, ty)
+    em_w(out, mem, pack4(' ', '=', ' ', 0), 3)
+    if ty == 9 {
+        em_w(out, mem, pack4('o', 'r', ' ', 0), 3)
+        m_set(mem, 20, kind)
+        m_set(mem, 21, val)
+        em_opnd(src, out, mem)
+        em_w(out, mem, pack4(' ', 'f', 'a', 'l'), 4)
+        em_w(out, mem, pack4('s', 'e', 0, 0), 2)
+    } else if ty == 7 || ty == 8 {
+        em_w(out, mem, pack4('a', 'd', 'd', ' '), 4)
+        m_set(mem, 20, kind)
+        m_set(mem, 21, val)
+        em_opnd(src, out, mem)
+        em_w(out, mem, pack4(' ', '0', '.', '0'), 4)
+    } else {
+        em_w(out, mem, pack4('a', 'd', 'd', ' '), 4)
+        m_set(mem, 20, kind)
+        m_set(mem, 21, val)
+        em_opnd(src, out, mem)
+        em_w(out, mem, pack4(' ', '0', 0, 0), 2)
+    }
+    em_nl(out, mem)
+    m_set(mem, 9, r)
+    m_set(mem, 10, ty)
+    m_set(mem, 11, 0)
+    m_set(mem, 12, 0)
+    ret r
+}
+
+fn emit_binary_expr(src: ro<u8>, out: mut<u8>, mem: mut<usize>, op: usize) {
+    // LHS saved in mem[24]=kind, mem[25]=val, mem[26]=ty; RHS in mem[11]=kind, mem[9]=val, mem[10]=ty
+    let lk = m_get(mem, 24)
+    let lv = m_get(mem, 25)
+    let lt = m_get(mem, 26)
+    let rk = m_get(mem, 11)
+    let rv = m_get(mem, 9)
+    let rt = m_get(mem, 10)
+    var res_ty: usize = lt
+    if res_ty == 0 {
+        res_ty = rt
+    }
+    if res_ty == 0 {
+        res_ty = 6
+    }
+    if op >= 40 && op <= 47 {
+        res_ty = 9
+    }
+    let dst = fresh_reg(mem)
+    em_indent(out, mem)
+    em_reg(out, mem, dst)
+    em1(out, mem, ':')
+    em_ty(out, mem, res_ty)
+    em_w(out, mem, pack4(' ', '=', ' ', 0), 3)
+    em_binop_name(out, mem, op)
+    em_sp(out, mem)
+    m_set(mem, 20, lk)
+    m_set(mem, 21, lv)
+    em_opnd(src, out, mem)
+    em_sp(out, mem)
+    m_set(mem, 20, rk)
+    m_set(mem, 21, rv)
+    em_opnd(src, out, mem)
+    em_nl(out, mem)
+    m_set(mem, 9, dst)
+    m_set(mem, 10, res_ty)
+    m_set(mem, 11, 0)
+    m_set(mem, 12, 0)
+}
+
+// ---------- Expression Parser (Precedence Climbing) ----------
+
+fn parse_primary(src: ro<u8>, out: mut<u8>, mem: mut<usize>) {
+    let k = cur_kind(mem)
+    if k == 10 {
+        // '(' expr ')'
+        bump(mem)
+        parse_expr(src, out, mem)
+        if cur_kind(mem) == 11 {
+            bump(mem)
+        }
+        ret
+    }
+    if k == 3 {
+        // INT literal
+        let v = cur_val(mem)
+        bump(mem)
+        m_set(mem, 9, v)
+        m_set(mem, 10, 0)
+        m_set(mem, 11, 1)
+        m_set(mem, 12, 0)
+        ret
+    }
+    if k == 5 {
+        // CHAR literal (u8 value)
+        let v = cur_val(mem)
+        bump(mem)
+        m_set(mem, 9, v)
+        m_set(mem, 10, 1)
+        m_set(mem, 11, 1)
+        m_set(mem, 12, 0)
+        ret
+    }
+    if k == 4 {
+        // FLOAT literal
+        let tidx = m_get(mem, 4)
+        bump(mem)
+        m_set(mem, 9, tidx)
+        m_set(mem, 10, 7)
+        m_set(mem, 11, 3)
+        m_set(mem, 12, 0)
+        ret
+    }
+    if k == 2 {
+        let off = cur_off(mem)
+        let len = cur_len(mem)
+        let kw = kw_code(src, off, len)
+        if kw == 15 {
+            // true
+            bump(mem)
+            m_set(mem, 9, 1)
+            m_set(mem, 10, 9)
+            m_set(mem, 11, 2)
+            m_set(mem, 12, 0)
+            ret
+        }
+        if kw == 22 {
+            // false
+            bump(mem)
+            m_set(mem, 9, 0)
+            m_set(mem, 10, 9)
+            m_set(mem, 11, 2)
+            m_set(mem, 12, 0)
+            ret
+        }
+        if kw == 11 || kw == 16 || kw == 17 || kw == 18 {
+            // sum / rmax / rmin / rxor (iv in lo..hi => body)
+            parse_reduce(src, out, mem, kw)
+            ret
+        }
+        if kw == 12 || kw == 13 {
+            // min(a, b) / max(a, b)
+            bump(mem)
+            if cur_kind(mem) == 10 {
+                bump(mem)
+            }
+            parse_expr(src, out, mem)
+            let lk = m_get(mem, 11)
+            let lv = m_get(mem, 9)
+            let lt = m_get(mem, 10)
+            if cur_kind(mem) == 16 {
+                bump(mem)
+            }
+            parse_expr(src, out, mem)
+            let rk = m_get(mem, 11)
+            let rv = m_get(mem, 9)
+            let rt = m_get(mem, 10)
+            if cur_kind(mem) == 11 {
+                bump(mem)
+            }
+            var ty: usize = lt
+            if ty == 0 {
+                ty = rt
+            }
+            if ty == 0 {
+                ty = 6
+            }
+            let dst = fresh_reg(mem)
+            em_indent(out, mem)
+            em_reg(out, mem, dst)
+            em1(out, mem, ':')
+            em_ty(out, mem, ty)
+            em_w(out, mem, pack4(' ', '=', ' ', 0), 3)
+            if kw == 12 {
+                em_w(out, mem, pack4('m', 'i', 'n', ' '), 4)
+            } else {
+                em_w(out, mem, pack4('m', 'a', 'x', ' '), 4)
+            }
+            m_set(mem, 20, lk)
+            m_set(mem, 21, lv)
+            em_opnd(src, out, mem)
+            em_sp(out, mem)
+            m_set(mem, 20, rk)
+            m_set(mem, 21, rv)
+            em_opnd(src, out, mem)
+            em_nl(out, mem)
+            m_set(mem, 9, dst)
+            m_set(mem, 10, ty)
+            m_set(mem, 11, 0)
+            m_set(mem, 12, 0)
+            ret
+        }
+        if kw == 24 {
+            // arena_alloc<T>(ar, cnt)
+            bump(mem)
+            if cur_kind(mem) == 42 {
+                bump(mem)
+            }
+            let elem_ty = parse_type(src, mem)
+            if cur_kind(mem) == 44 {
+                bump(mem)
+            }
+            if cur_kind(mem) == 10 {
+                bump(mem)
+            }
+            parse_expr(src, out, mem)
+            let ar_r = materialize_if_needed(src, out, mem, 10)
+            if cur_kind(mem) == 16 {
+                bump(mem)
+            }
+            parse_expr(src, out, mem)
+            let ck = m_get(mem, 11)
+            let cv = m_get(mem, 9)
+            if cur_kind(mem) == 11 {
+                bump(mem)
+            }
+            let dst = fresh_reg(mem)
+            em_indent(out, mem)
+            em_w(out, mem, pack4('a', 'r', 'e', 'n'), 4)
+            em_w(out, mem, pack4('a', '_', 'a', 'l'), 4)
+            em_w(out, mem, pack4('l', 'o', 'c', ' '), 4)
+            em_reg(out, mem, dst)
+            em1(out, mem, ':')
+            em_ty(out, mem, 40 + elem_ty)
+            em_sp(out, mem)
+            em_reg(out, mem, ar_r)
+            em_sp(out, mem)
+            m_set(mem, 20, ck)
+            m_set(mem, 21, cv)
+            em_opnd(src, out, mem)
+            em_nl(out, mem)
+            m_set(mem, 9, dst)
+            m_set(mem, 10, 40 + elem_ty)
+            m_set(mem, 11, 0)
+            m_set(mem, 12, 0)
+            ret
+        }
+        // Scalar type cast: `u64(expr)`, `f32(expr)`, `usize(expr)`, `u8(expr)`, etc.
+        let sty = scalar_ty_code(src, off, len)
+        if sty > 0 && sty < 10 && peek_kind(mem, 1) == 10 {
+            bump(mem)
+            bump(mem)
+            parse_expr(src, out, mem)
+            let ak = m_get(mem, 11)
+            let av = m_get(mem, 9)
+            if cur_kind(mem) == 11 {
+                bump(mem)
+            }
+            let dst = fresh_reg(mem)
+            em_indent(out, mem)
+            em_reg(out, mem, dst)
+            em1(out, mem, ':')
+            em_ty(out, mem, sty)
+            em_w(out, mem, pack4(' ', '=', ' ', 0), 3)
+            em_w(out, mem, pack4('c', 'a', 's', 't'), 4)
+            em_sp(out, mem)
+            em_ty(out, mem, sty)
+            em_sp(out, mem)
+            m_set(mem, 20, ak)
+            m_set(mem, 21, av)
+            em_opnd(src, out, mem)
+            em_nl(out, mem)
+            m_set(mem, 9, dst)
+            m_set(mem, 10, sty)
+            m_set(mem, 11, 0)
+            m_set(mem, 12, 0)
+            ret
+        }
+        // Function call: `name(args...)`
+        if peek_kind(mem, 1) == 10 {
+            parse_call(src, out, mem, off, len)
+            ret
+        }
+        // Local variable / parameter (optionally indexed `s[idx]`)
+        bump(mem)
+        let sidx = sym_find(src, mem, off, len)
+        if sidx == 0 {
+            m_set(mem, 2, 3)
+            m_set(mem, 9, 0)
+            m_set(mem, 10, 6)
+            m_set(mem, 11, 1)
+            m_set(mem, 12, 0)
+            ret
+        }
+        let base = 1024 + (sidx - 1) * 4
+        let reg = m_get(mem, base + 2)
+        let packed_ty = m_get(mem, base + 3)
+        let ty = packed_ty & 255
+        let is_mut = packed_ty >> 8
+        if cur_kind(mem) == 14 {
+            // slice[idx] -> ld
+            bump(mem)
+            parse_expr(src, out, mem)
+            let ik = m_get(mem, 11)
+            let iv = m_get(mem, 9)
+            if cur_kind(mem) == 15 {
+                bump(mem)
+            }
+            var elem_ty: usize = 1
+            if ty >= 40 {
+                elem_ty = ty - 40
+            } else if ty >= 20 {
+                elem_ty = ty - 20
+            }
+            let dst = fresh_reg(mem)
+            em_indent(out, mem)
+            em_reg(out, mem, dst)
+            em1(out, mem, ':')
+            em_ty(out, mem, elem_ty)
+            em_w(out, mem, pack4(' ', '=', ' ', 0), 3)
+            em_w(out, mem, pack4('l', 'd', ' ', 0), 3)
+            em_reg(out, mem, reg)
+            em_sp(out, mem)
+            m_set(mem, 20, ik)
+            m_set(mem, 21, iv)
+            em_opnd(src, out, mem)
+            em_nl(out, mem)
+            m_set(mem, 9, dst)
+            m_set(mem, 10, elem_ty)
+            m_set(mem, 11, 0)
+            m_set(mem, 12, 0)
+            ret
+        }
+        m_set(mem, 9, reg)
+        m_set(mem, 10, ty)
+        m_set(mem, 11, 0)
+        m_set(mem, 12, is_mut)
+        ret
+    }
+    m_set(mem, 2, 2)
+    bump(mem)
+}
+
+fn parse_reduce(src: ro<u8>, out: mut<u8>, mem: mut<usize>, kw: usize) {
+    // kw: 11=sum, 16=rmax, 17=rmin, 18=rxor
+    bump(mem)
+    if cur_kind(mem) == 10 {
+        bump(mem)
+    }
+    let iv_off = cur_off(mem)
+    let iv_len = cur_len(mem)
+    bump(mem)
+    // skip `in`
+    if cur_kind(mem) == 2 {
+        bump(mem)
+    }
+    parse_expr(src, out, mem)
+    if cur_kind(mem) == 24 {
+        bump(mem)
+    }
+    parse_expr(src, out, mem)
+    let hi_k = m_get(mem, 11)
+    let hi_v = m_get(mem, 9)
+    if cur_kind(mem) == 23 {
+        bump(mem)
+    }
+    var red_ty: usize = m_get(mem, 22)
+    if red_ty == 0 {
+        red_ty = m_get(mem, 8)
+    }
+    if red_ty == 0 {
+        red_ty = 7
+    }
+    let dst = fresh_reg(mem)
+    let iv_r = fresh_reg(mem)
+    em_indent(out, mem)
+    em_reg(out, mem, dst)
+    em1(out, mem, ':')
+    em_ty(out, mem, red_ty)
+    em_w(out, mem, pack4(' ', '=', ' ', 0), 3)
+    em_w(out, mem, pack4('r', 'e', 'd', 'u'), 4)
+    em_w(out, mem, pack4('c', 'e', '_', 0), 3)
+    if kw == 11 {
+        em_w(out, mem, pack4('a', 'd', 'd', ' '), 4)
+    } else if kw == 16 {
+        em_w(out, mem, pack4('m', 'a', 'x', ' '), 4)
+    } else if kw == 17 {
+        em_w(out, mem, pack4('m', 'i', 'n', ' '), 4)
+    } else {
+        em_w(out, mem, pack4('x', 'o', 'r', ' '), 4)
+    }
+    if red_ty == 7 || red_ty == 8 {
+        em_w(out, mem, pack4('0', '.', '0', 0), 3)
+    } else {
+        em1(out, mem, '0')
+    }
+    em_sp(out, mem)
+    m_set(mem, 20, hi_k)
+    m_set(mem, 21, hi_v)
+    em_opnd(src, out, mem)
+    em_sp(out, mem)
+    em_reg(out, mem, iv_r)
+    em_nl(out, mem)
+
+    let saved_syms = m_get(mem, 7)
+    sym_push(mem, iv_off, iv_len, iv_r | (6 << 16))
+    m_set(mem, 13, m_get(mem, 13) + 1)
+    parse_expr(src, out, mem)
+    let yr = materialize_if_needed(src, out, mem, red_ty)
+    em_indent(out, mem)
+    em_w(out, mem, pack4('y', 'i', 'e', 'l'), 4)
+    em_w(out, mem, pack4('d', ' ', 0, 0), 2)
+    em_reg(out, mem, yr)
+    em_nl(out, mem)
+    m_set(mem, 13, m_get(mem, 13) - 1)
+    m_set(mem, 7, saved_syms)
+
+    if cur_kind(mem) == 11 {
+        bump(mem)
+    }
+    m_set(mem, 9, dst)
+    m_set(mem, 10, red_ty)
+    m_set(mem, 11, 0)
+    m_set(mem, 12, 0)
+}
+
+fn parse_call(src: ro<u8>, out: mut<u8>, mem: mut<usize>, off: usize, len: usize) {
+    // Save call stack frame in mem[64..96] -> actually support nested calls using a local stack cursor mem[28]!
+    let sp0 = m_get(mem, 28)
+    bump(mem)
+    bump(mem)
+    var nargs: usize = 0
+    while cur_kind(mem) != 11 && cur_kind(mem) != 0 {
+        parse_expr(src, out, mem)
+        let ak = m_get(mem, 11)
+        let av = m_get(mem, 9)
+        let slot = 3200 + (sp0 + nargs) * 2
+        m_set(mem, slot, ak)
+        m_set(mem, slot + 1, av)
+        nargs += 1
+        m_set(mem, 28, sp0 + nargs)
+        if cur_kind(mem) == 16 {
+            bump(mem)
+        } else {
+            break
+        }
+    }
+    if cur_kind(mem) == 11 {
+        bump(mem)
+    }
+    var ret_ty: usize = fn_lookup_ret(src, mem, off, len)
+    if ret_ty == 999 {
+        ret_ty = 0
+    }
+    em_indent(out, mem)
+    var dst: usize = 0
+    if ret_ty != 0 {
+        dst = fresh_reg(mem)
+        em_reg(out, mem, dst)
+        em1(out, mem, ':')
+        em_ty(out, mem, ret_ty)
+        em_w(out, mem, pack4(' ', '=', ' ', 0), 3)
+    }
+    em_w(out, mem, pack4('c', 'a', 'l', 'l'), 4)
+    em_sp(out, mem)
+    m_set(mem, 14, off)
+    m_set(mem, 15, len)
+    em_span(src, out, mem)
+    var i: usize = 0
+    while i < nargs {
+        em_sp(out, mem)
+        let slot = 3200 + (sp0 + i) * 2
+        m_set(mem, 20, m_get(mem, slot))
+        m_set(mem, 21, m_get(mem, slot + 1))
+        em_opnd(src, out, mem)
+        i += 1
+    }
+    em_nl(out, mem)
+    m_set(mem, 28, sp0)
+    m_set(mem, 9, dst)
+    m_set(mem, 10, ret_ty)
+    m_set(mem, 11, 0)
+    m_set(mem, 12, 0)
+}
+
+fn parse_unary(src: ro<u8>, out: mut<u8>, mem: mut<usize>) {
+    let k = cur_kind(mem)
+    if k == 20 {
+        // #slice -> len
+        bump(mem)
+        parse_unary(src, out, mem)
+        let sreg = m_get(mem, 9)
+        let dst = fresh_reg(mem)
+        em_indent(out, mem)
+        em_reg(out, mem, dst)
+        em1(out, mem, ':')
+        em_ty(out, mem, 6)
+        em_w(out, mem, pack4(' ', '=', ' ', 0), 3)
+        em_w(out, mem, pack4('l', 'e', 'n', ' '), 4)
+        em_reg(out, mem, sreg)
+        em_nl(out, mem)
+        m_set(mem, 9, dst)
+        m_set(mem, 10, 6)
+        m_set(mem, 11, 0)
+        m_set(mem, 12, 0)
+        ret
+    }
+    if k == 31 {
+        // unary `-`
+        bump(mem)
+        parse_unary(src, out, mem)
+        if m_get(mem, 11) == 1 {
+            // negative int literal
+            m_set(mem, 11, 4)
+            m_set(mem, 10, 5)
+            ret
+        }
+        let ak = m_get(mem, 11)
+        let av = m_get(mem, 9)
+        var ty: usize = m_get(mem, 10)
+        if ty == 0 {
+            ty = 5
+        }
+        let dst = fresh_reg(mem)
+        em_indent(out, mem)
+        em_reg(out, mem, dst)
+        em1(out, mem, ':')
+        em_ty(out, mem, ty)
+        em_w(out, mem, pack4(' ', '=', ' ', 0), 3)
+        em_w(out, mem, pack4('n', 'e', 'g', ' '), 4)
+        m_set(mem, 20, ak)
+        m_set(mem, 21, av)
+        em_opnd(src, out, mem)
+        em_nl(out, mem)
+        m_set(mem, 9, dst)
+        m_set(mem, 10, ty)
+        m_set(mem, 11, 0)
+        m_set(mem, 12, 0)
+        ret
+    }
+    if k == 48 {
+        // unary `!`
+        bump(mem)
+        parse_unary(src, out, mem)
+        let ak = m_get(mem, 11)
+        let av = m_get(mem, 9)
+        let dst = fresh_reg(mem)
+        em_indent(out, mem)
+        em_reg(out, mem, dst)
+        em1(out, mem, ':')
+        em_ty(out, mem, 9)
+        em_w(out, mem, pack4(' ', '=', ' ', 0), 3)
+        em_w(out, mem, pack4('n', 'o', 't', ' '), 4)
+        m_set(mem, 20, ak)
+        m_set(mem, 21, av)
+        em_opnd(src, out, mem)
+        em_nl(out, mem)
+        m_set(mem, 9, dst)
+        m_set(mem, 10, 9)
+        m_set(mem, 11, 0)
+        m_set(mem, 12, 0)
+        ret
+    }
+    parse_primary(src, out, mem)
+}
+
+fn parse_mul(src: ro<u8>, out: mut<u8>, mem: mut<usize>) {
+    parse_unary(src, out, mem)
+    while cur_kind(mem) == 32 || cur_kind(mem) == 33 || cur_kind(mem) == 34 || cur_kind(mem) == 25 {
+        let op = cur_kind(mem)
+        bump(mem)
+        let lk = m_get(mem, 11)
+        let lv = m_get(mem, 9)
+        let lt = m_get(mem, 10)
+        parse_unary(src, out, mem)
+        m_set(mem, 24, lk)
+        m_set(mem, 25, lv)
+        m_set(mem, 26, lt)
+        emit_binary_expr(src, out, mem, op)
+    }
+}
+
+fn parse_add(src: ro<u8>, out: mut<u8>, mem: mut<usize>) {
+    parse_mul(src, out, mem)
+    while cur_kind(mem) == 30 || cur_kind(mem) == 31 {
+        let op = cur_kind(mem)
+        bump(mem)
+        let lk = m_get(mem, 11)
+        let lv = m_get(mem, 9)
+        let lt = m_get(mem, 10)
+        parse_mul(src, out, mem)
+        m_set(mem, 24, lk)
+        m_set(mem, 25, lv)
+        m_set(mem, 26, lt)
+        emit_binary_expr(src, out, mem, op)
+    }
+}
+
+fn parse_shift(src: ro<u8>, out: mut<u8>, mem: mut<usize>) {
+    parse_add(src, out, mem)
+    while cur_kind(mem) == 38 || cur_kind(mem) == 39 {
+        let op = cur_kind(mem)
+        bump(mem)
+        let lk = m_get(mem, 11)
+        let lv = m_get(mem, 9)
+        let lt = m_get(mem, 10)
+        parse_add(src, out, mem)
+        m_set(mem, 24, lk)
+        m_set(mem, 25, lv)
+        m_set(mem, 26, lt)
+        emit_binary_expr(src, out, mem, op)
+    }
+}
+
+fn parse_cmp(src: ro<u8>, out: mut<u8>, mem: mut<usize>) {
+    parse_shift(src, out, mem)
+    while cur_kind(mem) >= 40 && cur_kind(mem) <= 45 {
+        let op = cur_kind(mem)
+        bump(mem)
+        let lk = m_get(mem, 11)
+        let lv = m_get(mem, 9)
+        let lt = m_get(mem, 10)
+        parse_shift(src, out, mem)
+        m_set(mem, 24, lk)
+        m_set(mem, 25, lv)
+        m_set(mem, 26, lt)
+        emit_binary_expr(src, out, mem, op)
+    }
+}
+
+fn parse_bitand(src: ro<u8>, out: mut<u8>, mem: mut<usize>) {
+    parse_cmp(src, out, mem)
+    while cur_kind(mem) == 35 {
+        bump(mem)
+        let lk = m_get(mem, 11)
+        let lv = m_get(mem, 9)
+        let lt = m_get(mem, 10)
+        parse_cmp(src, out, mem)
+        m_set(mem, 24, lk)
+        m_set(mem, 25, lv)
+        m_set(mem, 26, lt)
+        emit_binary_expr(src, out, mem, 35)
+    }
+}
+
+fn parse_bitxor(src: ro<u8>, out: mut<u8>, mem: mut<usize>) {
+    parse_bitand(src, out, mem)
+    while cur_kind(mem) == 37 {
+        bump(mem)
+        let lk = m_get(mem, 11)
+        let lv = m_get(mem, 9)
+        let lt = m_get(mem, 10)
+        parse_bitand(src, out, mem)
+        m_set(mem, 24, lk)
+        m_set(mem, 25, lv)
+        m_set(mem, 26, lt)
+        emit_binary_expr(src, out, mem, 37)
+    }
+}
+
+fn parse_bitor(src: ro<u8>, out: mut<u8>, mem: mut<usize>) {
+    parse_bitxor(src, out, mem)
+    while cur_kind(mem) == 36 {
+        bump(mem)
+        let lk = m_get(mem, 11)
+        let lv = m_get(mem, 9)
+        let lt = m_get(mem, 10)
+        parse_bitxor(src, out, mem)
+        m_set(mem, 24, lk)
+        m_set(mem, 25, lv)
+        m_set(mem, 26, lt)
+        emit_binary_expr(src, out, mem, 36)
+    }
+}
+
+fn parse_and(src: ro<u8>, out: mut<u8>, mem: mut<usize>) {
+    parse_bitor(src, out, mem)
+    while cur_kind(mem) == 46 {
+        bump(mem)
+        let lk = m_get(mem, 11)
+        let lv = m_get(mem, 9)
+        let lt = m_get(mem, 10)
+        parse_bitor(src, out, mem)
+        m_set(mem, 24, lk)
+        m_set(mem, 25, lv)
+        m_set(mem, 26, lt)
+        emit_binary_expr(src, out, mem, 46)
+    }
+}
+
+fn parse_expr(src: ro<u8>, out: mut<u8>, mem: mut<usize>) {
+    parse_and(src, out, mem)
+    while cur_kind(mem) == 47 {
+        bump(mem)
+        let lk = m_get(mem, 11)
+        let lv = m_get(mem, 9)
+        let lt = m_get(mem, 10)
+        parse_and(src, out, mem)
+        m_set(mem, 24, lk)
+        m_set(mem, 25, lv)
+        m_set(mem, 26, lt)
+        emit_binary_expr(src, out, mem, 47)
+    }
+}
+
+// ---------- Statement & Block Parser ----------
+
+fn parse_block(src: ro<u8>, out: mut<u8>, mem: mut<usize>) {
+    if cur_kind(mem) == 12 {
+        bump(mem)
+    }
+    let saved_syms = m_get(mem, 7)
+    m_set(mem, 13, m_get(mem, 13) + 1)
+    skip_nl(mem)
+    while cur_kind(mem) != 13 && cur_kind(mem) != 0 && m_get(mem, 2) == 0 {
+        parse_stmt(src, out, mem)
+        skip_nl(mem)
+    }
+    if cur_kind(mem) == 13 {
+        bump(mem)
+    }
+    m_set(mem, 13, m_get(mem, 13) - 1)
+    m_set(mem, 7, saved_syms)
+}
+
+fn parse_if(src: ro<u8>, out: mut<u8>, mem: mut<usize>) {
+    // Parse condition; short-circuit top-level `&&` via nested `if_cond` when no `else` or `||` follows.
+    let save_p = m_get(mem, 4)
+    var p: usize = save_p
+    var n: usize = m_get(mem, 3)
+    var has_and: usize = 0
+    var has_or: usize = 0
+    var pdepth: usize = 0
+    while p < n {
+        let tk = m_get(mem, 4096 + p * 4)
+        if tk == 10 {
+            pdepth += 1
+        } else if tk == 11 && pdepth > 0 {
+            pdepth -= 1
+        } else if tk == 46 && pdepth == 0 {
+            has_and = 1
+        } else if tk == 47 && pdepth == 0 {
+            has_or = 1
+        } else if tk == 12 && pdepth == 0 {
+            break
+        }
+        p += 1
+    }
+    // Skip matching `{ ... }`
+    var bdepth: usize = 0
+    while p < n {
+        let tk = m_get(mem, 4096 + p * 4)
+        if tk == 12 {
+            bdepth += 1
+        } else if tk == 13 {
+            bdepth -= 1
+            if bdepth == 0 {
+                p += 1
+                break
+            }
+        }
+        p += 1
+    }
+    while p < n && m_get(mem, 4096 + p * 4) == 1 {
+        p += 1
+    }
+    var has_else: usize = 0
+    if p < n && m_get(mem, 4096 + p * 4) == 2 {
+        let eoff = m_get(mem, 4096 + p * 4 + 1)
+        let elen = m_get(mem, 4096 + p * 4 + 2)
+        if kw_code(src, eoff, elen) == 14 {
+            has_else = 1
+        }
+    }
+
+    if has_and == 1 && has_or == 0 && has_else == 0 {
+        // Short-circuit `&&` chain: emit nested `if_cond` so Octagon proves bounds!
+        var levels: usize = 0
+        while cur_kind(mem) != 12 && cur_kind(mem) != 0 {
+            parse_bitor(src, out, mem)
+            let cr = materialize_if_needed(src, out, mem, 9)
+            em_indent(out, mem)
+            em_w(out, mem, pack4('i', 'f', '_', 'c'), 4)
+            em_w(out, mem, pack4('o', 'n', 'd', ' '), 4)
+            em_reg(out, mem, cr)
+            em_nl(out, mem)
+            m_set(mem, 13, m_get(mem, 13) + 1)
+            levels += 1
+            if cur_kind(mem) == 46 {
+                bump(mem)
+            } else {
+                break
+            }
+        }
+        // Parse block body without adding an extra indent level
+        if cur_kind(mem) == 12 {
+            bump(mem)
+        }
+        let saved_syms = m_get(mem, 7)
+        skip_nl(mem)
+        while cur_kind(mem) != 13 && cur_kind(mem) != 0 && m_get(mem, 2) == 0 {
+            parse_stmt(src, out, mem)
+            skip_nl(mem)
+        }
+        if cur_kind(mem) == 13 {
+            bump(mem)
+        }
+        m_set(mem, 7, saved_syms)
+        while levels > 0 {
+            m_set(mem, 13, m_get(mem, 13) - 1)
+            em_indent(out, mem)
+            em_w(out, mem, pack4('e', 'n', 'd', 0), 3)
+            em_nl(out, mem)
+            levels -= 1
+        }
+        ret
+    }
+
+    // Standard `if cond { ... } [else ...]`
+    parse_expr(src, out, mem)
+    let cr = materialize_if_needed(src, out, mem, 9)
+    em_indent(out, mem)
+    em_w(out, mem, pack4('i', 'f', '_', 'c'), 4)
+    em_w(out, mem, pack4('o', 'n', 'd', ' '), 4)
+    em_reg(out, mem, cr)
+    em_nl(out, mem)
+    parse_block(src, out, mem)
+    skip_nl(mem)
+    if cur_kind(mem) == 2 && kw_code(src, cur_off(mem), cur_len(mem)) == 14 {
+        bump(mem)
+        em_indent(out, mem)
+        em_w(out, mem, pack4('e', 'l', 's', 'e'), 4)
+        em_w(out, mem, pack4('_', 'b', 'r', 0), 3)
+        em_nl(out, mem)
+        if cur_kind(mem) == 2 && kw_code(src, cur_off(mem), cur_len(mem)) == 2 {
+            bump(mem)
+            m_set(mem, 13, m_get(mem, 13) + 1)
+            parse_if(src, out, mem)
+            m_set(mem, 13, m_get(mem, 13) - 1)
+        } else {
+            parse_block(src, out, mem)
+        }
+    }
+    em_indent(out, mem)
+    em_w(out, mem, pack4('e', 'n', 'd', 0), 3)
+    em_nl(out, mem)
+}
+
+fn emit_while_guard(out: mut<u8>, mem: mut<usize>, cr: usize) {
+    let ncr = fresh_reg(mem)
+    em_indent(out, mem)
+    em_reg(out, mem, ncr)
+    em_w(out, mem, pack4(':', 'b', 'o', 'o'), 4)
+    em_w(out, mem, pack4('l', ' ', '=', ' '), 4)
+    em_w(out, mem, pack4('n', 'o', 't', ' '), 4)
+    em_reg(out, mem, cr)
+    em_nl(out, mem)
+    em_indent(out, mem)
+    em_w(out, mem, pack4('i', 'f', '_', 'c'), 4)
+    em_w(out, mem, pack4('o', 'n', 'd', ' '), 4)
+    em_reg(out, mem, ncr)
+    em_nl(out, mem)
+    m_set(mem, 13, m_get(mem, 13) + 1)
+    em_indent(out, mem)
+    em_w(out, mem, pack4('b', 'r', 'e', 'a'), 4)
+    em_w(out, mem, pack4('k', '_', 'l', 'o'), 4)
+    em_w(out, mem, pack4('o', 'p', 0, 0), 2)
+    em_nl(out, mem)
+    m_set(mem, 13, m_get(mem, 13) - 1)
+    em_indent(out, mem)
+    em_w(out, mem, pack4('e', 'n', 'd', 0), 3)
+    em_nl(out, mem)
+}
+
+fn parse_while(src: ro<u8>, out: mut<u8>, mem: mut<usize>) {
+    // Fast path: `while ident < ident_or_int {` -> direct `while_lt %a %b`
+    if cur_kind(mem) == 2 && peek_kind(mem, 1) == 42 && (peek_kind(mem, 2) == 2 || peek_kind(mem, 2) == 3) && peek_kind(mem, 3) == 12 {
+        let lidx = sym_find(src, mem, cur_off(mem), cur_len(mem))
+        if lidx > 0 {
+            let lreg = m_get(mem, 1024 + (lidx - 1) * 4 + 2)
+            bump(mem)
+            bump(mem)
+            var rk: usize = 1
+            var rv: usize = 0
+            if cur_kind(mem) == 3 {
+                rk = 1
+                rv = cur_val(mem)
+                bump(mem)
+            } else {
+                let ridx = sym_find(src, mem, cur_off(mem), cur_len(mem))
+                if ridx > 0 {
+                    rk = 0
+                    rv = m_get(mem, 1024 + (ridx - 1) * 4 + 2)
+                    bump(mem)
+                }
+            }
+            em_indent(out, mem)
+            em_w(out, mem, pack4('w', 'h', 'i', 'l'), 4)
+            em_w(out, mem, pack4('e', '_', 'l', 't'), 4)
+            em_sp(out, mem)
+            em_reg(out, mem, lreg)
+            em_sp(out, mem)
+            m_set(mem, 20, rk)
+            m_set(mem, 21, rv)
+            em_opnd(src, out, mem)
+            em_nl(out, mem)
+            parse_block(src, out, mem)
+            em_indent(out, mem)
+            em_w(out, mem, pack4('e', 'n', 'd', 0), 3)
+            em_nl(out, mem)
+            ret
+        }
+    }
+
+    // Check if the condition has a top-level `||` before `{`.
+    var wp: usize = m_get(mem, 4)
+    let wn = m_get(mem, 3)
+    var has_or: usize = 0
+    var wpdepth: usize = 0
+    while wp < wn {
+        let tk = m_get(mem, 4096 + wp * 4)
+        if tk == 10 {
+            wpdepth += 1
+        } else if tk == 11 && wpdepth > 0 {
+            wpdepth -= 1
+        } else if tk == 47 && wpdepth == 0 {
+            has_or = 1
+        } else if tk == 12 && wpdepth == 0 {
+            break
+        }
+        wp += 1
+    }
+
+    // General `while cond` -> `while_lt 0 1` + exit guards!
+    em_indent(out, mem)
+    em_w(out, mem, pack4('w', 'h', 'i', 'l'), 4)
+    em_w(out, mem, pack4('e', '_', 'l', 't'), 4)
+    em_w(out, mem, pack4(' ', '0', ' ', '1'), 4)
+    em_nl(out, mem)
+    m_set(mem, 13, m_get(mem, 13) + 1)
+    if has_or == 1 {
+        parse_expr(src, out, mem)
+        let cr = materialize_if_needed(src, out, mem, 9)
+        emit_while_guard(out, mem, cr)
+    } else {
+        while cur_kind(mem) != 12 && cur_kind(mem) != 0 {
+            parse_bitor(src, out, mem)
+            let cr = materialize_if_needed(src, out, mem, 9)
+            emit_while_guard(out, mem, cr)
+            if cur_kind(mem) == 46 {
+                bump(mem)
+            } else {
+                break
+            }
+        }
+    }
+    m_set(mem, 13, m_get(mem, 13) - 1)
+    parse_block(src, out, mem)
+    em_indent(out, mem)
+    em_w(out, mem, pack4('e', 'n', 'd', 0), 3)
+    em_nl(out, mem)
+}
+
+fn parse_for(src: ro<u8>, out: mut<u8>, mem: mut<usize>) {
+    let iv_off = cur_off(mem)
+    let iv_len = cur_len(mem)
+    bump(mem)
+    if cur_kind(mem) == 2 {
+        bump(mem)
+    }
+    parse_expr(src, out, mem)
+    let lo_k = m_get(mem, 11)
+    let lo_v = m_get(mem, 9)
+    if cur_kind(mem) == 24 {
+        bump(mem)
+    }
+    parse_expr(src, out, mem)
+    let hi_k = m_get(mem, 11)
+    let hi_v = m_get(mem, 9)
+    let iv_r = fresh_reg(mem)
+    em_indent(out, mem)
+    em_w(out, mem, pack4('f', 'o', 'r', '_'), 4)
+    em_w(out, mem, pack4('r', 'a', 'n', 'g'), 4)
+    em_w(out, mem, pack4('e', ' ', 0, 0), 2)
+    em_reg(out, mem, iv_r)
+    em_sp(out, mem)
+    m_set(mem, 20, lo_k)
+    m_set(mem, 21, lo_v)
+    em_opnd(src, out, mem)
+    em_sp(out, mem)
+    m_set(mem, 20, hi_k)
+    m_set(mem, 21, hi_v)
+    em_opnd(src, out, mem)
+    em_nl(out, mem)
+    let saved_syms = m_get(mem, 7)
+    sym_push(mem, iv_off, iv_len, iv_r | (6 << 16))
+    parse_block(src, out, mem)
+    m_set(mem, 7, saved_syms)
+    em_indent(out, mem)
+    em_w(out, mem, pack4('e', 'n', 'd', 0), 3)
+    em_nl(out, mem)
+}
+
+fn parse_stmt(src: ro<u8>, out: mut<u8>, mem: mut<usize>) {
+    let k = cur_kind(mem)
+    if k != 2 {
+        m_set(mem, 2, 2)
+        bump(mem)
+        ret
+    }
+    let off = cur_off(mem)
+    let len = cur_len(mem)
+    let kw = kw_code(src, off, len)
+
+    if kw == 6 {
+        // `let name [: Ty] = expr`
+        bump(mem)
+        let noff = cur_off(mem)
+        let nlen = cur_len(mem)
+        bump(mem)
+        var ann_ty: usize = 0
+        if cur_kind(mem) == 17 {
+            bump(mem)
+            ann_ty = parse_type(src, mem)
+        }
+        if cur_kind(mem) == 50 {
+            bump(mem)
+        }
+        m_set(mem, 22, ann_ty)
+        parse_expr(src, out, mem)
+        m_set(mem, 22, 0)
+        // Snapshot if mut var or immediate!
+        let r = materialize_if_needed(src, out, mem, 100 + ann_ty)
+        let rty = m_get(mem, 10)
+        sym_push(mem, noff, nlen, r | (rty << 16))
+        ret
+    }
+    if kw == 7 {
+        // `var name [: Ty] = expr`
+        bump(mem)
+        let noff = cur_off(mem)
+        let nlen = cur_len(mem)
+        bump(mem)
+        var ann_ty: usize = 0
+        if cur_kind(mem) == 17 {
+            bump(mem)
+            ann_ty = parse_type(src, mem)
+        }
+        if cur_kind(mem) == 50 {
+            bump(mem)
+        }
+        m_set(mem, 22, ann_ty)
+        parse_expr(src, out, mem)
+        m_set(mem, 22, 0)
+        let ek = m_get(mem, 11)
+        let ev = m_get(mem, 9)
+        var ty: usize = ann_ty
+        if ty == 0 {
+            ty = m_get(mem, 10)
+        }
+        if ty == 0 {
+            ty = 6
+        }
+        let r = fresh_reg(mem)
+        em_indent(out, mem)
+        em_w(out, mem, pack4('v', 'a', 'r', ' '), 4)
+        em_reg(out, mem, r)
+        em1(out, mem, ':')
+        em_ty(out, mem, ty)
+        em_w(out, mem, pack4(' ', '=', ' ', 0), 3)
+        m_set(mem, 20, ek)
+        m_set(mem, 21, ev)
+        em_opnd(src, out, mem)
+        em_nl(out, mem)
+        sym_push(mem, noff, nlen, r | (ty << 16) | (1 << 24))
+        ret
+    }
+    if kw == 2 {
+        bump(mem)
+        parse_if(src, out, mem)
+        ret
+    }
+    if kw == 19 {
+        bump(mem)
+        parse_while(src, out, mem)
+        ret
+    }
+    if kw == 9 {
+        bump(mem)
+        parse_for(src, out, mem)
+        ret
+    }
+    if kw == 20 {
+        // `guard c1, c2, ...`
+        bump(mem)
+        while cur_kind(mem) != 1 && cur_kind(mem) != 13 && cur_kind(mem) != 0 {
+            parse_expr(src, out, mem)
+            let cr = materialize_if_needed(src, out, mem, 9)
+            em_indent(out, mem)
+            em_w(out, mem, pack4('g', 'u', 'a', 'r'), 4)
+            em_w(out, mem, pack4('d', ' ', 0, 0), 2)
+            em_reg(out, mem, cr)
+            em_nl(out, mem)
+            if cur_kind(mem) == 16 {
+                bump(mem)
+            } else {
+                break
+            }
+        }
+        ret
+    }
+    if kw == 21 {
+        bump(mem)
+        em_indent(out, mem)
+        em_w(out, mem, pack4('b', 'r', 'e', 'a'), 4)
+        em_w(out, mem, pack4('k', '_', 'l', 'o'), 4)
+        em_w(out, mem, pack4('o', 'p', 0, 0), 2)
+        em_nl(out, mem)
+        ret
+    }
+    if kw == 23 {
+        bump(mem)
+        em_indent(out, mem)
+        em_w(out, mem, pack4('c', 'o', 'n', 't'), 4)
+        em_w(out, mem, pack4('i', 'n', 'u', 'e'), 4)
+        em_w(out, mem, pack4('_', 'l', 'o', 'o'), 4)
+        em1(out, mem, 'p')
+        em_nl(out, mem)
+        ret
+    }
+    if kw == 8 {
+        // `ret [expr]`
+        bump(mem)
+        let rty = m_get(mem, 8)
+        if rty == 0 || cur_kind(mem) == 1 || cur_kind(mem) == 13 || cur_kind(mem) == 0 {
+            em_indent(out, mem)
+            em_w(out, mem, pack4('r', 'e', 't', 0), 3)
+            em_nl(out, mem)
+            ret
+        }
+        m_set(mem, 22, rty)
+        parse_expr(src, out, mem)
+        m_set(mem, 22, 0)
+        let ek = m_get(mem, 11)
+        let ev = m_get(mem, 9)
+        em_indent(out, mem)
+        em_w(out, mem, pack4('r', 'e', 't', ' '), 4)
+        m_set(mem, 20, ek)
+        m_set(mem, 21, ev)
+        em_opnd(src, out, mem)
+        em_nl(out, mem)
+        ret
+    }
+    // Call statement `foo(...)`
+    if peek_kind(mem, 1) == 10 {
+        parse_call(src, out, mem, off, len)
+        ret
+    }
+    // Assignment or slice store: `ident[idx] = expr` or `ident op= expr`
+    let sidx = sym_find(src, mem, off, len)
+    if sidx == 0 {
+        m_set(mem, 2, 3)
+        bump(mem)
+        ret
+    }
+    let sbase = 1024 + (sidx - 1) * 4
+    let reg = m_get(mem, sbase + 2)
+    let ty = m_get(mem, sbase + 3) & 255
+    bump(mem)
+    if cur_kind(mem) == 14 {
+        // `slice[idx] = val`
+        bump(mem)
+        parse_expr(src, out, mem)
+        let ik = m_get(mem, 11)
+        let iv = m_get(mem, 9)
+        if cur_kind(mem) == 15 {
+            bump(mem)
+        }
+        if cur_kind(mem) == 50 {
+            bump(mem)
+        }
+        var ety: usize = 1
+        if ty >= 40 {
+            ety = ty - 40
+        }
+        m_set(mem, 22, ety)
+        parse_expr(src, out, mem)
+        m_set(mem, 22, 0)
+        let vk = m_get(mem, 11)
+        let vv = m_get(mem, 9)
+        em_indent(out, mem)
+        em_w(out, mem, pack4('s', 't', ' ', 0), 3)
+        em_reg(out, mem, reg)
+        em_sp(out, mem)
+        m_set(mem, 20, ik)
+        m_set(mem, 21, iv)
+        em_opnd(src, out, mem)
+        em_sp(out, mem)
+        m_set(mem, 20, vk)
+        m_set(mem, 21, vv)
+        em_opnd(src, out, mem)
+        em_nl(out, mem)
+        ret
+    }
+    let aop = cur_kind(mem)
+    bump(mem)
+    m_set(mem, 22, ty)
+    parse_expr(src, out, mem)
+    m_set(mem, 22, 0)
+    let rk = m_get(mem, 11)
+    let rv = m_get(mem, 9)
+    if aop == 50 {
+        // `set %reg = val`
+        em_indent(out, mem)
+        em_w(out, mem, pack4('s', 'e', 't', ' '), 4)
+        em_reg(out, mem, reg)
+        em_w(out, mem, pack4(' ', '=', ' ', 0), 3)
+        m_set(mem, 20, rk)
+        m_set(mem, 21, rv)
+        em_opnd(src, out, mem)
+        em_nl(out, mem)
+        ret
+    }
+    // Compound assignment (`+=`..`>>=` map 51..=60 -> 30..=39)
+    var bop: usize = 30
+    if aop >= 51 && aop <= 60 {
+        bop = aop - 21
+    }
+    let tmp = fresh_reg(mem)
+    em_indent(out, mem)
+    em_reg(out, mem, tmp)
+    em1(out, mem, ':')
+    em_ty(out, mem, ty)
+    em_w(out, mem, pack4(' ', '=', ' ', 0), 3)
+    em_binop_name(out, mem, bop)
+    em_sp(out, mem)
+    em_reg(out, mem, reg)
+    em_sp(out, mem)
+    m_set(mem, 20, rk)
+    m_set(mem, 21, rv)
+    em_opnd(src, out, mem)
+    em_nl(out, mem)
+    em_indent(out, mem)
+    em_w(out, mem, pack4('s', 'e', 't', ' '), 4)
+    em_reg(out, mem, reg)
+    em_w(out, mem, pack4(' ', '=', ' ', 0), 3)
+    em_reg(out, mem, tmp)
+    em_nl(out, mem)
+}
+
+// ---------- Function & Module Driver ----------
+
+fn parse_fn_def(src: ro<u8>, out: mut<u8>, mem: mut<usize>, is_pub: usize) {
+    // Emit canonical `fn <name> %0:T0 ... -> RetTy` (all fns are exported as `noesis_<name>`).
+    let name_off = cur_off(mem)
+    let name_len = cur_len(mem)
+    bump(mem)
+    m_set(mem, 5, 0)
+    m_set(mem, 7, 0)
+    m_set(mem, 13, 0)
+    m_set(mem, 28, 0)
+    let _unused_pub = is_pub
+
+    em_w(out, mem, pack4('f', 'n', ' ', 0), 3)
+    m_set(mem, 14, name_off)
+    m_set(mem, 15, name_len)
+    em_span(src, out, mem)
+
+    if cur_kind(mem) == 10 {
+        bump(mem)
+    }
+    while cur_kind(mem) != 11 && cur_kind(mem) != 0 {
+        let poff = cur_off(mem)
+        let plen = cur_len(mem)
+        bump(mem)
+        if cur_kind(mem) == 17 {
+            bump(mem)
+        }
+        let pty = parse_type(src, mem)
+        let preg = fresh_reg(mem)
+        sym_push(mem, poff, plen, preg | (pty << 16))
+        em_sp(out, mem)
+        em_reg(out, mem, preg)
+        em1(out, mem, ':')
+        em_ty(out, mem, pty)
+        if cur_kind(mem) == 16 {
+            bump(mem)
+        } else {
+            break
+        }
+    }
+    if cur_kind(mem) == 11 {
+        bump(mem)
+    }
+    var ret_ty: usize = 0
+    if cur_kind(mem) == 22 {
+        bump(mem)
+        ret_ty = parse_type(src, mem)
+    }
+    m_set(mem, 8, ret_ty)
+    em_w(out, mem, pack4(' ', '-', '>', ' '), 4)
+    em_ty(out, mem, ret_ty)
+    em_nl(out, mem)
+
+    parse_block(src, out, mem)
+    em_w(out, mem, pack4('e', 'n', 'd', 0), 3)
+    em_nl(out, mem)
+}
+
+fn n3_lower_compile(src: ro<u8>, out: mut<u8>, ar: arena) -> i64 {
+    let mem = arena_alloc<usize>(ar, 200000)
+    for i in 0..64 {
+        m_set(mem, i, 0)
+    }
+    tokenize_all(src, mem)
+    if m_get(mem, 1) != 0 {
+        ret -4
+    }
+    scan_fn_sigs(src, mem)
+    let err1 = m_get(mem, 2)
+    if err1 != 0 {
+        ret -i64(err1)
+    }
+
+    // Emit `!N2\n` header
+    em_w(out, mem, pack4('!', 'N', '2', '\n'), 4)
+
+    // Pass 2: skip `!N3` header and lower every function
+    m_set(mem, 4, 0)
+    skip_nl(mem)
+    bump(mem)
+    bump(mem)
+    skip_nl(mem)
+
+    while cur_kind(mem) != 0 && m_get(mem, 2) == 0 && m_get(mem, 1) == 0 {
+        var is_pub: usize = 0
+        if cur_kind(mem) == 2 && kw_code(src, cur_off(mem), cur_len(mem)) == 5 {
+            is_pub = 1
+            bump(mem)
+        }
+        if cur_kind(mem) == 2 && kw_code(src, cur_off(mem), cur_len(mem)) == 1 {
+            bump(mem)
+            parse_fn_def(src, out, mem, is_pub)
+            skip_nl(mem)
+            continue
+        }
+        m_set(mem, 2, 2)
+        break
+    }
+
+    if m_get(mem, 1) != 0 {
+        ret -4
+    }
+    let err2 = m_get(mem, 2)
+    if err2 != 0 {
+        ret -i64(err2)
+    }
+    ret i64(m_get(mem, 0))
+}
