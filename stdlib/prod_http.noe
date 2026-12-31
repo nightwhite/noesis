@@ -1,0 +1,57 @@
+!N3
+// ============================================================================
+// stdlib/prod_http.noe — Pure !N3 Zero-Unsafe Production Network Kernels
+// ============================================================================
+// 1. `ws_unmask_payload`: RFC 6455 Section 5.3 4-byte XOR payload unmasking
+// 2. `http_find_header_end`: HTTP/1.1 `\r\n\r\n` header boundary scanner
+//
+// Formally proven memory- and bounds-safe by the Noesis Octagon verifier with
+// zero `unsafe` blocks and zero runtime bounds checks.
+
+fn ws_unmask_payload(payload: mut<u8>, mask: ro<u8>) -> usize {
+    if #mask < 4 {
+        ret 0
+    }
+    let m0 = mask[0]
+    let m1 = mask[1]
+    let m2 = mask[2]
+    let m3 = mask[3]
+    let n = #payload
+    var i: usize = 0
+    while i + 4 <= n {
+        payload[i] = payload[i] ^ m0
+        payload[i + 1] = payload[i + 1] ^ m1
+        payload[i + 2] = payload[i + 2] ^ m2
+        payload[i + 3] = payload[i + 3] ^ m3
+        i += 4
+    }
+    while i < n {
+        let lane = i & 3
+        if lane == 0 {
+            payload[i] = payload[i] ^ m0
+        } else if lane == 1 {
+            payload[i] = payload[i] ^ m1
+        } else if lane == 2 {
+            payload[i] = payload[i] ^ m2
+        } else {
+            payload[i] = payload[i] ^ m3
+        }
+        i += 1
+    }
+    ret n
+}
+
+fn http_find_header_end(buf: ro<u8>) -> i64 {
+    let n = #buf
+    if n < 4 {
+        ret -1
+    }
+    var i: usize = 0
+    while i + 3 < n {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            ret i64(i + 4)
+        }
+        i += 1
+    }
+    ret -1
+}
