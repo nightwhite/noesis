@@ -192,7 +192,11 @@ fn bind_target_parsing_and_display() {
     assert_eq!(BindTarget::parse("wheel"), Some(BindTarget::Python));
     assert_eq!(BindTarget::parse("node"), Some(BindTarget::Node));
     assert_eq!(BindTarget::parse("n-api"), Some(BindTarget::Node));
-    assert_eq!(BindTarget::parse("ts"), Some(BindTarget::Node));
+    assert_eq!(BindTarget::parse("ts"), Some(BindTarget::TypeScript));
+    assert_eq!(
+        BindTarget::parse("typescript"),
+        Some(BindTarget::TypeScript)
+    );
     assert_eq!(BindTarget::parse("c"), Some(BindTarget::C));
     assert_eq!(BindTarget::parse("c++"), Some(BindTarget::C));
     assert_eq!(BindTarget::parse("wasm"), Some(BindTarget::Wasm));
@@ -200,7 +204,7 @@ fn bind_target_parsing_and_display() {
     assert_eq!(BindTarget::parse("fortran"), None);
 
     let names: Vec<&str> = BindTarget::ALL.iter().map(|t| t.name()).collect();
-    assert_eq!(names, vec!["rust", "python", "node", "c", "wasm"]);
+    assert_eq!(names, vec!["rust", "python", "node", "c", "wasm", "ts"]);
     for t in BindTarget::ALL {
         assert_eq!(t.to_string(), t.name());
     }

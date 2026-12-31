@@ -2016,6 +2016,13 @@ fn t25_polyglot_bind_all_five_targets_and_constrained_decoding_mask_conformance(
                 let mjs = fs::read_to_string(dir.join("index.mjs")).unwrap();
                 assert!(mjs.contains("WebAssembly"));
             }
+            BindTarget::TypeScript => {
+                let dts = fs::read_to_string(dir.join("index.d.ts")).unwrap();
+                assert!(dts.contains("NoesisResult"));
+                assert!(dts.contains("ParticleSoA"));
+                let schema = fs::read_to_string(dir.join("schema.json")).unwrap();
+                assert!(schema.contains("https://json-schema.org/draft/2020-12/schema"));
+            }
         }
         let _ = fs::remove_dir_all(&dir);
     }
