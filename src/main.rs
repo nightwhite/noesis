@@ -2475,7 +2475,7 @@ fn cmd_matrix(args: &[String]) -> Result<(), CliError> {
 fn cmd_web(args: &[String]) -> Result<(), String> {
     use noesis::web::{
         bench_web_project, build_web_project, init_web_project, WebBuildOptions, WebDevServer,
-        WebServer,
+        WebServer, WebServerOptions,
     };
     use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -2485,7 +2485,7 @@ fn cmd_web(args: &[String]) -> Result<(), String> {
              noesis web init  [dir]\n  \
              noesis web build [dir] [--out dist] [--no-minify] [--no-gzip] [--native-so] [--json]\n  \
              noesis web dev   [dir] [--host 127.0.0.1] [--port 3000]\n  \
-             noesis web serve [dir] [--dist dist] [--host 127.0.0.1] [--port 8080]\n  \
+             noesis web serve [dir] [--dist dist] [--data-dir data] [--cors *] [--rate-limit rps] [--host 127.0.0.1] [--port 8080]\n  \
              noesis web bench [dir] [--requests 2000] [--json]"
         );
         return Ok(());
@@ -2654,6 +2654,9 @@ fn cmd_web(args: &[String]) -> Result<(), String> {
         "serve" => {
             let mut project_dir = PathBuf::from(".");
             let mut dist_dir: Option<PathBuf> = None;
+            let mut data_dir: Option<PathBuf> = None;
+            let mut cors_allow_origin: Option<String> = None;
+            let mut rate_limit_rps: Option<u32> = None;
             let mut host = Ipv4Addr::LOCALHOST;
             let mut port: u16 = 8080;
             let mut pos_seen = false;
@@ -2666,6 +2669,30 @@ fn cmd_web(args: &[String]) -> Result<(), String> {
                             return Err("--dist requires a directory path".to_string());
                         }
                         dist_dir = Some(PathBuf::from(&args[i]));
+                    }
+                    "--data-dir" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("--data-dir requires a directory path".to_string());
+                        }
+                        data_dir = Some(PathBuf::from(&args[i]));
+                    }
+                    "--cors" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("--cors requires an origin (e.g. `*`)".to_string());
+                        }
+                        cors_allow_origin = Some(args[i].clone());
+                    }
+                    "--rate-limit" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("--rate-limit requires a requests/sec integer".to_string());
+                        }
+                        let rps = args[i]
+                            .parse::<u32>()
+                            .map_err(|e| format!("invalid --rate-limit `{}`: {e}", args[i]))?;
+                        rate_limit_rps = Some(rps);
                     }
                     "--host" => {
                         i += 1;
@@ -2699,14 +2726,24 @@ fn cmd_web(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             let dist_dir = dist_dir.unwrap_or_else(|| project_dir.join("dist"));
-            let server =
-                WebServer::from_project(&project_dir, &dist_dir, SocketAddrV4::new(host, port))?;
+            let opts = WebServerOptions {
+                data_dir,
+                cors_allow_origin,
+                rate_limit_rps,
+                ..WebServerOptions::default()
+            };
+            let server = WebServer::from_project_with_options(
+                &project_dir,
+                &dist_dir,
+                SocketAddrV4::new(host, port),
+                opts,
+            )?;
             let addr = server.local_addr();
             let routes_loaded = server.routes_loaded;
             let assets_loaded = server.assets_loaded;
             let _handle = server.start().map_err(|e| e.to_string())?;
             println!(
-                "noesis web serve listening on http://{addr} ({routes_loaded} !N3 routes, {assets_loaded} static assets)"
+                "noesis web serve listening on http://{addr} ({routes_loaded} !N3 routes, {assets_loaded} static assets, persistent NoesisKV /api/kv enabled)"
             );
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(3600));
@@ -2746,7 +2783,7 @@ fn cmd_web(args: &[String]) -> Result<(), String> {
             let r = bench_web_project(&project_dir, requests)?;
             if emit_json {
                 println!(
-                    "{{\"cold_build_us\":{},\"frontend_build_us\":{},\"routes_compile_us\":{},\"js_raw_bytes\":{},\"js_gzip_bytes\":{},\"requests\":{},\"n3_api_qps\":{:.1},\"n3_api_p50_us\":{},\"n3_api_p99_us\":{},\"static_gzip_qps\":{:.1},\"static_gzip_p50_us\":{},\"static_gzip_p99_us\":{}}}",
+                    "{{\"cold_build_us\":{},\"frontend_build_us\":{},\"routes_compile_us\":{},\"js_raw_bytes\":{},\"js_gzip_bytes\":{},\"requests\":{},\"n3_api_qps\":{:.1},\"n3_api_p50_us\":{},\"n3_api_p99_us\":{},\"static_gzip_qps\":{:.1},\"static_gzip_p50_us\":{},\"static_gzip_p99_us\":{},\"kv_get_qps\":{:.1},\"kv_get_p50_us\":{},\"kv_get_p99_us\":{}}}",
                     r.cold_build_us,
                     r.frontend_build_us,
                     r.routes_compile_us,
@@ -2759,6 +2796,9 @@ fn cmd_web(args: &[String]) -> Result<(), String> {
                     r.static_gzip_qps,
                     r.static_gzip_p50_us,
                     r.static_gzip_p99_us,
+                    r.kv_get_qps,
+                    r.kv_get_p50_us,
+                    r.kv_get_p99_us,
                 );
             } else {
                 println!(
@@ -2783,6 +2823,10 @@ fn cmd_web(args: &[String]) -> Result<(), String> {
                 println!(
                     "  Gzip Static Asset     : {:.0} req/s (p50 {} us, p99 {} us)",
                     r.static_gzip_qps, r.static_gzip_p50_us, r.static_gzip_p99_us
+                );
+                println!(
+                    "  Persistent NoesisKV   : {:.0} req/s (p50 {} us, p99 {} us)",
+                    r.kv_get_qps, r.kv_get_p50_us, r.kv_get_p99_us
                 );
             }
             Ok(())
