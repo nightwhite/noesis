@@ -1,14 +1,17 @@
-//! Zero-Linker ELF64 Shared Library (`ET_DYN`) Direct Binary Emitter.
+//! Zero-Linker ELF64 Shared Library (`ET_DYN`) & Standalone Static Executable (`ET_EXEC`)
+//! Direct Binary Emitter.
 //!
-//! Emits complete, spec-compliant ELF64 `.so` binaries for `EM_AARCH64 (183)` and
-//! `EM_X86_64 (62)` with `PT_LOAD`, `PT_DYNAMIC`, `.text`, `.rodata`, `.dynsym`,
-//! `.dynstr`, `.hash`, `.dynamic`, `.shstrtab`, and a full Section Header Table
-//! (passes `readelf -a`, `file(1)`, and `noesis::release_matrix::inspect::inspect_object`).
+//! Emits complete, spec-compliant ELF64 `.so` shared libraries and zero-libc standalone
+//! static `ET_EXEC` executables for `EM_AARCH64 (183)` and `EM_X86_64 (62)` with full
+//! Program Headers and Section Header Tables (passes `readelf -h -l -S`, `file(1)`, and
+//! `noesis::release_matrix::inspect::inspect_object`).
 
 use crate::native_multi::aarch64::CompiledSymbol;
 
 pub const EM_X86_64: u16 = 62;
 pub const EM_AARCH64: u16 = 183;
+pub const ELF64_EXEC_VADDR: usize = 0x40_0000;
+const START_STUB_LEN: usize = 16;
 
 /// Metadata about where `.text` was placed inside the emitted ELF64 binary.
 #[derive(Debug, Clone)]
@@ -322,6 +325,292 @@ pub fn emit_elf64_shared_lib(
     }
 }
 
+/// Emits a standalone, zero-libc, static Linux ELF64 `ET_EXEC` executable with a
+/// 16-byte `_start` raw-syscall trampoline calling `main` and terminating via
+/// `SYS_exit_group` (x86_64: `231`, AArch64: `94`).
+pub fn emit_elf64_executable(
+    e_machine: u16,
+    code: &[u8],
+    rodata: &[u8],
+    symbols: &[CompiledSymbol],
+) -> Result<EmittedBinary, String> {
+    let main_sym = symbols.iter().find(|s| s.name == "main").ok_or_else(|| {
+        "cannot emit standalone Linux ELF64 executable: no `main` function defined in module"
+            .to_string()
+    })?;
+
+    // 1. Build 16-byte `_start` raw Linux syscall trampoline at offset 0 of `.text`.
+    //    Prepending exactly 16 bytes keeps every function in `code` 16-byte aligned and
+    //    preserves all internal PC-relative call/branch displacements unchanged.
+    let mut start_stub = [0u8; START_STUB_LEN];
+    let main_text_off = START_STUB_LEN
+        .checked_add(main_sym.offset)
+        .ok_or_else(|| "overflow computing `main` offset in `.text`".to_string())?;
+
+    match e_machine {
+        EM_X86_64 => {
+            // On Linux x86_64 entry, `%rsp` is 16-byte aligned; `call rel32` pushes the
+            // 8-byte return address so `main` enters with `%rsp % 16 == 8` (System V ABI).
+            //   0x00: e8 <disp32>          call main
+            //   0x05: 48 89 c7             mov rdi, rax
+            //   0x08: b8 e7 00 00 00       mov eax, 231 (SYS_exit_group)
+            //   0x0d: 0f 05                syscall
+            //   0x0f: 90                   nop (pad to 16 bytes)
+            let disp64 = i64::try_from(main_text_off)
+                .map_err(|_| "`main` offset exceeds i64 range".to_string())?
+                - 5;
+            let disp32 = i32::try_from(disp64)
+                .map_err(|_| "`main` offset exceeds x86_64 rel32 call range".to_string())?;
+            start_stub[0] = 0xE8;
+            start_stub[1..5].copy_from_slice(&disp32.to_le_bytes());
+            start_stub[5..8].copy_from_slice(&[0x48, 0x89, 0xC7]);
+            start_stub[8..13].copy_from_slice(&[0xB8, 0xE7, 0x00, 0x00, 0x00]);
+            start_stub[13..15].copy_from_slice(&[0x0F, 0x05]);
+            start_stub[15] = 0x90;
+        }
+        EM_AARCH64 => {
+            // On Linux AArch64 entry, `sp` is 16-byte aligned and `main` returns in `x0`,
+            // which is already arg0 (`status`) of `__NR_exit_group (94)`.
+            //   0x00: bl main              (0x9400_0000 | ((delta_bytes / 4) & 0x03ff_ffff))
+            //   0x04: mov x8, #94          (0xd280_0bc8)
+            //   0x08: svc #0               (0xd400_0001)
+            //   0x0c: nop                  (0xd503_201f)
+            if main_text_off % 4 != 0 {
+                return Err(format!(
+                    "AArch64 `main` offset ({main_text_off}) is not 4-byte aligned"
+                ));
+            }
+            let imm26 = main_text_off / 4;
+            if imm26 >= (1usize << 25) {
+                return Err("`main` offset exceeds AArch64 26-bit `bl` range".to_string());
+            }
+            let bl_word = 0x9400_0000u32 | ((imm26 as u32) & 0x03ff_ffff);
+            start_stub[0..4].copy_from_slice(&bl_word.to_le_bytes());
+            start_stub[4..8].copy_from_slice(&0xd280_0bc8u32.to_le_bytes());
+            start_stub[8..12].copy_from_slice(&0xd400_0001u32.to_le_bytes());
+            start_stub[12..16].copy_from_slice(&0xd503_201fu32.to_le_bytes());
+        }
+        other => {
+            return Err(format!(
+                "unsupported ELF64 e_machine ({other}) for standalone executable"
+            ));
+        }
+    }
+
+    let mut text_bytes = Vec::with_capacity(START_STUB_LEN + code.len());
+    text_bytes.extend_from_slice(&start_stub);
+    text_bytes.extend_from_slice(code);
+
+    // 2. Build `.strtab` and symbol entries (`_start` + compiled module functions).
+    let mut strtab = vec![0u8];
+    let mut add_str = |s: &str| -> u32 {
+        let off = strtab.len() as u32;
+        strtab.extend_from_slice(s.as_bytes());
+        strtab.push(0);
+        off
+    };
+    let mut sym_records: Vec<(String, usize, usize, u32)> = Vec::with_capacity(symbols.len() + 1);
+    let start_str_off = add_str("_start");
+    sym_records.push(("_start".to_string(), 0, START_STUB_LEN, start_str_off));
+    for sym in symbols {
+        let str_off = add_str(&sym.name);
+        sym_records.push((
+            sym.name.clone(),
+            START_STUB_LEN + sym.offset,
+            sym.size,
+            str_off,
+        ));
+    }
+
+    // 3. Build `.shstrtab`.
+    let has_rodata = !rodata.is_empty();
+    let mut shstrtab = vec![0u8];
+    let mut add_shstr = |s: &str| -> u32 {
+        let off = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(s.as_bytes());
+        shstrtab.push(0);
+        off
+    };
+    let sh_text = add_shstr(".text");
+    let sh_rodata = if has_rodata { add_shstr(".rodata") } else { 0 };
+    let sh_symtab = add_shstr(".symtab");
+    let sh_strtab = add_shstr(".strtab");
+    let sh_shstrtab = add_shstr(".shstrtab");
+
+    // 4. Layout: single clean `PT_LOAD` (`PF_R | PF_X = 5`) mapped at `ELF64_EXEC_VADDR`.
+    //    0x0000: ELF64 header (64 B)
+    //    0x0040: Program header (1 * 56 B = 56 B)
+    //    0x1000: .text (`_start` 16 B + compiled code)
+    //    [opt]:  .rodata (16-byte aligned)
+    //    non-ALLOC: .symtab, .strtab, .shstrtab, Section Header Table
+    let vaddr = ELF64_EXEC_VADDR;
+    let phoff = 64usize;
+    let phnum = 1u16;
+
+    let text_off = 0x1000usize;
+    let text_size = text_bytes.len();
+    let rodata_off = align_up(text_off + text_size, 16);
+    let load_end = if has_rodata {
+        rodata_off + rodata.len()
+    } else {
+        text_off + text_size
+    };
+
+    let symtab_off = align_up(load_end, 8);
+    let symtab_size = (sym_records.len() + 1) * 24;
+    let strtab_off = symtab_off + symtab_size;
+    let shstrtab_off = strtab_off + strtab.len();
+    let shoff = align_up(shstrtab_off + shstrtab.len(), 8);
+
+    // Section numbering:
+    //   with .rodata:    0=NULL, 1=.text, 2=.rodata, 3=.symtab, 4=.strtab, 5=.shstrtab
+    //   without .rodata: 0=NULL, 1=.text,            2=.symtab, 3=.strtab, 4=.shstrtab
+    let symtab_shndx: u32 = if has_rodata { 3 } else { 2 };
+    let strtab_shndx: u32 = symtab_shndx + 1;
+    let shstrtab_shndx: u16 = (strtab_shndx + 1) as u16;
+    let shnum: u16 = shstrtab_shndx + 1;
+    let total_size = shoff + (shnum as usize) * 64;
+
+    let mut buf = vec![0u8; total_size];
+
+    // Write ELF64 Header (64 bytes)
+    buf[0..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 2; // ELFCLASS64
+    buf[5] = 1; // ELFDATA2LSB
+    buf[6] = 1; // EV_CURRENT
+    buf[7] = 0; // ELFOSABI_NONE
+    put_u16(&mut buf, 16, 2); // ET_EXEC
+    put_u16(&mut buf, 18, e_machine);
+    put_u32(&mut buf, 20, 1); // EV_CURRENT
+    put_u64(&mut buf, 24, (vaddr + text_off) as u64); // e_entry -> `_start`
+    put_u64(&mut buf, 32, phoff as u64); // e_phoff
+    put_u64(&mut buf, 40, shoff as u64); // e_shoff
+    put_u32(&mut buf, 48, 0); // e_flags
+    put_u16(&mut buf, 52, 64); // e_ehsize
+    put_u16(&mut buf, 54, 56); // e_phentsize
+    put_u16(&mut buf, 56, phnum);
+    put_u16(&mut buf, 58, 64); // e_shentsize
+    put_u16(&mut buf, 60, shnum);
+    put_u16(&mut buf, 62, shstrtab_shndx);
+
+    // Program Header 0: single PT_LOAD (PF_R | PF_X = 5)
+    put_u32(&mut buf, phoff, 1); // PT_LOAD
+    put_u32(&mut buf, phoff + 4, 5); // PF_R | PF_X
+    put_u64(&mut buf, phoff + 8, 0); // p_offset
+    put_u64(&mut buf, phoff + 16, vaddr as u64); // p_vaddr
+    put_u64(&mut buf, phoff + 24, vaddr as u64); // p_paddr
+    put_u64(&mut buf, phoff + 32, load_end as u64); // p_filesz
+    put_u64(&mut buf, phoff + 40, load_end as u64); // p_memsz
+    put_u64(&mut buf, phoff + 48, 0x1000); // p_align
+
+    // Copy `.text`, optional `.rodata`, `.symtab`, `.strtab`, `.shstrtab`
+    buf[text_off..text_off + text_size].copy_from_slice(&text_bytes);
+    if has_rodata {
+        buf[rodata_off..rodata_off + rodata.len()].copy_from_slice(rodata);
+    }
+
+    let mut exported_symbols = Vec::with_capacity(sym_records.len());
+    for (i, (name, fn_off, fn_size, str_off)) in sym_records.iter().enumerate() {
+        let entry = symtab_off + (i + 1) * 24;
+        put_u32(&mut buf, entry, *str_off);
+        buf[entry + 4] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
+        buf[entry + 5] = 0; // STV_DEFAULT
+        put_u16(&mut buf, entry + 6, 1); // shndx = 1 (.text)
+        put_u64(&mut buf, entry + 8, (vaddr + text_off + *fn_off) as u64);
+        put_u64(&mut buf, entry + 16, *fn_size as u64);
+        exported_symbols.push((name.clone(), *fn_off));
+    }
+    buf[strtab_off..strtab_off + strtab.len()].copy_from_slice(&strtab);
+    buf[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(&shstrtab);
+
+    // Section Header Table
+    // 0: SHT_NULL (already zeroed)
+    // 1: .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+    write_shdr(
+        &mut buf,
+        shoff + 64,
+        sh_text,
+        1,
+        6,
+        vaddr + text_off,
+        text_off,
+        text_size,
+        0,
+        0,
+        16,
+        0,
+    );
+    if has_rodata {
+        // 2: .rodata (SHT_PROGBITS=1, SHF_ALLOC=2)
+        write_shdr(
+            &mut buf,
+            shoff + 2 * 64,
+            sh_rodata,
+            1,
+            2,
+            vaddr + rodata_off,
+            rodata_off,
+            rodata.len(),
+            0,
+            0,
+            16,
+            0,
+        );
+    }
+    // .symtab (SHT_SYMTAB=2, link=.strtab, info=1, entsize=24)
+    write_shdr(
+        &mut buf,
+        shoff + (symtab_shndx as usize) * 64,
+        sh_symtab,
+        2,
+        0,
+        0,
+        symtab_off,
+        symtab_size,
+        strtab_shndx,
+        1,
+        8,
+        24,
+    );
+    // .strtab (SHT_STRTAB=3)
+    write_shdr(
+        &mut buf,
+        shoff + (strtab_shndx as usize) * 64,
+        sh_strtab,
+        3,
+        0,
+        0,
+        strtab_off,
+        strtab.len(),
+        0,
+        0,
+        1,
+        0,
+    );
+    // .shstrtab (SHT_STRTAB=3)
+    write_shdr(
+        &mut buf,
+        shoff + (shstrtab_shndx as usize) * 64,
+        sh_shstrtab,
+        3,
+        0,
+        0,
+        shstrtab_off,
+        shstrtab.len(),
+        0,
+        0,
+        1,
+        0,
+    );
+
+    Ok(EmittedBinary {
+        bytes: buf,
+        text_file_offset: text_off,
+        text_size,
+        exported_symbols,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_shdr(
     buf: &mut [u8],
@@ -359,4 +648,52 @@ fn put_u32(buf: &mut [u8], off: usize, v: u32) {
 
 fn put_u64(buf: &mut [u8], off: usize, v: u64) {
     buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::release_matrix::inspect::{inspect_object, BinaryFormat, TargetArch};
+
+    #[test]
+    fn emit_elf64_executable_with_rodata_and_error_paths() {
+        // Minimal `main` returning 7 on x86_64: mov eax, 7; ret
+        let code = [0xb8, 0x07, 0x00, 0x00, 0x00, 0xc3];
+        let rodata = b"noesis-rodata-check\0";
+        let syms = vec![CompiledSymbol {
+            name: "main".to_string(),
+            offset: 0,
+            size: code.len(),
+        }];
+
+        let emitted = emit_elf64_executable(EM_X86_64, &code, rodata, &syms)
+            .expect("emit x86_64 executable with rodata");
+        let insp = inspect_object(&emitted.bytes).expect("inspect x86_64 executable with rodata");
+        assert_eq!(insp.format, BinaryFormat::Elf64);
+        assert_eq!(insp.arch, TargetArch::X86_64);
+        assert!(insp.section_names.iter().any(|s| s == ".text"));
+        assert!(insp.section_names.iter().any(|s| s == ".rodata"));
+        assert!(insp.defined_symbols.iter().any(|s| s == "_start"));
+        assert!(insp.defined_symbols.iter().any(|s| s == "main"));
+        assert!(insp.is_no_std_clean);
+
+        // Missing `main` symbol returns clear error
+        let no_main = emit_elf64_executable(
+            EM_X86_64,
+            &code,
+            &[],
+            &[CompiledSymbol {
+                name: "helper".to_string(),
+                offset: 0,
+                size: code.len(),
+            }],
+        )
+        .expect_err("missing main must fail");
+        assert!(no_main.contains("main"));
+
+        // Unsupported e_machine returns clear error
+        let bad_arch = emit_elf64_executable(40, &code, &[], &syms)
+            .expect_err("unsupported e_machine must fail");
+        assert!(bad_arch.contains("unsupported"));
+    }
 }

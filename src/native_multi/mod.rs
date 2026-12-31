@@ -20,7 +20,9 @@ use std::time::Instant;
 
 use crate::jit::lower::compile_nir_to_raw_x86_64;
 use crate::native_multi::aarch64::{compile_n2_aarch64, CompiledSymbol};
-use crate::native_multi::elf64_emit::{emit_elf64_shared_lib, EM_AARCH64, EM_X86_64};
+use crate::native_multi::elf64_emit::{
+    emit_elf64_executable, emit_elf64_shared_lib, EM_AARCH64, EM_X86_64,
+};
 use crate::native_multi::macho_emit::{emit_macho64_dylib, CPU_TYPE_ARM64, CPU_TYPE_X86_64};
 use crate::native_multi::pe_emit::{
     emit_pe32plus, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
@@ -78,7 +80,10 @@ impl NativeTarget {
 
     pub const fn format_label(self, kind: NativeOutputKind) -> &'static str {
         match (self, kind) {
-            (Self::LinuxX64 | Self::LinuxAarch64, _) => "ELF64 .so",
+            (Self::LinuxX64 | Self::LinuxAarch64, NativeOutputKind::SharedLib) => "ELF64 .so",
+            (Self::LinuxX64 | Self::LinuxAarch64, NativeOutputKind::Executable) => {
+                "ELF64 executable"
+            }
             (Self::MacOsArm64 | Self::MacOsX64, _) => "Mach-O 64 .dylib",
             (Self::WindowsX64 | Self::WindowsArm64, NativeOutputKind::SharedLib) => "PE32+ .dll",
             (Self::WindowsX64 | Self::WindowsArm64, NativeOutputKind::Executable) => "PE32+ .exe",
@@ -87,7 +92,8 @@ impl NativeTarget {
 
     pub const fn default_extension(self, kind: NativeOutputKind) -> &'static str {
         match (self, kind) {
-            (Self::LinuxX64 | Self::LinuxAarch64, _) => "so",
+            (Self::LinuxX64 | Self::LinuxAarch64, NativeOutputKind::SharedLib) => "so",
+            (Self::LinuxX64 | Self::LinuxAarch64, NativeOutputKind::Executable) => "",
             (Self::MacOsArm64 | Self::MacOsX64, _) => "dylib",
             (Self::WindowsX64 | Self::WindowsArm64, NativeOutputKind::SharedLib) => "dll",
             (Self::WindowsX64 | Self::WindowsArm64, NativeOutputKind::Executable) => "exe",
@@ -170,13 +176,21 @@ pub fn compile_zero_llvm_target(
     let (emitted, neon_insts) = match target {
         NativeTarget::LinuxAarch64 => {
             let compiled = compile_n2_aarch64(&n2_src)?;
-            let bin = emit_elf64_shared_lib(
-                EM_AARCH64,
-                &compiled.code,
-                &compiled.rodata,
-                &compiled.symbols,
-                "noesis",
-            );
+            let bin = match kind {
+                NativeOutputKind::Executable => emit_elf64_executable(
+                    EM_AARCH64,
+                    &compiled.code,
+                    &compiled.rodata,
+                    &compiled.symbols,
+                )?,
+                NativeOutputKind::SharedLib => emit_elf64_shared_lib(
+                    EM_AARCH64,
+                    &compiled.code,
+                    &compiled.rodata,
+                    &compiled.symbols,
+                    "noesis",
+                ),
+            };
             (bin, compiled.neon_insts)
         }
         NativeTarget::MacOsArm64 => {
@@ -216,13 +230,18 @@ pub fn compile_zero_llvm_target(
                 .map(|(name, offset, size)| CompiledSymbol { name, offset, size })
                 .collect();
             let bin = match target {
-                NativeTarget::LinuxX64 => emit_elf64_shared_lib(
-                    EM_X86_64,
-                    &raw_x64.code,
-                    &raw_x64.rodata,
-                    &syms,
-                    "noesis",
-                ),
+                NativeTarget::LinuxX64 => match kind {
+                    NativeOutputKind::Executable => {
+                        emit_elf64_executable(EM_X86_64, &raw_x64.code, &raw_x64.rodata, &syms)?
+                    }
+                    NativeOutputKind::SharedLib => emit_elf64_shared_lib(
+                        EM_X86_64,
+                        &raw_x64.code,
+                        &raw_x64.rodata,
+                        &syms,
+                        "noesis",
+                    ),
+                },
                 NativeTarget::MacOsX64 => {
                     let install_name = format!("@rpath/{file_name}");
                     emit_macho64_dylib(
@@ -257,6 +276,14 @@ pub fn compile_zero_llvm_target(
     }
     fs::write(out_path, &emitted.bytes)
         .map_err(|e| format!("write `{}`: {e}", out_path.display()))?;
+    #[cfg(unix)]
+    if kind == NativeOutputKind::Executable
+        && matches!(target, NativeTarget::LinuxX64 | NativeTarget::LinuxAarch64)
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(out_path, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod +x `{}`: {e}", out_path.display()))?;
+    }
 
     Ok(NativeBuildReport {
         target,

@@ -406,3 +406,335 @@ fn f32_dot(a: ro<f32>, b: ro<f32>, n: usize) -> f32 {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn zero_llvm_linux_x86_64_standalone_elf64_executable_runs_natively() {
+    use noesis::native_multi::{compile_zero_llvm_target, NativeOutputKind, NativeTarget};
+    use noesis::release_matrix::inspect::{inspect_object, BinaryFormat, TargetArch};
+    use std::fs;
+    use std::process::Command;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "noesis_elf_exec_x64_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Multi-function !N3 program: helper(12) => 12 * 3 + 6 = 42
+    let src_path = tmp.join("app.noe");
+    fs::write(
+        &src_path,
+        r#"!N3
+fn helper(x: i64) -> i64 {
+    ret x * 3 + 6
+}
+
+fn main() -> i64 {
+    ret helper(12)
+}
+"#,
+    )
+    .unwrap();
+
+    let app_path = tmp.join("app");
+    let bin = env!("CARGO_BIN_EXE_noesis");
+    let run = Command::new(bin)
+        .env("PATH", "")
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "--backend",
+            "native",
+            "--crate-type",
+            "bin",
+            "-o",
+            app_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("invoke noesis build --backend native --crate-type bin with empty PATH");
+    assert!(
+        run.status.success(),
+        "x86_64 standalone ELF64 build failed with PATH=\"\":\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let bytes = fs::read(&app_path).expect("read emitted x86_64 executable");
+    println!("x86_64 standalone app size: {} bytes", bytes.len());
+    assert!(
+        bytes.len() < 8192,
+        "expected ultra-tiny zero-libc binary < 8192 B, got {} B",
+        bytes.len()
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&app_path).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o111,
+            0o111,
+            "expected executable permission bits (0o755), got {mode:#o}"
+        );
+    }
+
+    let insp = inspect_object(&bytes).expect("inspect x86_64 ELF64 executable");
+    assert_eq!(insp.format, BinaryFormat::Elf64);
+    assert_eq!(insp.arch, TargetArch::X86_64);
+    assert!(insp.is_no_std_clean, "expected zero-libc clean ELF64");
+
+    let file_out = Command::new("/usr/bin/file")
+        .args(["-b", app_path.to_str().unwrap()])
+        .output()
+        .expect("run /usr/bin/file");
+    assert!(file_out.status.success());
+    let file_desc = String::from_utf8_lossy(&file_out.stdout).trim().to_string();
+    assert!(
+        file_desc.contains("ELF 64-bit LSB executable")
+            && file_desc.contains("x86-64")
+            && file_desc.contains("statically linked"),
+        "unexpected /usr/bin/file output for x86_64 executable: {file_desc}"
+    );
+
+    let readelf_out = Command::new("/usr/bin/readelf")
+        .args(["-h", "-l", "-S", app_path.to_str().unwrap()])
+        .output()
+        .expect("run /usr/bin/readelf");
+    assert!(
+        readelf_out.status.success(),
+        "readelf failed: {}",
+        String::from_utf8_lossy(&readelf_out.stderr)
+    );
+    let readelf_stderr = String::from_utf8_lossy(&readelf_out.stderr);
+    assert!(
+        readelf_stderr.trim().is_empty(),
+        "readelf emitted warnings on x86_64 executable: {readelf_stderr}"
+    );
+    let readelf_txt = String::from_utf8_lossy(&readelf_out.stdout);
+    assert!(readelf_txt.contains("EXEC"), "{readelf_txt}");
+    assert!(readelf_txt.contains("LOAD"), "{readelf_txt}");
+    assert!(readelf_txt.contains(".text"), "{readelf_txt}");
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let status = Command::new(&app_path)
+            .status()
+            .expect("execute standalone zero-libc x86_64 binary directly");
+        println!("x86_64 standalone app exit code: {:?}", status.code());
+        assert_eq!(status.code(), Some(42));
+    }
+
+    // 2. Loop-computing main(): sum 0..10 = 45
+    let loop_src = tmp.join("loop_app.noe");
+    fs::write(
+        &loop_src,
+        r#"!N3
+fn main() -> i64 {
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < 10 {
+        acc += i
+        i += 1
+    }
+    ret acc
+}
+"#,
+    )
+    .unwrap();
+    let loop_bin = tmp.join("app_loop");
+    let run_loop = Command::new(bin)
+        .env("PATH", "")
+        .args([
+            "build",
+            loop_src.to_str().unwrap(),
+            "--backend",
+            "native",
+            "--crate-type",
+            "bin",
+            "-o",
+            loop_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build loop executable with empty PATH");
+    assert!(
+        run_loop.status.success(),
+        "x86_64 loop executable build failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run_loop.stdout),
+        String::from_utf8_lossy(&run_loop.stderr)
+    );
+    let loop_bytes = fs::read(&loop_bin).unwrap();
+    println!(
+        "x86_64 standalone loop_app size: {} bytes",
+        loop_bytes.len()
+    );
+    assert!(loop_bytes.len() < 8192);
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let status = Command::new(&loop_bin)
+            .status()
+            .expect("execute standalone zero-libc loop binary directly");
+        println!("x86_64 standalone loop_app exit code: {:?}", status.code());
+        assert_eq!(status.code(), Some(45));
+    }
+
+    // 3. Missing `main` must return a clear error
+    let no_main_err = compile_zero_llvm_target(
+        "!N3\nfn helper(x: i64) -> i64 { ret x + 1 }\n",
+        NativeTarget::LinuxX64,
+        NativeOutputKind::Executable,
+        &tmp.join("no_main"),
+    )
+    .expect_err("executable without main must fail");
+    assert!(
+        no_main_err.contains("main"),
+        "expected error mentioning `main`, got: {no_main_err}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn zero_llvm_linux_aarch64_standalone_elf64_executable_valid_elf() {
+    use noesis::native_multi::{compile_zero_llvm_target, NativeOutputKind, NativeTarget};
+    use noesis::release_matrix::inspect::{inspect_object, BinaryFormat, TargetArch};
+    use std::fs;
+    use std::process::Command;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "noesis_elf_exec_arm64_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&tmp).unwrap();
+
+    let n3_src = r#"!N3
+fn helper(x: i64) -> i64 {
+    ret x * 3 + 6
+}
+
+fn main() -> i64 {
+    ret helper(12)
+}
+"#;
+    let src_path = tmp.join("app.noe");
+    fs::write(&src_path, n3_src).unwrap();
+
+    let app_arm64 = tmp.join("app_arm64");
+    let bin = env!("CARGO_BIN_EXE_noesis");
+    let run = Command::new(bin)
+        .env("PATH", "")
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "--backend",
+            "native",
+            "--target",
+            "aarch64",
+            "--crate-type",
+            "bin",
+            "-o",
+            app_arm64.to_str().unwrap(),
+        ])
+        .output()
+        .expect(
+            "invoke noesis build --backend native --target aarch64 --crate-type bin with PATH=\"\"",
+        );
+    assert!(
+        run.status.success(),
+        "aarch64 standalone ELF64 build failed with PATH=\"\":\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let bytes = fs::read(&app_arm64).expect("read emitted aarch64 executable");
+    println!("aarch64 standalone app_arm64 size: {} bytes", bytes.len());
+    assert!(
+        bytes.len() < 8192,
+        "expected ultra-tiny zero-libc ARM64 binary < 8192 B, got {} B",
+        bytes.len()
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&app_arm64).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o111,
+            0o111,
+            "expected executable permission bits (0o755), got {mode:#o}"
+        );
+    }
+
+    let file_out = Command::new("/usr/bin/file")
+        .args(["-b", app_arm64.to_str().unwrap()])
+        .output()
+        .expect("run /usr/bin/file");
+    assert!(file_out.status.success());
+    let file_desc = String::from_utf8_lossy(&file_out.stdout).trim().to_string();
+    let file_lc = file_desc.to_ascii_lowercase();
+    assert!(
+        file_desc.contains("ELF 64-bit LSB executable")
+            && (file_lc.contains("arm aarch64") || file_lc.contains("arm64"))
+            && file_desc.contains("statically linked"),
+        "unexpected /usr/bin/file output for aarch64 executable: {file_desc}"
+    );
+
+    let insp = inspect_object(&bytes).expect("inspect aarch64 ELF64 executable");
+    assert_eq!(insp.format, BinaryFormat::Elf64);
+    assert_eq!(insp.arch, TargetArch::Aarch64);
+    assert!(insp.is_no_std_clean, "expected zero-libc clean ARM64 ELF64");
+
+    let readelf_out = Command::new("/usr/bin/readelf")
+        .args(["-h", "-l", "-S", app_arm64.to_str().unwrap()])
+        .output()
+        .expect("run /usr/bin/readelf");
+    assert!(
+        readelf_out.status.success(),
+        "readelf failed: {}",
+        String::from_utf8_lossy(&readelf_out.stderr)
+    );
+    let readelf_stderr = String::from_utf8_lossy(&readelf_out.stderr);
+    assert!(
+        readelf_stderr.trim().is_empty(),
+        "readelf emitted warnings on aarch64 executable: {readelf_stderr}"
+    );
+    let readelf_txt = String::from_utf8_lossy(&readelf_out.stdout);
+    assert!(readelf_txt.contains("EXEC"), "{readelf_txt}");
+    assert!(readelf_txt.contains("AArch64"), "{readelf_txt}");
+    assert!(readelf_txt.contains("LOAD"), "{readelf_txt}");
+    assert!(readelf_txt.contains(".text"), "{readelf_txt}");
+
+    // Also verify the emitted ARM64 .text trampoline & execute `main` on Aarch64Emulator!
+    let app_arm64_api = tmp.join("app_arm64_api");
+    let report = compile_zero_llvm_target(
+        n3_src,
+        NativeTarget::LinuxAarch64,
+        NativeOutputKind::Executable,
+        &app_arm64_api,
+    )
+    .expect("compile_zero_llvm_target LinuxAarch64 Executable");
+    let api_bytes = fs::read(&app_arm64_api).unwrap();
+    let text = &api_bytes[report.text_file_offset..report.text_file_offset + report.text_size];
+    // Verify 16-byte `_start` trampoline instructions: bl main; mov x8, #94; svc #0; nop
+    let w1 = u32::from_le_bytes(text[4..8].try_into().unwrap());
+    let w2 = u32::from_le_bytes(text[8..12].try_into().unwrap());
+    let w3 = u32::from_le_bytes(text[12..16].try_into().unwrap());
+    assert_eq!(w1, 0xd280_0bc8, "expected mov x8, #94");
+    assert_eq!(w2, 0xd400_0001, "expected svc #0");
+    assert_eq!(w3, 0xd503_201f, "expected nop");
+
+    let mut emu = Aarch64Emulator::new(text, &[]);
+    let main_off = report.symbol_offset("main").expect("main symbol in report");
+    let main_res = emu.call_i64(main_off, &[]).expect("exec ARM64 main()");
+    assert_eq!(main_res, 42);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
