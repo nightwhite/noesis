@@ -43,7 +43,7 @@ use crate::vm::NoesisVm;
 const RTLD_NOW: c_int = 2;
 static DIFF_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-#[link(name = "dl")]
+#[cfg_attr(target_os = "linux", link(name = "dl"))]
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;

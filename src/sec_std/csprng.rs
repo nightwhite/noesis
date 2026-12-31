@@ -161,6 +161,49 @@ fn fill_from_dev_urandom(dest: &mut [u8]) -> io::Result<()> {
     file.read_exact(dest)
 }
 
+#[cfg(windows)]
+mod windows_bcrypt {
+    use std::ffi::c_void;
+    use std::io;
+
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    pub(super) fn fill_via_bcrypt(dest: &mut [u8]) -> io::Result<()> {
+        let mut offset = 0usize;
+        while offset < dest.len() {
+            let chunk = (dest.len() - offset).min(u32::MAX as usize) as u32;
+            // SAFETY: `dest[offset..offset + chunk]` is a valid writable byte slice;
+            // `h_algorithm = null` with `BCRYPT_USE_SYSTEM_PREFERRED_RNG` fills it from CNG CSPRNG.
+            let status = unsafe {
+                BCryptGenRandom(
+                    std::ptr::null_mut(),
+                    dest[offset..].as_mut_ptr(),
+                    chunk,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            };
+            if status < 0 {
+                return Err(io::Error::other(format!(
+                    "BCryptGenRandom failed with NTSTATUS 0x{:08x}",
+                    status as u32
+                )));
+            }
+            offset += chunk as usize;
+        }
+        Ok(())
+    }
+}
+
 fn fill_bytes_with_source(dest: &mut [u8]) -> io::Result<EntropySource> {
     #[cfg(all(
         target_os = "linux",
@@ -179,8 +222,17 @@ fn fill_bytes_with_source(dest: &mut [u8]) -> io::Result<EntropySource> {
         }
     }
 
-    fill_from_dev_urandom(dest)?;
-    Ok(EntropySource::DevUrandom)
+    #[cfg(windows)]
+    {
+        windows_bcrypt::fill_via_bcrypt(dest)?;
+        return Ok(EntropySource::GetRandomSyscall);
+    }
+
+    #[cfg(not(windows))]
+    {
+        fill_from_dev_urandom(dest)?;
+        Ok(EntropySource::DevUrandom)
+    }
 }
 
 /// Fills `dest` with cryptographically secure random bytes from the OS CSPRNG.

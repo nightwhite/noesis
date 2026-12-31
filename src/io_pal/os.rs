@@ -22,6 +22,14 @@ pub(crate) const CLOCK_MONOTONIC: c_int = 1;
 pub(crate) const CLOCK_MONOTONIC: c_int = 6;
 #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
 pub(crate) const CLOCK_MONOTONIC: c_int = 4;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+)))]
+pub(crate) const CLOCK_MONOTONIC: c_int = 1;
 
 pub(crate) const PROT_READ: c_int = 0x1;
 pub(crate) const PROT_WRITE: c_int = 0x2;
@@ -37,6 +45,14 @@ const SC_PAGESIZE: c_int = 30;
 const SC_PAGESIZE: c_int = 29;
 #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
 const SC_PAGESIZE: c_int = 47;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+)))]
+const SC_PAGESIZE: c_int = 30;
 
 const AF_INET: c_int = 2;
 const SOCK_STREAM: c_int = 1;

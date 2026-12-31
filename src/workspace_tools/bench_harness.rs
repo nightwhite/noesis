@@ -14,6 +14,7 @@
 //! Zero external Cargo dependencies.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fmt::{self, Write as _};
 use std::fs;
@@ -26,11 +27,13 @@ use crate::jit::{JitArg, JitModule};
 use crate::mcp::json::{parse_json, JsonValue};
 use crate::nir::llvm::{compile_nir_llvm, CrateType, LlvmBuildOptions, TargetSpec};
 use crate::nir::lower_n2_module;
-use crate::sys::ast::{ScalarType, SysType};
+#[cfg(unix)]
+use crate::sys::ast::ScalarType;
+use crate::sys::ast::SysType;
 use crate::sys::{parse_sys_noe, verify_sys_module};
 
 #[cfg(unix)]
-#[link(name = "dl")]
+#[cfg_attr(target_os = "linux", link(name = "dl"))]
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;

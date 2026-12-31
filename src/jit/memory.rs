@@ -7,7 +7,9 @@
 //! strictly to `PROT_READ` via `mprotect`, and releases everything via `munmap`
 //! on [`Drop`]. Never creates RWX pages.
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::ffi::{c_int, c_long, c_void};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::ptr;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -65,6 +67,7 @@ pub fn host_page_size() -> usize {
     4096
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn align_up(val: usize, align: usize) -> usize {
     debug_assert!(align.is_power_of_two());
     (val + (align - 1)) & !(align - 1)

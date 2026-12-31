@@ -175,6 +175,15 @@ enum RingDriver {
         target_os = "netbsd"
     ))]
     Kqueue(KqueueDriver),
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    #[allow(dead_code)]
+    Unsupported,
 }
 
 /// Unified zero-copy completion-ring driver over `io_uring`, `epoll` fallback, or `kqueue`.
@@ -218,6 +227,20 @@ impl CompletionRing {
                 buffered_cqes: VecDeque::new(),
             })
         }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        )))]
+        {
+            let _ = entries;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "CompletionRing requires Linux io_uring/epoll or macOS/BSD kqueue; use noesis::sync_os::windows_iocp on Windows",
+            ))
+        }
     }
 
     /// Explicitly constructs a Linux `epoll` fallback completion ring (for testing
@@ -255,6 +278,14 @@ impl CompletionRing {
                 target_os = "netbsd"
             ))]
             RingDriver::Kqueue(_) => BackendKind::Kqueue,
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            )))]
+            RingDriver::Unsupported => BackendKind::EpollFallback,
         }
     }
 
@@ -272,12 +303,20 @@ impl CompletionRing {
                 target_os = "netbsd"
             ))]
             RingDriver::Kqueue(d) => d.capacity(),
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            )))]
+            RingDriver::Unsupported => 0,
         }
     }
 
     /// Number of operations currently in flight inside the driver (plus any buffered CQEs).
     pub fn in_flight(&self) -> usize {
-        let drv = match &self.driver {
+        let drv: usize = match &self.driver {
             #[cfg(target_os = "linux")]
             RingDriver::IoUring(d) => d.in_flight(),
             #[cfg(target_os = "linux")]
@@ -289,6 +328,14 @@ impl CompletionRing {
                 target_os = "netbsd"
             ))]
             RingDriver::Kqueue(d) => d.in_flight(),
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            )))]
+            RingDriver::Unsupported => 0,
         };
         drv + self.buffered_cqes.len()
     }
@@ -307,6 +354,20 @@ impl CompletionRing {
                 target_os = "netbsd"
             ))]
             RingDriver::Kqueue(d) => d.submit(sqe),
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            )))]
+            RingDriver::Unsupported => {
+                let _ = sqe;
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "CompletionRing is not supported on this OS",
+                ))
+            }
         }
     }
 
@@ -358,7 +419,7 @@ impl CompletionRing {
     pub fn submit_and_wait(&mut self, min_complete: usize) -> io::Result<usize> {
         let already = self.buffered_cqes.len();
         let need_from_driver = min_complete.saturating_sub(already);
-        let ready = match &mut self.driver {
+        let ready: usize = match &mut self.driver {
             #[cfg(target_os = "linux")]
             RingDriver::IoUring(d) => d.submit_and_wait(need_from_driver)?,
             #[cfg(target_os = "linux")]
@@ -370,6 +431,17 @@ impl CompletionRing {
                 target_os = "netbsd"
             ))]
             RingDriver::Kqueue(d) => d.submit_and_wait(need_from_driver)?,
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            )))]
+            RingDriver::Unsupported => {
+                let _ = need_from_driver;
+                0
+            }
         };
         Ok(already + ready)
     }
@@ -381,7 +453,7 @@ impl CompletionRing {
             out.push(cqe);
             count += 1;
         }
-        let from_drv = match &mut self.driver {
+        let from_drv: usize = match &mut self.driver {
             #[cfg(target_os = "linux")]
             RingDriver::IoUring(d) => d.drain_cqes(out),
             #[cfg(target_os = "linux")]
@@ -393,6 +465,17 @@ impl CompletionRing {
                 target_os = "netbsd"
             ))]
             RingDriver::Kqueue(d) => d.drain_cqes(out),
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            )))]
+            RingDriver::Unsupported => {
+                let _ = out;
+                0
+            }
         };
         count + from_drv
     }

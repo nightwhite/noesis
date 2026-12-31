@@ -123,7 +123,7 @@ jobs:
         run: |
           BIN="target/${{ matrix.target }}/release/noesis${{ matrix.bin_ext }}"
           "${BIN}" --help
-          "${BIN}" skills --format compact | grep -q "NOESIS"
+          "${BIN}" skills --format compact | grep -q "Noesis !N2"
           "${BIN}" skills --format json | grep -q '"skill_md"'
 
       - name: Package Unix release tarball (.tar.gz)
@@ -266,11 +266,16 @@ jobs:
           if [ "${{ inputs.prerelease }}" = "true" ] || echo "${TAG}" | grep -qE -- '-(alpha|beta|rc)'; then
             PRERELEASE_FLAG="--prerelease"
           fi
-          gh release create "${TAG}" \
-            release-assets/* \
-            --title "Noesis ${TAG}" \
-            --notes-file release-notes.md \
-            ${PRERELEASE_FLAG}
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+            gh release edit "${TAG}" --title "Noesis ${TAG}" --notes-file release-notes.md
+          else
+            gh release create "${TAG}" \
+              release-assets/* \
+              --title "Noesis ${TAG}" \
+              --notes-file release-notes.md \
+              ${PRERELEASE_FLAG}
+          fi
 
   deploy-pages:
     name: Deploy Interactive Docs & Benchmark Site to GitHub Pages
