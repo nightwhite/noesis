@@ -14,6 +14,7 @@ pub mod base85;
 pub mod binary;
 pub mod bind;
 pub mod core_lib;
+pub mod data_std;
 pub mod incremental;
 pub mod io_pal;
 pub mod ir;
