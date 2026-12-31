@@ -33,9 +33,10 @@ use std::time::Instant;
 
 pub mod native;
 pub use native::{
-    compile_n2_zero_llvm_so, load_noesisc_native_from_fs, noesisc_native_source,
-    run_zero_llvm_bootstrap, LoadedNativeCompiler, LoadedNativeUserLib, ZeroLlvmBootstrapReport,
-    NATIVE_DEFAULT_ARENA_CAPACITY, NATIVE_DEFAULT_OUTPUT_CAPACITY, NOESISC_NATIVE_MODULES,
+    compile_n2_zero_llvm_so, compile_n2_zero_llvm_so_with_cache, load_noesisc_native_from_fs,
+    noesisc_native_source, run_zero_llvm_bootstrap, LoadedNativeCompiler, LoadedNativeUserLib,
+    NativeCompileReport, ZeroLlvmBootstrapReport, NATIVE_DEFAULT_ARENA_CAPACITY,
+    NATIVE_DEFAULT_OUTPUT_CAPACITY, NOESISC_NATIVE_MODULES,
 };
 
 use crate::nir::llvm::driver::detect_llvm_clang;

@@ -25,9 +25,9 @@ pub mod manifest;
 pub mod semantic_index;
 
 pub use cache::{
-    ArtifactKey, BuildCacheResult, CacheError, CacheStats, CachedArtifact, ContentCache,
-    HttpRemoteCacheClient, InMemoryRemoteCache, RemoteCacheClient, RemoteCacheEnvelope,
-    REMOTE_ENVELOPE_MAGIC,
+    cache_disabled_by_env, default_cache_dir, ArtifactKey, BuildCacheResult, CacheError,
+    CacheStats, CachedArtifact, ContentCache, HttpRemoteCacheClient, InMemoryRemoteCache,
+    RemoteCacheClient, RemoteCacheEnvelope, REMOTE_ENVELOPE_MAGIC,
 };
 pub use lockfile::{
     compute_module_identity, content_symbol_prefix, ComputedModuleIdentity, FsPackageProvider,

@@ -528,3 +528,180 @@ fn cli_build_backend_native_succeeds_with_empty_path_and_loads_via_dlopen() {
 
     let _ = fs::remove_file(&out_so);
 }
+
+#[test]
+fn cli_build_persistent_cache_accelerates_native_and_llvm_with_empty_path_on_warm_hit() {
+    let bin = env!("CARGO_BIN_EXE_noesis");
+    let pid = std::process::id();
+    let work_dir = std::env::temp_dir().join(format!("noesis_cli_cache_test_{pid}"));
+    let cache_dir = work_dir.join("cache");
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let src_path = work_dir.join("kernel.noe");
+    let out_native = work_dir.join("kernel_native.so");
+    let out_llvm = work_dir.join("kernel_llvm.so");
+    let src_v1 = r#"!N2
+fn add_const %0:u64 -> u64
+  %1:u64 = add %0 41
+  ret %1
+end
+"#;
+    fs::write(&src_path, src_v1).unwrap();
+
+    // 1. Native backend cold run populates persistent stage2.so + native artifact cache.
+    let n1 = Command::new(bin)
+        .env("PATH", "")
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "-o",
+            out_native.to_str().unwrap(),
+            "--backend",
+            "native",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("native cold build failed");
+    assert!(
+        n1.status.success(),
+        "native cold build failed: {}",
+        String::from_utf8_lossy(&n1.stderr)
+    );
+    let n1_out = String::from_utf8_lossy(&n1.stdout);
+    assert!(
+        n1_out.contains("cache=cold-populated"),
+        "expected cold-populated, got: {n1_out}"
+    );
+
+    // 2. Real semantic edit misses artifact cache but HITS persistent stage2.so cache!
+    let src_v2 = r#"!N2
+fn add_const %0:u64 -> u64
+  %1:u64 = add %0 42
+  ret %1
+end
+"#;
+    fs::write(&src_path, src_v2).unwrap();
+    let n2 = Command::new(bin)
+        .env("PATH", "")
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "-o",
+            out_native.to_str().unwrap(),
+            "--backend",
+            "native",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("native stage2-hit build failed");
+    assert!(
+        n2.status.success(),
+        "native stage2-hit build failed: {}",
+        String::from_utf8_lossy(&n2.stderr)
+    );
+    let n2_out = String::from_utf8_lossy(&n2.stdout);
+    assert!(
+        n2_out.contains("cache=stage2-hit"),
+        "expected stage2-hit, got: {n2_out}"
+    );
+
+    // 3. Comment-only edit HITS native artifact cache via early-cutoff!
+    let src_v2_comment = format!("// comment-only edit\n\n{src_v2}\n// footer\n");
+    fs::write(&src_path, &src_v2_comment).unwrap();
+    let n3 = Command::new(bin)
+        .env("PATH", "")
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "-o",
+            out_native.to_str().unwrap(),
+            "--backend",
+            "native",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("native artifact-hit build failed");
+    assert!(
+        n3.status.success(),
+        "native artifact-hit build failed: {}",
+        String::from_utf8_lossy(&n3.stderr)
+    );
+    let n3_out = String::from_utf8_lossy(&n3.stdout);
+    assert!(
+        n3_out.contains("cache=artifact-hit"),
+        "expected artifact-hit, got: {n3_out}"
+    );
+
+    // Verify native .so executes correctly with updated constant (10 + 42 == 52).
+    let c_path = CString::new(out_native.to_str().unwrap()).unwrap();
+    unsafe {
+        let handle = dlopen(c_path.as_ptr(), RTLD_NOW);
+        assert!(!handle.is_null(), "dlopen failed on cached native .so");
+        let sym_name = CString::new("noesis_add_const").unwrap();
+        let sym = dlsym(handle, sym_name.as_ptr());
+        assert!(!sym.is_null(), "missing `noesis_add_const` symbol");
+        let f: unsafe extern "C" fn(u64) -> u64 = std::mem::transmute(sym);
+        assert_eq!(f(10), 52);
+        dlclose(handle);
+    }
+
+    // 4. LLVM backend cold run populates QueryDb + ContentCache.
+    let l1 = Command::new(bin)
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "-o",
+            out_llvm.to_str().unwrap(),
+            "--backend",
+            "llvm",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("llvm cold build failed");
+    assert!(
+        l1.status.success(),
+        "llvm cold build failed: {}",
+        String::from_utf8_lossy(&l1.stderr)
+    );
+    let l1_out = String::from_utf8_lossy(&l1.stdout);
+    assert!(
+        l1_out.contains("cache=miss"),
+        "expected llvm cache=miss, got: {l1_out}"
+    );
+
+    // 5. LLVM comment-only edit hits disk cache even with EMPTY PATH (0 clang invocations!).
+    fs::write(&src_path, format!("// another comment edit\n{src_v2}")).unwrap();
+    let _ = fs::remove_file(&out_llvm);
+    let l2 = Command::new(bin)
+        .env("PATH", "")
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "-o",
+            out_llvm.to_str().unwrap(),
+            "--backend",
+            "llvm",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("llvm warm build failed");
+    assert!(
+        l2.status.success(),
+        "llvm warm cache hit should not require clang on PATH! stderr: {}",
+        String::from_utf8_lossy(&l2.stderr)
+    );
+    let l2_out = String::from_utf8_lossy(&l2.stdout);
+    assert!(
+        l2_out.contains("cache=hit"),
+        "expected llvm cache=hit, got: {l2_out}"
+    );
+    assert!(out_llvm.is_file(), "cached llvm .so was not materialized");
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
