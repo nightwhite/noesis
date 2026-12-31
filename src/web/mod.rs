@@ -18,7 +18,9 @@ use std::time::Instant;
 use crate::net_std::http::{HttpClient, HttpMethod};
 pub use crate::web::frontend::{build_frontend, FrontendBuildOptions, FrontendBuildReport};
 pub use crate::web::routes::{CompiledRoute, RouteTable};
-pub use crate::web::server::{WebDevServer, WebServer};
+pub use crate::web::server::{
+    WebDevServer, WebMetrics, WebMetricsSnapshot, WebMiddlewareConfig, WebServer, WebServerOptions,
+};
 
 /// Options for a full-stack [`build_web_project`] run.
 #[derive(Debug, Clone)]
@@ -55,6 +57,9 @@ pub struct WebBenchReport {
     pub static_gzip_qps: f64,
     pub static_gzip_p50_us: u64,
     pub static_gzip_p99_us: u64,
+    pub kv_get_qps: f64,
+    pub kv_get_p50_us: u64,
+    pub kv_get_p99_us: u64,
 }
 
 /// Scaffolds a runnable zero-dependency full-stack Noesis Web app (`routes/` in `!N3` + `web/` in TSX/CSS).
@@ -293,6 +298,37 @@ pub fn bench_web_project(project_dir: &Path, requests: usize) -> Result<WebBench
     let static_gzip_p50_us = static_lats[static_lats.len() / 2];
     let static_gzip_p99_us = static_lats[(static_lats.len() * 99) / 100];
 
+    // 3. Embedded persistent NoesisKV GET benchmark (seed 1 durable key, then read N times)
+    let seed = client
+        .request(
+            HttpMethod::Put,
+            "/api/kv/bench:item",
+            &[("Content-Type", "application/json")],
+            br#"{"ok":true,"bench":"noesis-kv"}"#,
+        )
+        .map_err(|e| e.to_string())?;
+    if seed.status != 200 {
+        handle.shutdown();
+        return Err(format!("kv benchmark seed returned HTTP {}", seed.status));
+    }
+    let mut kv_lats = Vec::with_capacity(requests);
+    let t_kv = Instant::now();
+    for _ in 0..requests {
+        let t = Instant::now();
+        let resp = client
+            .request(HttpMethod::Get, "/api/kv/bench:item", &[], &[])
+            .map_err(|e| e.to_string())?;
+        if resp.status != 200 {
+            handle.shutdown();
+            return Err(format!("kv benchmark GET returned HTTP {}", resp.status));
+        }
+        kv_lats.push(t.elapsed().as_micros() as u64);
+    }
+    let kv_sec = t_kv.elapsed().as_secs_f64().max(1e-9);
+    kv_lats.sort_unstable();
+    let kv_get_p50_us = kv_lats[kv_lats.len() / 2];
+    let kv_get_p99_us = kv_lats[(kv_lats.len() * 99) / 100];
+
     handle.shutdown();
 
     Ok(WebBenchReport {
@@ -308,5 +344,8 @@ pub fn bench_web_project(project_dir: &Path, requests: usize) -> Result<WebBench
         static_gzip_qps: (requests as f64) / st_sec,
         static_gzip_p50_us,
         static_gzip_p99_us,
+        kv_get_qps: (requests as f64) / kv_sec,
+        kv_get_p50_us,
+        kv_get_p99_us,
     })
 }
