@@ -67,6 +67,74 @@ impl CpuFeatures {
     }
 }
 
+/// Portable raw x86_64 machine-code output without OS `mmap` allocation.
+///
+/// Used by the zero-LLVM multi-arch emitter to package x86_64 native code directly into
+/// macOS Mach-O `.dylib`, Windows PE32+ `.dll`/`.exe`, or Linux ELF64 `.so` binaries on
+/// any host OS/CPU without LLVM, clang, or external linkers.
+#[derive(Debug, Clone)]
+pub struct RawX64Module {
+    pub code: Vec<u8>,
+    pub rodata: Vec<u8>,
+    pub functions: Vec<(String, usize, usize)>,
+}
+
+/// Compiles a validated [`NirModule`] directly to raw x86_64 machine code bytes on any host.
+pub fn compile_nir_to_raw_x86_64(module: &NirModule) -> Result<RawX64Module, String> {
+    module.validate()?;
+    let cpu = CpuFeatures::detect();
+    let est_bytes = (module.total_insts().saturating_mul(36) + 256).max(512);
+    let mut asm = Assembler::with_capacity(est_bytes);
+
+    let mut rodata: Vec<u8> = Vec::new();
+    let mut cell_rodata_offs: HashMap<u16, usize> = HashMap::with_capacity(module.cells.len());
+    for cell in &module.cells {
+        while (rodata.len() & 63) != 0 {
+            rodata.push(0);
+        }
+        cell_rodata_offs.insert(cell.id, rodata.len());
+        rodata.extend_from_slice(&cell.weights);
+    }
+
+    let mut fn_abis: Vec<FnAbi> = Vec::with_capacity(module.functions.len());
+    let mut fn_labels: Vec<Label> = Vec::with_capacity(module.functions.len());
+    let mut fn_map: HashMap<String, usize> = HashMap::with_capacity(module.functions.len());
+    for (idx, func) in module.functions.iter().enumerate() {
+        let abi = FnAbi::compute(module, func)?;
+        fn_abis.push(abi);
+        fn_labels.push(asm.create_label());
+        fn_map.insert(func.name.clone(), idx);
+    }
+
+    let mut functions = Vec::with_capacity(module.functions.len());
+    for (idx, func) in module.functions.iter().enumerate() {
+        asm.align_code(16);
+        let start_off = asm.pos();
+        asm.bind_label(fn_labels[idx]);
+        let mut lowerer = FnLowering::new(
+            module,
+            func,
+            &fn_abis[idx],
+            &fn_abis,
+            &fn_labels,
+            &fn_map,
+            &cell_rodata_offs,
+            cpu,
+            &mut asm,
+        )?;
+        lowerer.emit_function()?;
+        let end_off = asm.pos();
+        functions.push((func.name.clone(), start_off, end_off - start_off));
+    }
+
+    let (code, _rodata_relocs) = asm.finish()?;
+    Ok(RawX64Module {
+        code,
+        rodata,
+        functions,
+    })
+}
+
 /// Compiles a validated [`NirModule`] directly to W^X-safe x86_64 machine code.
 pub fn compile_nir_module(module: &NirModule) -> Result<CompiledModule, String> {
     module.validate()?;

@@ -22,6 +22,7 @@ pub mod lens;
 pub mod lockpkg;
 pub mod mcp;
 pub mod model_fuzz;
+pub mod native_multi;
 pub mod net_std;
 pub mod nir;
 pub mod parallel;

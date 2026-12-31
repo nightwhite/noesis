@@ -556,7 +556,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut out_path: Option<&str> = None;
     let mut prefix = "noesis";
     let mut backend_override: Option<BuildBackend> = None;
-    let mut target_override: Option<TargetTriple> = None;
+    let mut target_raw: Option<&str> = None;
     let mut crate_type_override: Option<CrateType> = None;
     let mut emit_ll: Option<&str> = None;
     let mut emit_c: Option<&str> = None;
@@ -586,19 +586,10 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             "--target" => {
                 i += 1;
                 let val = args.get(i).ok_or("missing value after --target")?;
-                target_override = Some(TargetTriple::parse(val).ok_or_else(|| {
-                    format!(
-                        "invalid --target `{val}` (expected `x86_64`, `aarch64`, `wasm32`, or `no_std`)"
-                    )
-                })?);
+                target_raw = Some(val.as_str());
             }
             arg if arg.starts_with("--target=") => {
-                let val = &arg["--target=".len()..];
-                target_override = Some(TargetTriple::parse(val).ok_or_else(|| {
-                    format!(
-                        "invalid --target `{val}` (expected `x86_64`, `aarch64`, `wasm32`, or `no_std`)"
-                    )
-                })?);
+                target_raw = Some(&arg["--target=".len()..]);
             }
             "--crate-type" => {
                 i += 1;
@@ -647,7 +638,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         if !is_noeb_v2
             && emit_c.is_some()
             && emit_ll.is_none()
-            && target_override.is_none()
+            && target_raw.is_none()
             && crate_type_override.is_none()
         {
             BuildBackend::C11
@@ -657,6 +648,8 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     });
 
     if backend == BuildBackend::Native {
+        use noesis::native_multi::{compile_zero_llvm_target, NativeOutputKind, NativeTarget};
+
         if is_noeb_v2 || raw.starts_with(b"NOE\x01") {
             return Err(
                 "`--backend native` requires a `!N3` or `!N2` `.noe` source file (use `--backend llvm` for `.noeb` inputs)"
@@ -689,19 +682,57 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             prepared
         };
 
+        let native_target = match target_raw {
+            Some(t) => NativeTarget::parse(t).ok_or_else(|| {
+                format!(
+                    "invalid --target `{t}` for `--backend native` (expected `x86_64`, `aarch64`, `aarch64-macos`, `x86_64-macos`, `x86_64-windows`, or `aarch64-windows`)"
+                )
+            })?,
+            None => match out_path.and_then(|p| Path::new(p).extension().and_then(|e| e.to_str())) {
+                Some("dylib") => NativeTarget::MacOsArm64,
+                Some("dll") | Some("exe") => NativeTarget::WindowsX64,
+                _ => NativeTarget::LinuxX64,
+            },
+        };
+        let kind = if crate_type_override == Some(CrateType::Bin)
+            || out_path.and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
+                == Some("exe")
+        {
+            NativeOutputKind::Executable
+        } else {
+            NativeOutputKind::SharedLib
+        };
         let out_file = match out_path {
             Some(p) => PathBuf::from(p),
-            None => Path::new(in_path).with_extension("so"),
+            None => Path::new(in_path).with_extension(native_target.default_extension(kind)),
         };
-        let (so_bytes, compile_us) =
-            noesis::selfhost::native::compile_n2_zero_llvm_so(&resolved_src, &out_file)
-                .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
+
+        let report = compile_zero_llvm_target(&resolved_src, native_target, kind, &out_file)
+            .map_err(|e| remap_err_if_n3(e, line_map.as_deref()))?;
+        let neon_note = if report.neon_insts > 0 {
+            format!(", {} NEON SIMD insts", report.neon_insts)
+        } else {
+            String::new()
+        };
         println!(
-            "compiled `{in_path}` -> `{}` ({so_bytes} B ELF64 .so in {compile_us} us, backend: zero-llvm pure-!N2 native x86_64, 0 clang/llvm invocations)",
-            out_file.display()
+            "compiled `{in_path}` -> `{}` ({} B {} in {} us, target={}, backend: zero-llvm native{neon_note}, 0 clang/llvm/ld invocations)",
+            out_file.display(),
+            report.total_bytes,
+            native_target.format_label(kind),
+            report.compile_us,
+            native_target.name(),
         );
         return Ok(());
     }
+
+    let target_override: Option<TargetTriple> = match target_raw {
+        Some(val) => Some(TargetTriple::parse(val).ok_or_else(|| {
+            format!(
+                "invalid --target `{val}` (expected `x86_64`, `aarch64`, `wasm32`, or `no_std`)"
+            )
+        })?),
+        None => None,
+    };
 
     if backend == BuildBackend::C11 {
         if is_noeb_v2 {

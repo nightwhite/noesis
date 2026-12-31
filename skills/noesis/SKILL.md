@@ -54,7 +54,7 @@ fn q8_batch_rerank(q: ro<f32>, bank: ro<u8>, out: mut<f32>, rows: usize, cols: u
 - **CLI Commands**:
   - `noesis check app.noe [--diag json]` (auto-lowers `!N3`, remaps error lines back to `!N3`)
   - `noesis lower app.noe [-o app_n2.noe]` (inspect canonical `!N2` IR)
-  - `noesis build app.noe -o app.so --backend native` (0-LLVM pure-`!N2` x86_64/AVX-512 ELF64 `.so`)
+  - `noesis build app.noe -o app.so --backend native [--target x86_64|aarch64|aarch64-macos|x86_64-macos|x86_64-windows|aarch64-windows]` (0-LLVM/0-linker direct ELF64 `.so`, ARM64 NEON, macOS Mach-O `.dylib`, Windows PE32+ `.dll`/`.exe`)
 
 ---
 
