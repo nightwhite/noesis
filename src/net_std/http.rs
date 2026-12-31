@@ -272,6 +272,7 @@ impl HttpStatus {
     pub const NOT_FOUND: Self = Self::new(404, "Not Found");
     pub const METHOD_NOT_ALLOWED: Self = Self::new(405, "Method Not Allowed");
     pub const PAYLOAD_TOO_LARGE: Self = Self::new(413, "Payload Too Large");
+    pub const TOO_MANY_REQUESTS: Self = Self::new(429, "Too Many Requests");
     pub const HEADER_FIELDS_TOO_LARGE: Self = Self::new(431, "Request Header Fields Too Large");
     pub const INTERNAL_SERVER_ERROR: Self = Self::new(500, "Internal Server Error");
 
@@ -289,6 +290,7 @@ impl HttpStatus {
             404 => Self::NOT_FOUND,
             405 => Self::METHOD_NOT_ALLOWED,
             413 => Self::PAYLOAD_TOO_LARGE,
+            429 => Self::TOO_MANY_REQUESTS,
             431 => Self::HEADER_FIELDS_TOO_LARGE,
             500 => Self::INTERNAL_SERVER_ERROR,
             _ => Self::new(code, "Unknown"),

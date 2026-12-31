@@ -8,14 +8,16 @@ use std::fs;
 use std::io;
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use crate::data_std::kv::{KvOptions, NoesisKv};
+use crate::mcp::json::JsonValue;
 use crate::net_std::http::{
-    HttpMethod, HttpRequestView, HttpResponse, HttpRouter, HttpServer, HttpServerConfig,
-    HttpServerHandle, HttpStatus,
+    percent_decode, HttpMethod, HttpRequestView, HttpResponse, HttpRouter, HttpServer,
+    HttpServerConfig, HttpServerHandle, HttpStatus,
 };
 use crate::sec_std::crypto::blake3_hash;
 use crate::web::frontend::{build_frontend, FrontendBuildOptions};
@@ -184,20 +186,338 @@ fn mime_for_path(path: &Path) -> &'static str {
     }
 }
 
-/// Production full-stack Noesis Web server (in-memory static assets + compiled `!N3` routes).
+/// Point-in-time snapshot of [`WebMetrics`] atomic counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WebMetricsSnapshot {
+    pub total_requests: u64,
+    pub kv_ops: u64,
+    pub rate_limited: u64,
+}
+
+/// Lock-free atomic request metrics tracked by [`WebServer`] and exposed at `GET /__noesis_metrics`.
+#[derive(Debug, Default)]
+pub struct WebMetrics {
+    pub total_requests: AtomicU64,
+    pub kv_ops: AtomicU64,
+    pub rate_limited: AtomicU64,
+}
+
+impl WebMetrics {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn snapshot(&self) -> WebMetricsSnapshot {
+        WebMetricsSnapshot {
+            total_requests: self.total_requests.load(Ordering::Relaxed),
+            kv_ops: self.kv_ops.load(Ordering::Relaxed),
+            rate_limited: self.rate_limited.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        let s = self.snapshot();
+        format!(
+            "{{\"total_requests\":{},\"kv_ops\":{},\"rate_limited\":{}}}",
+            s.total_requests, s.kv_ops, s.rate_limited
+        )
+    }
+}
+
+/// Production HTTP middleware configuration (CORS, token-bucket rate limiter, request metrics).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebMiddlewareConfig {
+    /// When `Some(origin)` (e.g. `"*"`), responds to `OPTIONS` preflight with `204 No Content`
+    /// + CORS headers and attaches `Access-Control-Allow-Origin` to all HTTP responses.
+    pub cors_allow_origin: Option<String>,
+    /// Optional token-bucket refill rate in requests per second.
+    pub rate_limit_rps: Option<u32>,
+    /// Optional token-bucket burst capacity (defaults to `max(1, rate_limit_rps)`).
+    pub rate_limit_burst: Option<u32>,
+    /// Enables atomic request metrics and `GET /__noesis_metrics`.
+    pub enable_request_metrics: bool,
+}
+
+impl Default for WebMiddlewareConfig {
+    fn default() -> Self {
+        Self {
+            cors_allow_origin: None,
+            rate_limit_rps: None,
+            rate_limit_burst: None,
+            enable_request_metrics: true,
+        }
+    }
+}
+
+/// Configuration options for [`WebServer::from_project_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebServerOptions {
+    /// Directory storing persistent `NoesisKv` WAL (`<data_dir>/store.nkv`).
+    /// When `None`, defaults to `<project_dir>/data`.
+    pub data_dir: Option<PathBuf>,
+    /// When `Some(origin)` (e.g. `"*"`), enables CORS preflight & response headers.
+    pub cors_allow_origin: Option<String>,
+    /// Optional token-bucket refill rate in requests per second.
+    pub rate_limit_rps: Option<u32>,
+    /// Optional token-bucket burst capacity (defaults to `max(1, rate_limit_rps)`).
+    pub rate_limit_burst: Option<u32>,
+    /// Enables atomic request metrics and `GET /__noesis_metrics` (default: `true`).
+    pub enable_request_metrics: bool,
+}
+
+impl Default for WebServerOptions {
+    fn default() -> Self {
+        Self {
+            data_dir: None,
+            cors_allow_origin: None,
+            rate_limit_rps: None,
+            rate_limit_burst: None,
+            enable_request_metrics: true,
+        }
+    }
+}
+
+impl WebServerOptions {
+    pub fn with_data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.data_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_cors(mut self, origin: impl Into<String>) -> Self {
+        self.cors_allow_origin = Some(origin.into());
+        self
+    }
+
+    pub fn with_rate_limit(mut self, rps: u32) -> Self {
+        self.rate_limit_rps = Some(rps);
+        self
+    }
+
+    pub fn with_rate_limit_burst(mut self, rps: u32, burst: u32) -> Self {
+        self.rate_limit_rps = Some(rps);
+        self.rate_limit_burst = Some(burst);
+        self
+    }
+
+    pub fn with_metrics(mut self, enabled: bool) -> Self {
+        self.enable_request_metrics = enabled;
+        self
+    }
+
+    pub fn middleware(&self) -> WebMiddlewareConfig {
+        WebMiddlewareConfig {
+            cors_allow_origin: self.cors_allow_origin.clone(),
+            rate_limit_rps: self.rate_limit_rps,
+            rate_limit_burst: self.rate_limit_burst,
+            enable_request_metrics: self.enable_request_metrics,
+        }
+    }
+}
+
+impl From<WebMiddlewareConfig> for WebServerOptions {
+    fn from(mw: WebMiddlewareConfig) -> Self {
+        Self {
+            data_dir: None,
+            cors_allow_origin: mw.cors_allow_origin,
+            rate_limit_rps: mw.rate_limit_rps,
+            rate_limit_burst: mw.rate_limit_burst,
+            enable_request_metrics: mw.enable_request_metrics,
+        }
+    }
+}
+
+struct TokenBucketState {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+struct TokenBucket {
+    rate_per_sec: f64,
+    capacity: f64,
+    state: Mutex<TokenBucketState>,
+}
+
+impl TokenBucket {
+    fn new(rps: u32, burst: Option<u32>) -> Self {
+        let rate_per_sec = f64::from(rps.max(1));
+        let capacity = f64::from(burst.unwrap_or(rps).max(1));
+        Self {
+            rate_per_sec,
+            capacity,
+            state: Mutex::new(TokenBucketState {
+                tokens: capacity,
+                last_refill: Instant::now(),
+            }),
+        }
+    }
+
+    fn try_acquire(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(st.last_refill).as_secs_f64();
+        if elapsed > 0.0 {
+            st.tokens = (st.tokens + elapsed * self.rate_per_sec).min(self.capacity);
+            st.last_refill = now;
+        }
+        if st.tokens >= 1.0 {
+            st.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn dispatch_kv_route(
+    req: &HttpRequestView<'_>,
+    kv: &Arc<Mutex<NoesisKv>>,
+    metrics: &Arc<WebMetrics>,
+    enable_metrics: bool,
+) -> Option<HttpResponse> {
+    let path = req.path();
+    if path == "/api/kv" || path == "/api/kv/" {
+        if !matches!(req.method(), HttpMethod::Get | HttpMethod::Head) {
+            return Some(HttpResponse::error(
+                HttpStatus::METHOD_NOT_ALLOWED,
+                "method not allowed",
+            ));
+        }
+        let prefix = match req.query_param("prefix") {
+            Some(raw) => match percent_decode(raw, true) {
+                Ok(decoded) => Some(decoded),
+                Err(e) => return Some(HttpResponse::bad_request(&e.to_string())),
+            },
+            None => None,
+        };
+        let entries = {
+            let guard = kv.lock().unwrap_or_else(|e| e.into_inner());
+            match prefix.as_deref() {
+                Some(p) if !p.is_empty() => guard.scan_prefix(p.as_bytes()),
+                _ => guard.list_all(),
+            }
+        };
+        if enable_metrics {
+            metrics.kv_ops.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut keys_json = String::with_capacity(entries.len() * 16 + 2);
+        keys_json.push('[');
+        for (idx, (k, _)) in entries.iter().enumerate() {
+            if idx > 0 {
+                keys_json.push(',');
+            }
+            let key_str = String::from_utf8_lossy(k);
+            keys_json.push_str(&JsonValue::from(key_str.as_ref()).to_json_string());
+        }
+        keys_json.push(']');
+        let body = format!("{{\"count\":{},\"keys\":{keys_json}}}", entries.len());
+        return Some(HttpResponse::json_raw(HttpStatus::OK, body));
+    }
+
+    let raw_key = path.strip_prefix("/api/kv/")?;
+    if raw_key.is_empty() {
+        return Some(HttpResponse::bad_request("KV key must not be empty"));
+    }
+    let key = match percent_decode(raw_key, false) {
+        Ok(k) => k,
+        Err(e) => return Some(HttpResponse::bad_request(&e.to_string())),
+    };
+
+    match req.method() {
+        HttpMethod::Put => {
+            let val = req.body();
+            let res = {
+                let mut guard = kv.lock().unwrap_or_else(|e| e.into_inner());
+                guard.put(key.as_bytes(), val)
+            };
+            if enable_metrics {
+                metrics.kv_ops.fetch_add(1, Ordering::Relaxed);
+            }
+            match res {
+                Ok(()) => {
+                    let key_json = JsonValue::from(key.as_str()).to_json_string();
+                    let body =
+                        format!("{{\"ok\":true,\"key\":{key_json},\"bytes\":{}}}", val.len());
+                    Some(HttpResponse::json_raw(HttpStatus::OK, body))
+                }
+                Err(e) => Some(HttpResponse::error(
+                    HttpStatus::INTERNAL_SERVER_ERROR,
+                    &format!("kv put failed: {e}"),
+                )),
+            }
+        }
+        HttpMethod::Get | HttpMethod::Head => {
+            let val = {
+                let guard = kv.lock().unwrap_or_else(|e| e.into_inner());
+                guard.get(key.as_bytes()).map(|v| v.to_vec())
+            };
+            if enable_metrics {
+                metrics.kv_ops.fetch_add(1, Ordering::Relaxed);
+            }
+            match val {
+                Some(bytes) => Some(
+                    HttpResponse::new(HttpStatus::OK)
+                        .with_header("Content-Type", "application/octet-stream")
+                        .with_body(bytes),
+                ),
+                None => Some(HttpResponse::not_found(path)),
+            }
+        }
+        HttpMethod::Delete => {
+            let res = {
+                let mut guard = kv.lock().unwrap_or_else(|e| e.into_inner());
+                guard.delete(key.as_bytes())
+            };
+            if enable_metrics {
+                metrics.kv_ops.fetch_add(1, Ordering::Relaxed);
+            }
+            match res {
+                Ok(deleted) => Some(HttpResponse::json_raw(
+                    HttpStatus::OK,
+                    format!("{{\"ok\":true,\"deleted\":{deleted}}}"),
+                )),
+                Err(e) => Some(HttpResponse::error(
+                    HttpStatus::INTERNAL_SERVER_ERROR,
+                    &format!("kv delete failed: {e}"),
+                )),
+            }
+        }
+        _ => Some(HttpResponse::error(
+            HttpStatus::METHOD_NOT_ALLOWED,
+            "method not allowed",
+        )),
+    }
+}
+
+/// Production full-stack Noesis Web server (in-memory static assets + compiled `!N3` routes
+/// + persistent `NoesisKv` CRUD API + CORS/rate-limit/metrics middleware).
 pub struct WebServer {
     inner: HttpServer,
+    kv: Arc<Mutex<NoesisKv>>,
+    kv_path: PathBuf,
+    metrics: Arc<WebMetrics>,
     pub routes_loaded: usize,
     pub assets_loaded: usize,
 }
 
 impl WebServer {
-    /// Loads prebuilt static assets from `dist_dir` and compiles `!N3` routes from
-    /// `<project_dir>/routes`, binding an HTTP/1.1 server on `addr`.
+    /// Loads prebuilt static assets from `dist_dir`, compiles `!N3` routes from
+    /// `<project_dir>/routes`, opens persistent `NoesisKv` at `<project_dir>/data/store.nkv`,
+    /// and binds an HTTP/1.1 server on `addr`.
     pub fn from_project(
         project_dir: &Path,
         dist_dir: &Path,
         addr: SocketAddrV4,
+    ) -> Result<Self, String> {
+        Self::from_project_with_options(project_dir, dist_dir, addr, WebServerOptions::default())
+    }
+
+    /// Like [`Self::from_project`], with configurable persistent KV directory, CORS,
+    /// token-bucket rate limiting, and request metrics via [`WebServerOptions`].
+    pub fn from_project_with_options(
+        project_dir: &Path,
+        dist_dir: &Path,
+        addr: SocketAddrV4,
+        opts: WebServerOptions,
     ) -> Result<Self, String> {
         let routes = Arc::new(
             RouteTable::compile_dir(&project_dir.join("routes"), None)
@@ -207,25 +527,106 @@ impl WebServer {
             Arc::new(AssetStore::load_dir(dist_dir, false).map_err(|e| {
                 format!("failed to load assets from `{}`: {e}", dist_dir.display())
             })?);
+        let kv_dir = opts.data_dir.unwrap_or_else(|| project_dir.join("data"));
+        let kv_path = kv_dir.join("store.nkv");
+        let kv = Arc::new(Mutex::new(
+            NoesisKv::open(&kv_path, KvOptions::durable())
+                .map_err(|e| format!("failed to open NoesisKv at `{}`: {e}", kv_path.display()))?,
+        ));
+        let metrics = Arc::new(WebMetrics::new());
+        let rate_limiter = opts
+            .rate_limit_rps
+            .map(|rps| Arc::new(TokenBucket::new(rps, opts.rate_limit_burst)));
+        let cors_origin = opts.cors_allow_origin;
+        let enable_metrics = opts.enable_request_metrics;
+
         let routes_loaded = routes.len();
         let assets_loaded = assets.files.len();
 
         let routes_clone = Arc::clone(&routes);
         let assets_clone = Arc::clone(&assets);
+        let kv_clone = Arc::clone(&kv);
+        let metrics_clone = Arc::clone(&metrics);
         let router = HttpRouter::new().fallback(move |req| {
+            let apply_cors = |mut resp: HttpResponse| -> HttpResponse {
+                if let Some(ref origin) = cors_origin {
+                    let has_acao = resp
+                        .headers
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-origin"));
+                    if !has_acao {
+                        resp = resp.with_header("Access-Control-Allow-Origin", origin.clone());
+                    }
+                }
+                resp
+            };
+
+            if enable_metrics {
+                metrics_clone.total_requests.fetch_add(1, Ordering::Relaxed);
+            }
+
+            if req.method() == HttpMethod::Options {
+                if let Some(ref origin) = cors_origin {
+                    return HttpResponse::new(HttpStatus::NO_CONTENT)
+                        .with_header("Access-Control-Allow-Origin", origin.clone())
+                        .with_header(
+                            "Access-Control-Allow-Methods",
+                            "GET, POST, PUT, DELETE, OPTIONS",
+                        )
+                        .with_header(
+                            "Access-Control-Allow-Headers",
+                            "Content-Type, Authorization",
+                        );
+                }
+            }
+
+            if enable_metrics && req.path() == "/__noesis_metrics" {
+                return match req.method() {
+                    HttpMethod::Get | HttpMethod::Head => apply_cors(
+                        HttpResponse::json_raw(HttpStatus::OK, metrics_clone.to_json())
+                            .with_header("Cache-Control", "no-store"),
+                    ),
+                    _ => apply_cors(HttpResponse::error(
+                        HttpStatus::METHOD_NOT_ALLOWED,
+                        "method not allowed",
+                    )),
+                };
+            }
+
+            if let Some(ref limiter) = rate_limiter {
+                if !limiter.try_acquire() {
+                    if enable_metrics {
+                        metrics_clone.rate_limited.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return apply_cors(
+                        HttpResponse::json_raw(
+                            HttpStatus::TOO_MANY_REQUESTS,
+                            r#"{"error":"rate_limit_exceeded"}"#,
+                        )
+                        .with_header("Retry-After", "1"),
+                    );
+                }
+            }
+
             if let Some(resp) = routes_clone.dispatch(req) {
-                return resp;
+                return apply_cors(resp);
+            }
+            if let Some(resp) = dispatch_kv_route(req, &kv_clone, &metrics_clone, enable_metrics) {
+                return apply_cors(resp);
             }
             if let Some(resp) = assets_clone.serve(req) {
-                return resp;
+                return apply_cors(resp);
             }
-            HttpResponse::not_found(req.path())
+            apply_cors(HttpResponse::not_found(req.path()))
         });
 
         let inner = HttpServer::bind_addr(addr, router, HttpServerConfig::default())
             .map_err(|e| format!("failed to bind `{addr}`: {e}"))?;
         Ok(Self {
             inner,
+            kv,
+            kv_path,
+            metrics,
             routes_loaded,
             assets_loaded,
         })
@@ -237,6 +638,21 @@ impl WebServer {
 
     pub fn local_addr(&self) -> SocketAddrV4 {
         self.inner.local_addr()
+    }
+
+    /// Returns a shared handle to the server's atomic request metrics.
+    pub fn metrics(&self) -> Arc<WebMetrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    /// Returns a shared handle to the server's embedded persistent [`NoesisKv`] store.
+    pub fn kv(&self) -> Arc<Mutex<NoesisKv>> {
+        Arc::clone(&self.kv)
+    }
+
+    /// Path to the persistent `NoesisKv` WAL file (`store.nkv`).
+    pub fn kv_path(&self) -> &Path {
+        &self.kv_path
     }
 
     pub fn start(self) -> io::Result<HttpServerHandle> {
