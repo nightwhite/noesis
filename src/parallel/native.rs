@@ -22,12 +22,33 @@ use crate::parallel::verify::{
     ParUnaryOp, ParallelModule, ParallelProofCertificate,
 };
 
+#[cfg(unix)]
 #[cfg_attr(target_os = "linux", link(name = "dl"))]
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlclose(handle: *mut c_void) -> c_int;
     fn dlerror() -> *const c_char;
+}
+
+#[cfg(not(unix))]
+unsafe fn dlopen(_filename: *const c_char, _flags: c_int) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
+#[cfg(not(unix))]
+unsafe fn dlsym(_handle: *mut c_void, _symbol: *const c_char) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
+#[cfg(not(unix))]
+unsafe fn dlclose(_handle: *mut c_void) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn dlerror() -> *const c_char {
+    std::ptr::null()
 }
 
 const RTLD_NOW: c_int = 2;

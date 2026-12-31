@@ -187,6 +187,11 @@ impl SockAddrIn {
 }
 
 unsafe extern "C" {
+    fn getenv(name: *const c_char) -> *const c_char;
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
     fn close(fd: c_int) -> c_int;
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
@@ -195,7 +200,6 @@ unsafe extern "C" {
     fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn clock_gettime(clk_id: c_int, tp: *mut Timespec) -> c_int;
-    fn getenv(name: *const c_char) -> *const c_char;
     fn sysconf(name: c_int) -> c_long;
     pub(crate) fn mmap(
         addr: *mut c_void,
@@ -234,6 +238,150 @@ unsafe extern "C" {
     #[cfg(not(target_os = "linux"))]
     fn accept(sockfd: c_int, addr: *mut c_void, addrlen: *mut u32) -> c_int;
     fn poll(fds: *mut PollFd, nfds: c_uint, timeout: c_int) -> c_int;
+}
+
+#[cfg(unix)]
+unsafe fn posix_open(path: *const c_char, oflag: c_int, mode: c_uint) -> c_int {
+    unsafe { open(path, oflag, mode) }
+}
+
+#[cfg(not(unix))]
+unsafe fn posix_open(_path: *const c_char, _oflag: c_int, _mode: c_uint) -> c_int {
+    -1
+}
+
+#[cfg(unix)]
+unsafe fn posix_fcntl_get(fd: c_int, cmd: c_int) -> c_int {
+    unsafe { fcntl(fd, cmd) }
+}
+
+#[cfg(not(unix))]
+unsafe fn posix_fcntl_get(_fd: c_int, _cmd: c_int) -> c_int {
+    -1
+}
+
+#[cfg(unix)]
+unsafe fn posix_fcntl_set(fd: c_int, cmd: c_int, arg: c_int) -> c_int {
+    unsafe { fcntl(fd, cmd, arg) }
+}
+
+#[cfg(not(unix))]
+unsafe fn posix_fcntl_set(_fd: c_int, _cmd: c_int, _arg: c_int) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn close(_fd: c_int) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn read(_fd: c_int, _buf: *mut c_void, _count: usize) -> isize {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn write(_fd: c_int, _buf: *const c_void, _count: usize) -> isize {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn pread(_fd: c_int, _buf: *mut c_void, _count: usize, _offset: i64) -> isize {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn pwrite(_fd: c_int, _buf: *const c_void, _count: usize, _offset: i64) -> isize {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn clock_gettime(_clk_id: c_int, _tp: *mut Timespec) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn sysconf(_name: c_int) -> c_long {
+    -1
+}
+
+#[cfg(not(unix))]
+pub(crate) unsafe fn mmap(
+    _addr: *mut c_void,
+    _length: usize,
+    _prot: c_int,
+    _flags: c_int,
+    _fd: c_int,
+    _offset: isize,
+) -> *mut c_void {
+    (!0usize) as *mut c_void
+}
+
+#[cfg(not(unix))]
+pub(crate) unsafe fn munmap(_addr: *mut c_void, _length: usize) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn pipe(_fds: *mut c_int) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn socket(_domain: c_int, _ty: c_int, _protocol: c_int) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn setsockopt(
+    _sockfd: c_int,
+    _level: c_int,
+    _optname: c_int,
+    _optval: *const c_void,
+    _optlen: u32,
+) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn getsockopt(
+    _sockfd: c_int,
+    _level: c_int,
+    _optname: c_int,
+    _optval: *mut c_void,
+    _optlen: *mut u32,
+) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn bind(_sockfd: c_int, _addr: *const SockAddrIn, _addrlen: u32) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn listen(_sockfd: c_int, _backlog: c_int) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn getsockname(_sockfd: c_int, _addr: *mut SockAddrIn, _addrlen: *mut u32) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn connect(_sockfd: c_int, _addr: *const SockAddrIn, _addrlen: u32) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn accept(_sockfd: c_int, _addr: *mut c_void, _addrlen: *mut u32) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn poll(_fds: *mut PollFd, _nfds: c_uint, _timeout: c_int) -> c_int {
+    -1
 }
 
 /// Converts a positive POSIX `errno` value into an [`io::Error`].
@@ -312,7 +460,7 @@ impl fmt::Debug for OwnedFd {
 
 /// Sets or clears `O_NONBLOCK` on an open file descriptor.
 pub fn set_nonblocking(fd: i32, nonblocking: bool) -> io::Result<()> {
-    let flags = unsafe { fcntl(fd, F_GETFL) };
+    let flags = unsafe { posix_fcntl_get(fd, F_GETFL) };
     if flags < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -321,7 +469,7 @@ pub fn set_nonblocking(fd: i32, nonblocking: bool) -> io::Result<()> {
     } else {
         flags & !O_NONBLOCK
     };
-    if unsafe { fcntl(fd, F_SETFL, next) } < 0 {
+    if unsafe { posix_fcntl_set(fd, F_SETFL, next) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -329,11 +477,11 @@ pub fn set_nonblocking(fd: i32, nonblocking: bool) -> io::Result<()> {
 
 /// Sets `FD_CLOEXEC` on an open file descriptor.
 pub fn set_cloexec(fd: i32) -> io::Result<()> {
-    let flags = unsafe { fcntl(fd, F_GETFD) };
+    let flags = unsafe { posix_fcntl_get(fd, F_GETFD) };
     if flags < 0 {
         return Err(io::Error::last_os_error());
     }
-    if unsafe { fcntl(fd, F_SETFD, flags | FD_CLOEXEC) } < 0 {
+    if unsafe { posix_fcntl_set(fd, F_SETFD, flags | FD_CLOEXEC) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -724,7 +872,7 @@ pub fn open_file(path: &Path, mode: OpenMode) -> io::Result<OwnedFd> {
         OpenMode::ReadWriteCreate => O_RDWR | O_CREAT | O_CLOEXEC,
         OpenMode::ReadWriteCreateTrunc => O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC,
     };
-    let raw = unsafe { open(c_path.as_ptr(), flags, 0o644 as c_uint) };
+    let raw = unsafe { posix_open(c_path.as_ptr(), flags, 0o644 as c_uint) };
     if raw < 0 {
         return Err(io::Error::last_os_error());
     }

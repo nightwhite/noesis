@@ -66,13 +66,13 @@ jobs:
             cross_linux_arm64: true
             can_run_native: false
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             archive_ext: tar.gz
             bin_ext: ""
             cross_linux_arm64: false
             can_run_native: true
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-latest
             archive_ext: tar.gz
             bin_ext: ""
             cross_linux_arm64: false

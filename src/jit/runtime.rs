@@ -13,8 +13,17 @@ use crate::sys::ast::{bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_t
 
 unsafe extern "C" {
     fn calloc(nmemb: usize, size: usize) -> *mut c_void;
-    fn posix_memalign(memptr: *mut *mut c_void, alignment: usize, size: usize) -> c_int;
     fn free(ptr: *mut c_void);
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn posix_memalign(memptr: *mut *mut c_void, alignment: usize, size: usize) -> c_int;
+}
+
+#[cfg(not(unix))]
+unsafe fn posix_memalign(_memptr: *mut *mut c_void, _alignment: usize, _size: usize) -> c_int {
+    -1
 }
 
 /// System V AMD64 128-bit register pair returned in `(RAX, RDX)`.

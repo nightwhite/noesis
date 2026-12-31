@@ -224,6 +224,7 @@ impl SockAddrUn {
 // `*const SockAddrIn` for IPv4 TCP; here we bind the generic POSIX `struct sockaddr*`
 // signatures as `*const c_void` / `*mut c_void` so both `AF_INET` (UDP) and `AF_UNIX`
 // share one standard FFI interface without touching `src/io_pal/*`.
+#[cfg(unix)]
 #[allow(clashing_extern_declarations)]
 unsafe extern "C" {
     fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
@@ -267,6 +268,92 @@ unsafe extern "C" {
     ) -> isize;
     fn shutdown(sockfd: c_int, how: c_int) -> c_int;
     fn poll(fds: *mut PollFd, nfds: c_uint, timeout: c_int) -> c_int;
+}
+
+#[cfg(not(unix))]
+unsafe fn socket(_domain: c_int, _ty: c_int, _protocol: c_int) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn setsockopt(
+    _sockfd: c_int,
+    _level: c_int,
+    _optname: c_int,
+    _optval: *const c_void,
+    _optlen: u32,
+) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn getsockopt(
+    _sockfd: c_int,
+    _level: c_int,
+    _optname: c_int,
+    _optval: *mut c_void,
+    _optlen: *mut u32,
+) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn bind(_sockfd: c_int, _addr: *const c_void, _addrlen: u32) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn listen(_sockfd: c_int, _backlog: c_int) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn getsockname(_sockfd: c_int, _addr: *mut c_void, _addrlen: *mut u32) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn connect(_sockfd: c_int, _addr: *const c_void, _addrlen: u32) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn accept(_sockfd: c_int, _addr: *mut c_void, _addrlen: *mut u32) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn sendto(
+    _sockfd: c_int,
+    _buf: *const c_void,
+    _len: usize,
+    _flags: c_int,
+    _dest_addr: *const c_void,
+    _addrlen: u32,
+) -> isize {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn recvfrom(
+    _sockfd: c_int,
+    _buf: *mut c_void,
+    _len: usize,
+    _flags: c_int,
+    _src_addr: *mut c_void,
+    _addrlen: *mut u32,
+) -> isize {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn shutdown(_sockfd: c_int, _how: c_int) -> c_int {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn poll(_fds: *mut PollFd, _nfds: c_uint, _timeout: c_int) -> c_int {
+    -1
 }
 
 /// Polls a single descriptor for `events` (`POLLIN` / `POLLOUT`) up to `timeout_ms` (`-1` = infinite).

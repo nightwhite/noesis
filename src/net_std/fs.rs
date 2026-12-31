@@ -37,9 +37,20 @@ fn next_fs_token() -> u64 {
     NEXT_FS_TOKEN.fetch_add(1, Ordering::Relaxed)
 }
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
     fn fsync(fd: c_int) -> c_int;
+}
+
+#[cfg(not(unix))]
+unsafe fn lseek(_fd: c_int, _offset: i64, _whence: c_int) -> i64 {
+    -1
+}
+
+#[cfg(not(unix))]
+unsafe fn fsync(_fd: c_int) -> c_int {
+    -1
 }
 
 /// Queries the byte length of an open regular file descriptor via POSIX `lseek(SEEK_END)`.
