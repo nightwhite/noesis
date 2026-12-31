@@ -75,7 +75,7 @@ fn print_usage() {
          \x20               [--emit-ll f.ll] [--emit-c f.c] [--emit-h f.h] [--emit-rs f_ffi.rs]\n\
          \x20               [--no-opt] [--no-cache] [--cache-dir <dir>]\n\
          \x20 noesis matrix <module.noe> [--json]                          Cross-compile & verify all 8 Tier-1 targets + LTO/PGO\n\
-         \x20 noesis bind   <module.noe|module.noeb> --lang rust|python|node|c|wasm -o <out_dir>\n\
+         \x20 noesis bind   <module.noe|module.noeb> --lang rust|python|node|c|wasm|ts -o <out_dir>\n\
          \x20               [--name <pkg>] [--version <v>] [--prefix <sym_prefix>]\n\
          \x20 noesis lens   <module.noe|module.noeb> [--v2] [--format text|json|html|pseudo] [--sign] [-o <out>]\n\
          \x20 noesis test   [paths...] [--filter <substr>] [--jobs N] [--json]\n\
@@ -2098,7 +2098,7 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
 fn cmd_bind(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err(
-            "usage: noesis bind <module.noe|module.noeb> --lang rust|python|node|c|wasm -o <out_dir> [--name <pkg>] [--version <v>] [--prefix <sym_prefix>]"
+            "usage: noesis bind <module.noe|module.noeb> --lang rust|python|node|c|wasm|ts -o <out_dir> [--name <pkg>] [--version <v>] [--prefix <sym_prefix>]"
                 .to_string(),
         );
     }
@@ -2114,7 +2114,7 @@ fn cmd_bind(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: noesis bind <module.noe|module.noeb> --lang rust|python|node|c|wasm -o <out_dir> [--name <pkg>] [--version <v>] [--prefix <sym_prefix>]"
+                    "usage: noesis bind <module.noe|module.noeb> --lang rust|python|node|c|wasm|ts -o <out_dir> [--name <pkg>] [--version <v>] [--prefix <sym_prefix>]"
                 );
                 return Ok(());
             }
@@ -2183,7 +2183,7 @@ fn cmd_bind(args: &[String]) -> Result<(), String> {
     let input = input_path
         .ok_or_else(|| "missing <module.noe|module.noeb> for `noesis bind`".to_string())?;
     let target =
-        lang.ok_or_else(|| "missing required `--lang rust|python|node|c|wasm`".to_string())?;
+        lang.ok_or_else(|| "missing required `--lang rust|python|node|c|wasm|ts`".to_string())?;
     let out_dir = out_dir.ok_or_else(|| "missing required `-o <out_dir>`".to_string())?;
     let derived_name = pkg_name.unwrap_or_else(|| {
         Path::new(input)
