@@ -1,0 +1,400 @@
+!N2
+
+// =============================================================================
+// `selfhost/noesisc/operands.noe` — Layer 4: Operand Loading, Slots & Slices
+// =============================================================================
+// Pure `!N2` (0 `unsafe`, 0 `trusted`, 100% statically proven bounds).
+// Operand type inference, register/literal SSA materialization, mutable slot
+// stores (`%v_`/`%ra_`), and arena/param slice pointer & length preparation.
+// =============================================================================
+
+use emit_buf emit_byte
+use emit_buf emit_pack
+use emit_buf emit_slice
+use emit_buf emit_u64
+use emit_buf emit_val
+use emit_buf fresh_tmp
+use types scalar_align
+use types emit_llvm_ty
+use lexer pack_tok_lo
+use lexer pack_tok_hi
+use lexer parse_reg_tok
+use lexer parse_hex_u64
+use lexer is_dec_int_tok
+use lexer is_float_tok
+
+// Infer scalar type tag of an operand (register lookup or literal classification).
+pub fn infer_op_ty %0:ro<u8> %1:usize %2:usize %3:ro<u8> %4:mut<usize> -> u8
+  %5:usize = len %0
+  %6:usize = len %3
+  guard <= 8192 %6
+  %7:bool = gt %2 0
+  if_cond %7
+    %8:bool = lt %1 %5
+    if_cond %8
+      %9:u8 = ld %0 %1
+      %10:bool = eq %9 37
+      if_cond %10
+        %11:i64 = call parse_reg_tok %0 %1 %2
+        %12:bool = ge %11 0
+        if_cond %12
+          %13:usize = cast usize %11
+          %14:bool = lt %13 2048
+          if_cond %14
+            %15:usize = mul %13 4
+            %16:usize = add %15 1
+            %17:usize = add %15 2
+            %18:u8 = ld %3 %15
+            %19:u8 = ld %3 %16
+            %20:u8 = ld %3 %17
+            %21:bool = ne %20 0
+            %22:bool = ge %18 1
+            %23:bool = le %18 3
+            %24:bool = and %22 %23
+            %25:bool = and %21 %24
+            if_cond %25
+              ret %19
+            end
+          end
+        end
+        ret 0
+      end
+      %26:u64 = call pack_tok_lo %0 %1 %2
+      %27:u64 = call pack_tok_hi %0 %1 %2
+      %28:bool = eq %2 4
+      %29:bool = eq %26 0x65757274 // == "true"
+      %30:bool = and %28 %29
+      %31:bool = eq %2 5
+      %32:bool = eq %26 0x65736C6166 // == "false"
+      %33:bool = and %31 %32
+      %34:bool = or %30 %33
+      if_cond %34
+        ret 12
+      end
+      %35:bool = call parse_hex_u64 %0 %1 %2 %4
+      if_cond %35
+        ret 8
+      end
+      %36:bool = call is_dec_int_tok %0 %1 %2
+      if_cond %36
+        ret 4
+      end
+      %37:bool = call is_float_tok %0 %1 %2
+      if_cond %37
+        ret 11
+      end
+    end
+  end
+  ret 0
+end
+
+// Materialize an operand of expected scalar type `ty`; returns `r*2+1` for `%r<r>`, `t*2` for `%t<t>`, or `0` on error.
+pub fn load_operand %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:usize %4:usize %5:u8 %6:ro<u8> -> usize
+  %7:usize = len %0
+  %8:usize = len %2
+  %9:usize = len %6
+  guard <= 32 %8
+  guard <= 8192 %9
+  %10:bool = eq %4 0
+  if_cond %10
+    st %2 6 2
+    ret 0
+  end
+  %11:bool = ge %3 %7
+  if_cond %11
+    st %2 6 2
+    ret 0
+  end
+  %12:u8 = ld %0 %3
+  %13:bool = eq %12 37
+  if_cond %13
+    %14:i64 = call parse_reg_tok %0 %3 %4
+    %15:bool = lt %14 0
+    if_cond %15
+      st %2 6 3
+      ret 0
+    end
+    %16:usize = cast usize %14
+    %17:bool = lt %16 2048
+    if_cond %17
+      %18:usize = mul %16 4
+      %19:usize = add %18 1
+      %20:usize = add %18 2
+      %21:u8 = ld %6 %18
+      %22:u8 = ld %6 %19
+      %23:u8 = ld %6 %20
+      %24:bool = ne %23 0
+      %25:bool = eq %22 %5
+      %26:bool = and %24 %25
+      if_cond %26
+        %27:bool = eq %21 1
+        if_cond %27
+          %28:usize = shl %16 1
+          %29:usize = add %28 1
+          ret %29
+        end
+        %30:bool = eq %21 2
+        %31:bool = eq %21 3
+        %32:bool = or %30 %31
+        if_cond %32
+          %33:u64 = cast u64 %16
+          %34:usize = call fresh_tmp %2
+          %35:u64 = cast u64 %34
+          %36:bool = eq %5 12
+          if_cond %36
+            call emit_pack %1 %2 0x74252020 4 // "  %t"
+            call emit_u64 %1 %2 %35
+            call emit_pack %1 %2 0x2064616F6C203D20 8 // " = load "
+            call emit_pack %1 %2 0x20727470202C3869 8 // "i8, ptr "
+            call emit_pack %1 %2 0x5F7625 3 // "%v_"
+            call emit_u64 %1 %2 %33
+            call emit_pack %1 %2 0x206E67696C61202C 8 // ", align "
+            call emit_pack %1 %2 0xA31 2 // "1\n"
+            %37:usize = call fresh_tmp %2
+            %38:u64 = cast u64 %37
+            call emit_pack %1 %2 0x74252020 4 // "  %t"
+            call emit_u64 %1 %2 %38
+            call emit_pack %1 %2 0x636E757274203D20 8 // " = trunc"
+            call emit_pack %1 %2 0x742520386920 6 // " i8 %t"
+            call emit_u64 %1 %2 %35
+            call emit_pack %1 %2 0xA3169206F7420 7 // " to i1\n"
+            %39:usize = shl %37 1
+            ret %39
+          else_br
+            %40:usize = call scalar_align %5
+            %41:u64 = cast u64 %40
+            call emit_pack %1 %2 0x74252020 4 // "  %t"
+            call emit_u64 %1 %2 %35
+            call emit_pack %1 %2 0x2064616F6C203D20 8 // " = load "
+            call emit_llvm_ty %1 %2 %5
+            call emit_pack %1 %2 0x762520727470202C 8 // ", ptr %v"
+            call emit_byte %1 %2 95 // "_"
+            call emit_u64 %1 %2 %33
+            call emit_pack %1 %2 0x206E67696C61202C 8 // ", align "
+            call emit_u64 %1 %2 %41
+            call emit_byte %1 %2 10 // "\n"
+            %42:usize = shl %34 1
+            ret %42
+          end
+        end
+      end
+    end
+    st %2 6 3
+    ret 0
+  end
+  %43:usize = call fresh_tmp %2
+  %44:u64 = cast u64 %43
+  %45:usize = shl %43 1
+  %46:bool = eq %5 12
+  if_cond %46
+    %47:u64 = call pack_tok_lo %0 %3 %4
+    %48:u64 = call pack_tok_hi %0 %3 %4
+    %49:bool = eq %4 4
+    %50:bool = eq %47 0x65757274 // == "true"
+    %51:bool = and %49 %50
+    if_cond %51
+      call emit_pack %1 %2 0x74252020 4 // "  %t"
+      call emit_u64 %1 %2 %44
+      call emit_pack %1 %2 0x316920726F203D20 8 // " = or i1"
+      call emit_pack %1 %2 0x202C65736C616620 8 // " false, "
+      call emit_pack %1 %2 0xA65757274 5 // "true\n"
+      ret %45
+    end
+    %52:bool = eq %4 5
+    %53:bool = eq %47 0x65736C6166 // == "false"
+    %54:bool = and %52 %53
+    if_cond %54
+      call emit_pack %1 %2 0x74252020 4 // "  %t"
+      call emit_u64 %1 %2 %44
+      call emit_pack %1 %2 0x316920726F203D20 8 // " = or i1"
+      call emit_pack %1 %2 0x202C65736C616620 8 // " false, "
+      call emit_pack %1 %2 0xA65736C6166 6 // "false\n"
+      ret %45
+    end
+    st %2 6 2
+    ret 0
+  end
+  %55:bool = eq %5 10
+  %56:bool = eq %5 11
+  %57:bool = or %55 %56
+  if_cond %57
+    %58:bool = call is_float_tok %0 %3 %4
+    %59:bool = call is_dec_int_tok %0 %3 %4
+    %60:bool = or %58 %59
+    if_cond %60
+      call emit_pack %1 %2 0x74252020 4 // "  %t"
+      call emit_u64 %1 %2 %44
+      if_cond %55
+        call emit_pack %1 %2 0x7572747066203D20 8 // " = fptru"
+        call emit_pack %1 %2 0x6C62756F6420636E 8 // "nc doubl"
+        call emit_pack %1 %2 0x2065 2 // "e "
+        call emit_slice %1 %2 %0 %3 %4
+        %61:bool = not %58
+        if_cond %61
+          call emit_pack %1 %2 0x302E 2 // ".0"
+        end
+        call emit_pack %1 %2 0x616F6C66206F7420 8 // " to floa"
+        call emit_pack %1 %2 0xA74 2 // "t\n"
+      else_br
+        call emit_pack %1 %2 0x2064646166203D20 8 // " = fadd "
+        call emit_pack %1 %2 0x2D20656C62756F64 8 // "double -"
+        call emit_pack %1 %2 0x202C302E30 5 // "0.0, "
+        call emit_slice %1 %2 %0 %3 %4
+        %62:bool = not %58
+        if_cond %62
+          call emit_pack %1 %2 0x302E 2 // ".0"
+        end
+        call emit_byte %1 %2 10 // "\n"
+      end
+      ret %45
+    end
+    st %2 6 2
+    ret 0
+  end
+  %63:bool = call parse_hex_u64 %0 %3 %4 %2
+  if_cond %63
+    %64:usize = ld %2 12
+    %65:u64 = cast u64 %64
+    call emit_pack %1 %2 0x74252020 4 // "  %t"
+    call emit_u64 %1 %2 %44
+    call emit_pack %1 %2 0x20646461203D20 7 // " = add "
+    call emit_llvm_ty %1 %2 %5
+    call emit_pack %1 %2 0x202C3020 4 // " 0, "
+    call emit_u64 %1 %2 %65
+    call emit_byte %1 %2 10 // "\n"
+    ret %45
+  end
+  %66:bool = call is_dec_int_tok %0 %3 %4
+  if_cond %66
+    call emit_pack %1 %2 0x74252020 4 // "  %t"
+    call emit_u64 %1 %2 %44
+    call emit_pack %1 %2 0x20646461203D20 7 // " = add "
+    call emit_llvm_ty %1 %2 %5
+    call emit_pack %1 %2 0x202C3020 4 // " 0, "
+    call emit_slice %1 %2 %0 %3 %4
+    call emit_byte %1 %2 10 // "\n"
+    ret %45
+  end
+  st %2 6 2
+  ret 0
+end
+
+// Store scalar value `vc` into `%v_<reg>` (or `%ra_<reg>` if `is_ra`).
+pub fn store_slot %0:mut<u8> %1:mut<usize> %2:usize %3:u8 %4:usize %5:bool -> void
+  %6:u64 = cast u64 %2
+  %7:bool = eq %3 12
+  if_cond %7
+    %8:usize = call fresh_tmp %1
+    %9:u64 = cast u64 %8
+    call emit_pack %0 %1 0x74252020 4 // "  %t"
+    call emit_u64 %0 %1 %9
+    call emit_pack %0 %1 0x207478657A203D20 8 // " = zext "
+    call emit_pack %0 %1 0x203169 3 // "i1 "
+    call emit_val %0 %1 %4
+    call emit_pack %0 %1 0x200A3869206F7420 8 // " to i8\n "
+    call emit_pack %0 %1 0x692065726F747320 8 // " store i"
+    call emit_pack %0 %1 0x74252038 4 // "8 %t"
+    call emit_u64 %0 %1 %9
+    if_cond %5
+      call emit_pack %0 %1 0x722520727470202C 8 // ", ptr %r"
+      call emit_pack %0 %1 0x5F61 2 // "a_"
+    else_br
+      call emit_pack %0 %1 0x762520727470202C 8 // ", ptr %v"
+      call emit_byte %0 %1 95 // "_"
+    end
+    call emit_u64 %0 %1 %6
+    call emit_pack %0 %1 0x206E67696C61202C 8 // ", align "
+    call emit_pack %0 %1 0xA31 2 // "1\n"
+  else_br
+    %10:usize = call scalar_align %3
+    %11:u64 = cast u64 %10
+    call emit_pack %0 %1 0x2065726F74732020 8 // "  store "
+    call emit_llvm_ty %0 %1 %3
+    call emit_byte %0 %1 32 // " "
+    call emit_val %0 %1 %4
+    if_cond %5
+      call emit_pack %0 %1 0x722520727470202C 8 // ", ptr %r"
+      call emit_pack %0 %1 0x5F61 2 // "a_"
+    else_br
+      call emit_pack %0 %1 0x762520727470202C 8 // ", ptr %v"
+      call emit_byte %0 %1 95 // "_"
+    end
+    call emit_u64 %0 %1 %6
+    call emit_pack %0 %1 0x206E67696C61202C 8 // ", align "
+    call emit_u64 %0 %1 %11
+    call emit_byte %0 %1 10 // "\n"
+  end
+  ret
+end
+
+// Load `arena_alloc` slice pointer from `%sp_<reg>` if kind==6 (returns temp id), else 0 (`%p<reg>_ptr`).
+pub fn prep_slice_ptr %0:mut<u8> %1:mut<usize> %2:usize %3:u8 -> usize
+  %4:bool = eq %3 6
+  if_cond %4
+    %5:usize = call fresh_tmp %1
+    %6:u64 = cast u64 %5
+    %7:u64 = cast u64 %2
+    call emit_pack %0 %1 0x74252020 4 // "  %t"
+    call emit_u64 %0 %1 %6
+    call emit_pack %0 %1 0x2064616F6C203D20 8 // " = load "
+    call emit_pack %0 %1 0x727470202C727470 8 // "ptr, ptr"
+    call emit_pack %0 %1 0x5F70732520 5 // " %sp_"
+    call emit_u64 %0 %1 %7
+    call emit_pack %0 %1 0x206E67696C61202C 8 // ", align "
+    call emit_pack %0 %1 0xA38 2 // "8\n"
+    ret %5
+  end
+  ret 0
+end
+
+// Emit `%t<tid>` if `tid != 0`, else `%p<reg>_ptr`.
+pub fn emit_slice_ptr_name %0:mut<u8> %1:mut<usize> %2:usize %3:usize -> void
+  %4:bool = ne %3 0
+  if_cond %4
+    %5:u64 = cast u64 %3
+    call emit_pack %0 %1 0x7425 2 // "%t"
+    call emit_u64 %0 %1 %5
+  else_br
+    %6:u64 = cast u64 %2
+    call emit_pack %0 %1 0x7025 2 // "%p"
+    call emit_u64 %0 %1 %6
+    call emit_pack %0 %1 0x7274705F 4 // "_ptr"
+  end
+  ret
+end
+
+// Load `arena_alloc` slice len from `%sl_<reg>` if kind==6 (returns temp id), else 0 (`%p<reg>_len`).
+pub fn prep_slice_len %0:mut<u8> %1:mut<usize> %2:usize %3:u8 -> usize
+  %4:bool = eq %3 6
+  if_cond %4
+    %5:usize = call fresh_tmp %1
+    %6:u64 = cast u64 %5
+    %7:u64 = cast u64 %2
+    call emit_pack %0 %1 0x74252020 4 // "  %t"
+    call emit_u64 %0 %1 %6
+    call emit_pack %0 %1 0x2064616F6C203D20 8 // " = load "
+    call emit_pack %0 %1 0x727470202C343669 8 // "i64, ptr"
+    call emit_pack %0 %1 0x5F6C732520 5 // " %sl_"
+    call emit_u64 %0 %1 %7
+    call emit_pack %0 %1 0x206E67696C61202C 8 // ", align "
+    call emit_pack %0 %1 0xA38 2 // "8\n"
+    ret %5
+  end
+  ret 0
+end
+
+// Emit `%t<tid>` if `tid != 0`, else `%p<reg>_len`.
+pub fn emit_slice_len_name %0:mut<u8> %1:mut<usize> %2:usize %3:usize -> void
+  %4:bool = ne %3 0
+  if_cond %4
+    %5:u64 = cast u64 %3
+    call emit_pack %0 %1 0x7425 2 // "%t"
+    call emit_u64 %0 %1 %5
+  else_br
+    %6:u64 = cast u64 %2
+    call emit_pack %0 %1 0x7025 2 // "%p"
+    call emit_u64 %0 %1 %6
+    call emit_pack %0 %1 0x6E656C5F 4 // "_len"
+  end
+  ret
+end

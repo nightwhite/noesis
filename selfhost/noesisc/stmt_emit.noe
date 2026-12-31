@@ -1,0 +1,1132 @@
+!N2
+
+// =============================================================================
+// `noesisc::stmt_emit` — Structured Statement & Control-Flow IR Emitter
+// =============================================================================
+// Compiles statements inside a `!N2` function body (`var`, `set`, `st`, `guard`,
+// `if_cond`/`else_br`, `for_range`, `while_lt`, `break_loop`, `continue_loop`,
+// `arena_alloc`, `yield`, `ret`, `call`, `%r:T = ...`, and closing `end`).
+// =============================================================================
+
+use emit_buf emit_byte
+use emit_buf emit_pack
+use emit_buf emit_u64
+use emit_buf emit_val
+use emit_buf fresh_tmp
+use emit_buf fresh_lbl
+use types scalar_align
+use types emit_llvm_ty
+use types emit_mem_ty
+use types emit_default_ret
+use lexer pack_tok_lo
+use lexer pack_tok_hi
+use lexer parse_reg_tok
+use lexer parse_reg_ty_tok
+use operands infer_op_ty
+use operands load_operand
+use operands store_slot
+use operands prep_slice_ptr
+use operands emit_slice_ptr_name
+use expr_emit emit_cmp_instr
+use expr_emit emit_binop_instr
+use expr_emit emit_call_instr
+use arena_emit emit_arena_alloc_stmt
+use let_emit emit_let_stmt
+
+// Compile one statement inside a function; returns `true` when the function's closing `end` is reached.
+pub fn emit_stmt %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:ro<usize> %4:ro<usize> %5:ro<u8> %6:mut<u8> %7:mut<usize> -> bool
+  %8:usize = len %0
+  %9:usize = len %2
+  %10:usize = len %3
+  %11:usize = len %6
+  %12:usize = len %7
+  guard <= 32 %9
+  guard <= 64 %10
+  guard <= 8192 %11
+  guard <= 512 %12
+  %13:usize = ld %2 10
+  %14:usize = ld %3 0
+  %15:usize = ld %3 32
+  %16:u64 = call pack_tok_lo %0 %14 %15
+  %17:u64 = call pack_tok_hi %0 %14 %15
+  %18:bool = eq %15 8
+  %19:bool = eq %16 0x7365726975716572 // == "requires"
+  %20:bool = and %18 %19
+  %21:bool = eq %15 7
+  %22:bool = eq %16 0x73657275736E65 // == "ensures"
+  %23:bool = and %21 %22
+  %24:bool = or %20 %23
+  if_cond %24
+    ret false
+  end
+  %25:bool = eq %15 7
+  %26:bool = eq %16 0x72625F65736C65 // == "else_br"
+  %27:bool = and %25 %26
+  if_cond %27
+    %28:usize = ld %2 5
+    %29:bool = gt %28 0
+    if_cond %29
+      %30:usize = sub %28 1
+      %31:bool = lt %30 64
+      if_cond %31
+        %32:usize = mul %30 8
+        %33:usize = add %32 1
+        %34:usize = add %32 2
+        %35:usize = ld %7 %32
+        %36:bool = eq %35 4
+        if_cond %36
+          %37:usize = ld %7 %33
+          %38:usize = ld %7 %34
+          %39:u64 = cast u64 %37
+          %40:u64 = cast u64 %38
+          %41:usize = ld %2 8
+          %42:bool = eq %41 0
+          if_cond %42
+            call emit_pack %1 %2 0x62616C2072622020 8 // "  br lab"
+            call emit_pack %1 %2 0x4C25206C65 5 // "el %L"
+            call emit_u64 %1 %2 %40
+            call emit_byte %1 %2 10 // "\n"
+          end
+          call emit_byte %1 %2 76 // "L"
+          call emit_u64 %1 %2 %39
+          call emit_pack %1 %2 0xA3A 2 // ":\n"
+          st %7 %32 5
+          st %2 8 0
+          ret false
+        end
+      end
+    end
+    st %2 6 2
+    ret false
+  end
+  %43:bool = eq %15 3
+  %44:bool = eq %16 0x646E65 // == "end"
+  %45:bool = and %43 %44
+  if_cond %45
+    %46:usize = ld %2 5
+    %47:bool = gt %46 0
+    %48:bool = not %47
+    if_cond %48
+      st %2 6 2
+      ret false
+    end
+    %49:usize = sub %46 1
+    st %2 5 %49
+    %50:bool = lt %49 64
+    %51:bool = not %50
+    if_cond %51
+      st %2 6 5
+      ret false
+    end
+    %52:usize = mul %49 8
+    %53:usize = add %52 1
+    %54:usize = add %52 2
+    %55:usize = add %52 3
+    %56:usize = add %52 4
+    %57:usize = ld %7 %52
+    %58:usize = ld %2 8
+    %59:bool = eq %58 0
+    %60:bool = eq %57 1
+    if_cond %60
+      if_cond %59
+        %61:usize = ld %2 7
+        %62:u8 = cast u8 %61
+        call emit_default_ret %1 %2 %62
+      end
+      call emit_pack %1 %2 0xA0A7D 3 // "}\n\n"
+      ret true
+    end
+    %63:bool = eq %57 2
+    if_cond %63
+      %64:usize = ld %7 %53
+      %65:usize = ld %7 %54
+      %66:usize = ld %7 %55
+      %67:usize = ld %7 %56
+      %68:u64 = cast u64 %64
+      %69:u64 = cast u64 %65
+      %70:u64 = cast u64 %66
+      %71:u64 = cast u64 %67
+      if_cond %59
+        call emit_pack %1 %2 0x62616C2072622020 8 // "  br lab"
+        call emit_pack %1 %2 0x4C25206C65 5 // "el %L"
+        call emit_u64 %1 %2 %69
+        call emit_byte %1 %2 10 // "\n"
+      end
+      %72:usize = call fresh_tmp %2
+      %73:usize = call fresh_tmp %2
+      %74:u64 = cast u64 %72
+      %75:u64 = cast u64 %73
+      call emit_byte %1 %2 76 // "L"
+      call emit_u64 %1 %2 %69
+      call emit_pack %1 %2 0x742520200A3A 6 // ":\n  %t"
+      call emit_u64 %1 %2 %74
+      call emit_pack %1 %2 0x2064616F6C203D20 8 // " = load "
+      call emit_pack %1 %2 0x727470202C343669 8 // "i64, ptr"
+      call emit_pack %1 %2 0x5F762520 4 // " %v_"
+      call emit_u64 %1 %2 %71
+      call emit_pack %1 %2 0x206E67696C61202C 8 // ", align "
+      call emit_pack %1 %2 0x742520200A38 6 // "8\n  %t"
+      call emit_u64 %1 %2 %75
+      call emit_pack %1 %2 0x6920646461203D20 8 // " = add i"
+      call emit_pack %1 %2 0x7425203436 5 // "64 %t"
+      call emit_u64 %1 %2 %74
+      call emit_pack %1 %2 0x747320200A31202C 8 // ", 1\n  st"
+      call emit_pack %1 %2 0x203436692065726F 8 // "ore i64 "
+      call emit_pack %1 %2 0x7425 2 // "%t"
+      call emit_u64 %1 %2 %75
+      call emit_pack %1 %2 0x762520727470202C 8 // ", ptr %v"
+      call emit_byte %1 %2 95 // "_"
+      call emit_u64 %1 %2 %71
+      call emit_pack %1 %2 0x206E67696C61202C 8 // ", align "
+      call emit_pack %1 %2 0x6C20726220200A38 8 // "8\n  br l"
+      call emit_pack %1 %2 0x4C25206C656261 7 // "abel %L"
+      call emit_u64 %1 %2 %68
+      call emit_pack %1 %2 0x4C0A 2 // "\nL"
+      call emit_u64 %1 %2 %70
+      call emit_pack %1 %2 0xA3A 2 // ":\n"
+      st %2 8 0
+      ret false
+    end
+    %76:bool = eq %57 3
+    if_cond %76
+      %77:usize = ld %7 %53
+      %78:usize = ld %7 %55
+      %79:u64 = cast u64 %77
+      %80:u64 = cast u64 %78
+      if_cond %59
+        call emit_pack %1 %2 0x62616C2072622020 8 // "  br lab"
+        call emit_pack %1 %2 0x4C25206C65 5 // "el %L"
+        call emit_u64 %1 %2 %79
+        call emit_byte %1 %2 10 // "\n"
+      end
+      call emit_byte %1 %2 76 // "L"
+      call emit_u64 %1 %2 %80
+      call emit_pack %1 %2 0xA3A 2 // ":\n"
+      st %2 8 0
+      ret false
+    end
+    %81:bool = eq %57 4
+    if_cond %81
+      %82:usize = ld %7 %53
+      %83:usize = ld %7 %54
+      %84:u64 = cast u64 %82
+      %85:u64 = cast u64 %83
+      if_cond %59
+        call emit_pack %1 %2 0x62616C2072622020 8 // "  br lab"
+        call emit_pack %1 %2 0x4C25206C65 5 // "el %L"
+        call emit_u64 %1 %2 %85
+        call emit_byte %1 %2 10 // "\n"
+      end
+      call emit_byte %1 %2 76 // "L"
+      call emit_u64 %1 %2 %84
+      call emit_pack %1 %2 0x6C20726220200A3A 8 // ":\n  br l"
+      call emit_pack %1 %2 0x4C25206C656261 7 // "abel %L"
+      call emit_u64 %1 %2 %85
+      call emit_pack %1 %2 0x4C0A 2 // "\nL"
+      call emit_u64 %1 %2 %85
+      call emit_pack %1 %2 0xA3A 2 // ":\n"
+      st %2 8 0
+      ret false
+    end
+    %86:bool = eq %57 5
+    if_cond %86
+      %87:usize = ld %7 %54
+      %88:u64 = cast u64 %87
+      if_cond %59
+        call emit_pack %1 %2 0x62616C2072622020 8 // "  br lab"
+        call emit_pack %1 %2 0x4C25206C65 5 // "el %L"
+        call emit_u64 %1 %2 %88
+        call emit_byte %1 %2 10 // "\n"
+      end
+      call emit_byte %1 %2 76 // "L"
+      call emit_u64 %1 %2 %88
+      call emit_pack %1 %2 0xA3A 2 // ":\n"
+      st %2 8 0
+      ret false
+    end
+    st %2 6 5
+    ret false
+  end
+  %89:usize = ld %2 8
+  %90:bool = ne %89 0
+  if_cond %90
+    %91:usize = call fresh_lbl %2
+    %92:u64 = cast u64 %91
+    call emit_byte %1 %2 76 // "L"
+    call emit_u64 %1 %2 %92
+    call emit_pack %1 %2 0xA3A 2 // ":\n"
+    st %2 8 0
+  end
+  %93:bool = eq %15 5
+  %94:bool = eq %16 0x646C656979 // == "yield"
+  %95:bool = and %93 %94
+  if_cond %95
+    %96:bool = ne %13 2
+    if_cond %96
+      st %2 6 2
+      ret false
+    end
+    %97:usize = ld %2 5
+    %98:bool = gt %97 0
+    %99:bool = not %98
+    if_cond %99
+      st %2 6 2
+      ret false
+    end
+    %100:usize = sub %97 1
+    st %2 5 %100
+    %101:bool = lt %100 64
+    %102:bool = not %101
+    if_cond %102
+      st %2 6 5
+      ret false
+    end
+    %103:usize = mul %100 8
+    %104:usize = add %103 1
+    %105:usize = add %103 2
+    %106:usize = add %103 3
+    %107:usize = add %103 4
+    %108:usize = add %103 5
+    %109:usize = ld %7 %103
+    %110:bool = ne %109 6
+    if_cond %110
+      st %2 6 2
+      ret false
+    end
+    %111:usize = ld %7 %104
+    %112:usize = ld %7 %105
+    %113:usize = ld %7 %106
+    %114:usize = ld %7 %107
+    %115:usize = ld %7 %108
+    %116:usize = shr %115 8
+    %117:usize = and %115 255
+    %118:u8 = cast u8 %117
+    %119:usize = ld %3 1
+    %120:usize = ld %3 33
+    %121:usize = call load_operand %0 %1 %2 %119 %120 %118 %6
+    %122:bool = eq %121 0
+    if_cond %122
+      ret false
+    end
+    %123:usize = call fresh_tmp %2
+    %124:usize = shl %123 1
+    %125:usize = call fresh_tmp %2
+    %126:usize = shl %125 1
+    %127:u64 = cast u64 %113
+    %128:usize = call scalar_align %118
+    %129:u64 = cast u64 %128
+    call emit_pack %1 %2 0x2020 2 // "  "
+    call emit_val %1 %2 %124
+    call emit_pack %1 %2 0x2064616F6C203D20 8 // " = load "
+    call emit_llvm_ty %1 %2 %118
+    call emit_pack %1 %2 0x722520727470202C 8 // ", ptr %r"
+    call emit_pack %1 %2 0x5F61 2 // "a_"
+    call emit_u64 %1 %2 %127
+    call emit_pack %1 %2 0x206E67696C61202C 8 // ", align "
+    call emit_u64 %1 %2 %129
+    call emit_byte %1 %2 10 // "\n"
+    var %130:u8 = 1
+    %131:bool = eq %116 2
+    if_cond %131
+      set %130 = 7
+    end
+    %132:bool = eq %116 3
+    if_cond %132
+      set %130 = 6
+    end
+    %133:bool = eq %116 4
+    if_cond %133
+      set %130 = 10
+    end
+    call emit_binop_instr %1 %2 %126 %130 %118 %124 %121
+    call store_slot %1 %2 %113 %118 %126 true
+    %134:u64 = cast u64 %114
+    %135:u64 = cast u64 %111
+    %136:u64 = cast u64 %112
+    %137:usize = call fresh_tmp %2
+    %138:usize = call fresh_tmp %2
+    %139:u64 = cast u64 %137
+    %140:u64 = cast u64 %138
+    call emit_pack %1 %2 0x74252020 4 // "  %t"
+    call emit_u64 %1 %2 %139
+    call emit_pack %1 %2 0x2064616F6C203D20 8 // " = load "
+    call emit_pack %1 %2 0x727470202C343669 8 // "i64, ptr"
+    call emit_pack %1 %2 0x5F762520 4 // " %v_"
+    call emit_u64 %1 %2 %134
+    call emit_pack %1 %2 0x206E67696C61202C 8 // ", align "
+    call emit_pack %1 %2 0x742520200A38 6 // "8\n  %t"
+    call emit_u64 %1 %2 %140
+    call emit_pack %1 %2 0x6920646461203D20 8 // " = add i"
+    call emit_pack %1 %2 0x7425203436 5 // "64 %t"
+    call emit_u64 %1 %2 %139
+    call emit_pack %1 %2 0x747320200A31202C 8 // ", 1\n  st"
+    call emit_pack %1 %2 0x203436692065726F 8 // "ore i64 "
+    call emit_pack %1 %2 0x7425 2 // "%t"
+    call emit_u64 %1 %2 %140
+    call emit_pack %1 %2 0x762520727470202C 8 // ", ptr %v"
+    call emit_byte %1 %2 95 // "_"
+    call emit_u64 %1 %2 %134
+    call emit_pack %1 %2 0x206E67696C61202C 8 // ", align "
+    call emit_pack %1 %2 0x6C20726220200A38 8 // "8\n  br l"
+    call emit_pack %1 %2 0x4C25206C656261 7 // "abel %L"
+    call emit_u64 %1 %2 %135
+    call emit_pack %1 %2 0x4C0A 2 // "\nL"
+    call emit_u64 %1 %2 %136
+    call emit_pack %1 %2 0x722520200A3A 6 // ":\n  %r"
+    call emit_u64 %1 %2 %127
+    call emit_pack %1 %2 0x2064616F6C203D20 8 // " = load "
+    call emit_llvm_ty %1 %2 %118
+    call emit_pack %1 %2 0x722520727470202C 8 // ", ptr %r"
+    call emit_pack %1 %2 0x5F61 2 // "a_"
+    call emit_u64 %1 %2 %127
+    call emit_pack %1 %2 0x206E67696C61202C 8 // ", align "
+    call emit_u64 %1 %2 %129
+    call emit_byte %1 %2 10 // "\n"
+    %141:bool = lt %113 2048
+    if_cond %141
+      %142:usize = mul %113 4
+      %143:usize = add %142 1
+      %144:usize = add %142 2
+      st %6 %142 1
+      st %6 %143 %118
+      st %6 %144 1
+    end
+    ret false
+  end
+  %145:bool = lt %14 %8
+  if_cond %145
+    %146:u8 = ld %0 %14
+    %147:bool = eq %146 37
+    if_cond %147
+      call emit_let_stmt %0 %1 %2 %3 %4 %5 %6 %7
+      ret false
+    end
+  end
+  %148:bool = eq %15 3
+  %149:bool = eq %16 0x726176 // == "var"
+  %150:bool = and %148 %149
+  if_cond %150
+    %151:bool = ne %13 4
+    if_cond %151
+      st %2 6 2
+      ret false
+    end
+    %152:usize = ld %3 1
+    %153:usize = ld %3 33
+    %154:usize = ld %3 3
+    %155:usize = ld %3 35
+    %156:u8 = call parse_reg_ty_tok %0 %152 %153 %2
+    %157:usize = ld %2 11
+    %158:bool = ge %156 1
+    %159:bool = le %156 12
+    %160:bool = and %158 %159
+    %161:bool = not %160
+    if_cond %161
+      st %2 6 3
+      ret false
+    end
+    %162:bool = ge %157 2048
+    if_cond %162
+      st %2 6 3
+      ret false
+    end
+    %163:usize = mul %157 4
+    %164:usize = add %163 2
+    %165:u8 = ld %6 %164
+    %166:bool = ne %165 0
+    if_cond %166
+      st %2 6 3
+      ret false
+    end
+    %167:usize = call load_operand %0 %1 %2 %154 %155 %156 %6
+    %168:bool = eq %167 0
+    if_cond %168
+      ret false
+    end
+    call store_slot %1 %2 %157 %156 %167 false
+    st %6 %164 1
+    ret false
+  end
+  %169:bool = eq %15 3
+  %170:bool = eq %16 0x746573 // == "set"
+  %171:bool = and %169 %170
+  if_cond %171
+    %172:bool = ne %13 4
+    if_cond %172
+      st %2 6 2
+      ret false
+    end
+    %173:usize = ld %3 1
+    %174:usize = ld %3 33
+    %175:usize = ld %3 3
+    %176:usize = ld %3 35
+    %177:i64 = call parse_reg_tok %0 %173 %174
+    %178:bool = lt %177 0
+    if_cond %178
+      st %2 6 3
+      ret false
+    end
+    %179:usize = cast usize %177
+    %180:bool = lt %179 2048
+    %181:bool = not %180
+    if_cond %181
+      st %2 6 3
+      ret false
+    end
+    %182:usize = mul %179 4
+    %183:usize = add %182 1
+    %184:usize = add %182 2
+    %185:u8 = ld %6 %182
+    %186:u8 = ld %6 %183
+    %187:u8 = ld %6 %184
+    %188:bool = eq %185 2
+    %189:bool = ne %187 0
+    %190:bool = and %188 %189
+    %191:bool = not %190
+    if_cond %191
+      st %2 6 3
+      ret false
+    end
+    %192:usize = call load_operand %0 %1 %2 %175 %176 %186 %6
+    %193:bool = eq %192 0
+    if_cond %193
+      ret false
+    end
+    call store_slot %1 %2 %179 %186 %192 false
+    ret false
+  end
+  %194:bool = eq %15 2
+  %195:bool = eq %16 0x7473 // == "st"
+  %196:bool = and %194 %195
+  if_cond %196
+    %197:bool = ne %13 4
+    if_cond %197
+      st %2 6 2
+      ret false
+    end
+    %198:usize = ld %3 1
+    %199:usize = ld %3 33
+    %200:usize = ld %3 2
+    %201:usize = ld %3 34
+    %202:usize = ld %3 3
+    %203:usize = ld %3 35
+    %204:i64 = call parse_reg_tok %0 %198 %199
+    %205:bool = lt %204 0
+    if_cond %205
+      st %2 6 3
+      ret false
+    end
+    %206:usize = cast usize %204
+    %207:bool = lt %206 2048
+    %208:bool = not %207
+    if_cond %208
+      st %2 6 3
+      ret false
+    end
+    %209:usize = mul %206 4
+    %210:usize = add %209 1
+    %211:usize = add %209 2
+    %212:u8 = ld %6 %209
+    %213:u8 = ld %6 %210
+    %214:u8 = ld %6 %211
+    %215:bool = eq %212 5
+    %216:bool = eq %212 6
+    %217:bool = or %215 %216
+    %218:bool = ne %214 0
+    %219:bool = and %217 %218
+    %220:bool = not %219
+    if_cond %220
+      st %2 6 3
+      ret false
+    end
+    %221:usize = call load_operand %0 %1 %2 %200 %201 9 %6
+    %222:usize = call load_operand %0 %1 %2 %202 %203 %213 %6
+    %223:bool = eq %221 0
+    %224:bool = eq %222 0
+    %225:bool = or %223 %224
+    if_cond %225
+      ret false
+    end
+    %226:usize = call prep_slice_ptr %1 %2 %206 %212
+    %227:usize = call fresh_tmp %2
+    %228:u64 = cast u64 %227
+    call emit_pack %1 %2 0x74252020 4 // "  %t"
+    call emit_u64 %1 %2 %228
+    call emit_pack %1 %2 0x6C65746567203D20 8 // " = getel"
+    call emit_pack %1 %2 0x727470746E656D65 8 // "ementptr"
+    call emit_pack %1 %2 0x646E756F626E6920 8 // " inbound"
+    call emit_pack %1 %2 0x2073 2 // "s "
+    call emit_mem_ty %1 %2 %213
+    call emit_pack %1 %2 0x20727470202C 6 // ", ptr "
+    call emit_slice_ptr_name %1 %2 %206 %226
+    call emit_pack %1 %2 0x20343669202C 6 // ", i64 "
+    call emit_val %1 %2 %221
+    call emit_byte %1 %2 10 // "\n"
+    %229:bool = eq %213 12
+    if_cond %229
+      %230:usize = call fresh_tmp %2
+      %231:u64 = cast u64 %230
+      call emit_pack %1 %2 0x74252020 4 // "  %t"
+      call emit_u64 %1 %2 %231
+      call emit_pack %1 %2 0x207478657A203D20 8 // " = zext "
+      call emit_pack %1 %2 0x203169 3 // "i1 "
+      call emit_val %1 %2 %222
+      call emit_pack %1 %2 0x200A3869206F7420 8 // " to i8\n "
+      call emit_pack %1 %2 0x692065726F747320 8 // " store i"
+      call emit_pack %1 %2 0x74252038 4 // "8 %t"
+      call emit_u64 %1 %2 %231
+      call emit_pack %1 %2 0x742520727470202C 8 // ", ptr %t"
+      call emit_u64 %1 %2 %228
+      call emit_pack %1 %2 0x206E67696C61202C 8 // ", align "
+      call emit_pack %1 %2 0xA31 2 // "1\n"
+    else_br
+      %232:usize = call scalar_align %213
+      %233:u64 = cast u64 %232
+      call emit_pack %1 %2 0x2065726F74732020 8 // "  store "
+      call emit_llvm_ty %1 %2 %213
+      call emit_byte %1 %2 32 // " "
+      call emit_val %1 %2 %222
+      call emit_pack %1 %2 0x742520727470202C 8 // ", ptr %t"
+      call emit_u64 %1 %2 %228
+      call emit_pack %1 %2 0x206E67696C61202C 8 // ", align "
+      call emit_u64 %1 %2 %233
+      call emit_byte %1 %2 10 // "\n"
+    end
+    ret false
+  end
+  %234:bool = eq %15 4
+  %235:bool = eq %16 0x6C6C6163 // == "call"
+  %236:bool = and %234 %235
+  if_cond %236
+    call emit_call_instr %0 %1 %2 %3 %4 %5 %6 2 false 0 13
+    ret false
+  end
+  %237:bool = eq %15 5
+  %238:bool = eq %16 0x6472617567 // == "guard"
+  %239:bool = and %237 %238
+  if_cond %239
+    %240:bool = ne %13 4
+    if_cond %240
+      st %2 6 2
+      ret false
+    end
+    %241:usize = ld %3 2
+    %242:usize = ld %3 34
+    %243:usize = ld %3 3
+    %244:usize = ld %3 35
+    %245:usize = call load_operand %0 %1 %2 %241 %242 9 %6
+    %246:usize = call load_operand %0 %1 %2 %243 %244 9 %6
+    %247:bool = eq %245 0
+    %248:bool = eq %246 0
+    %249:bool = or %247 %248
+    if_cond %249
+      ret false
+    end
+    %250:usize = call fresh_tmp %2
+    %251:u64 = cast u64 %250
+    %252:usize = call fresh_lbl %2
+    %253:usize = call fresh_lbl %2
+    %254:u64 = cast u64 %252
+    %255:u64 = cast u64 %253
+    %256:usize = ld %2 7
+    %257:u8 = cast u8 %256
+    call emit_pack %1 %2 0x74252020 4 // "  %t"
+    call emit_u64 %1 %2 %251
+    call emit_pack %1 %2 0x20706D6369203D20 8 // " = icmp "
+    call emit_pack %1 %2 0x2034366920656C75 8 // "ule i64 "
+    call emit_val %1 %2 %245
+    call emit_pack %1 %2 0x202C 2 // ", "
+    call emit_val %1 %2 %246
+    call emit_pack %1 %2 0x316920726220200A 8 // "\n  br i1"
+    call emit_pack %1 %2 0x742520 3 // " %t"
+    call emit_u64 %1 %2 %251
+    call emit_pack %1 %2 0x206C6562616C202C 8 // ", label "
+    call emit_pack %1 %2 0x4C25 2 // "%L"
+    call emit_u64 %1 %2 %254
+    call emit_pack %1 %2 0x206C6562616C202C 8 // ", label "
+    call emit_pack %1 %2 0x4C25 2 // "%L"
+    call emit_u64 %1 %2 %255
+    call emit_pack %1 %2 0x4C0A 2 // "\nL"
+    call emit_u64 %1 %2 %255
+    call emit_pack %1 %2 0xA3A 2 // ":\n"
+    call emit_default_ret %1 %2 %257
+    call emit_byte %1 %2 76 // "L"
+    call emit_u64 %1 %2 %254
+    call emit_pack %1 %2 0xA3A 2 // ":\n"
+    ret false
+  end
+  %258:bool = eq %15 10
+  %259:bool = eq %16 0x6F705F6472617567 // == "guard_pow2"
+  %260:bool = and %258 %259
+  %261:bool = eq %17 0x3277
+  %262:bool = and %260 %261
+  if_cond %262
+    %263:bool = ne %13 2
+    if_cond %263
+      st %2 6 2
+      ret false
+    end
+    %264:usize = ld %3 1
+    %265:usize = ld %3 33
+    %266:usize = call load_operand %0 %1 %2 %264 %265 9 %6
+    %267:bool = eq %266 0
+    if_cond %267
+      ret false
+    end
+    %268:usize = call fresh_tmp %2
+    %269:usize = call fresh_tmp %2
+    %270:usize = call fresh_tmp %2
+    %271:usize = call fresh_tmp %2
+    %272:usize = call fresh_tmp %2
+    %273:u64 = cast u64 %268
+    %274:u64 = cast u64 %269
+    %275:u64 = cast u64 %270
+    %276:u64 = cast u64 %271
+    %277:u64 = cast u64 %272
+    %278:usize = call fresh_lbl %2
+    %279:usize = call fresh_lbl %2
+    %280:u64 = cast u64 %278
+    %281:u64 = cast u64 %279
+    %282:usize = ld %2 7
+    %283:u8 = cast u8 %282
+    call emit_pack %1 %2 0x74252020 4 // "  %t"
+    call emit_u64 %1 %2 %273
+    call emit_pack %1 %2 0x20706D6369203D20 8 // " = icmp "
+    call emit_pack %1 %2 0x2034366920656775 8 // "uge i64 "
+    call emit_val %1 %2 %266
+    call emit_pack %1 %2 0x742520200A31202C 8 // ", 1\n  %t"
+    call emit_u64 %1 %2 %274
+    call emit_pack %1 %2 0x6920627573203D20 8 // " = sub i"
+    call emit_pack %1 %2 0x203436 3 // "64 "
+    call emit_val %1 %2 %266
+    call emit_pack %1 %2 0x742520200A31202C 8 // ", 1\n  %t"
+    call emit_u64 %1 %2 %275
+    call emit_pack %1 %2 0x6920646E61203D20 8 // " = and i"
+    call emit_pack %1 %2 0x203436 3 // "64 "
+    call emit_val %1 %2 %266
+    call emit_pack %1 %2 0x7425202C 4 // ", %t"
+    call emit_u64 %1 %2 %274
+    call emit_pack %1 %2 0x742520200A 5 // "\n  %t"
+    call emit_u64 %1 %2 %276
+    call emit_pack %1 %2 0x20706D6369203D20 8 // " = icmp "
+    call emit_pack %1 %2 0x2520343669207165 8 // "eq i64 %"
+    call emit_byte %1 %2 116 // "t"
+    call emit_u64 %1 %2 %275
+    call emit_pack %1 %2 0x742520200A30202C 8 // ", 0\n  %t"
+    call emit_u64 %1 %2 %277
+    call emit_pack %1 %2 0x6920646E61203D20 8 // " = and i"
+    call emit_pack %1 %2 0x74252031 4 // "1 %t"
+    call emit_u64 %1 %2 %273
+    call emit_pack %1 %2 0x7425202C 4 // ", %t"
+    call emit_u64 %1 %2 %276
+    call emit_pack %1 %2 0x316920726220200A 8 // "\n  br i1"
+    call emit_pack %1 %2 0x742520 3 // " %t"
+    call emit_u64 %1 %2 %277
+    call emit_pack %1 %2 0x206C6562616C202C 8 // ", label "
+    call emit_pack %1 %2 0x4C25 2 // "%L"
+    call emit_u64 %1 %2 %280
+    call emit_pack %1 %2 0x206C6562616C202C 8 // ", label "
+    call emit_pack %1 %2 0x4C25 2 // "%L"
+    call emit_u64 %1 %2 %281
+    call emit_pack %1 %2 0x4C0A 2 // "\nL"
+    call emit_u64 %1 %2 %281
+    call emit_pack %1 %2 0xA3A 2 // ":\n"
+    call emit_default_ret %1 %2 %283
+    call emit_byte %1 %2 76 // "L"
+    call emit_u64 %1 %2 %280
+    call emit_pack %1 %2 0xA3A 2 // ":\n"
+    ret false
+  end
+  %284:bool = eq %15 11
+  %285:bool = eq %16 0x6C615F616E657261 // == "arena_alloc"
+  %286:bool = and %284 %285
+  %287:bool = eq %17 0x636F6C
+  %288:bool = and %286 %287
+  if_cond %288
+    call emit_arena_alloc_stmt %0 %1 %2 %3 %6
+    ret false
+  end
+  %289:bool = eq %15 8
+  %290:bool = eq %16 0x6863746566657270 // == "prefetch"
+  %291:bool = and %289 %290
+  if_cond %291
+    %292:bool = ne %13 3
+    if_cond %292
+      st %2 6 2
+    end
+    ret false
+  end
+  %293:bool = eq %15 9
+  %294:bool = eq %16 0x676E61725F726F66 // == "for_range"
+  %295:bool = and %293 %294
+  %296:bool = eq %17 0x65
+  %297:bool = and %295 %296
+  %298:bool = eq %15 7
+  %299:bool = eq %16 0x726F665F726170 // == "par_for"
+  %300:bool = and %298 %299
+  %301:bool = or %297 %300
+  if_cond %301
+    %302:bool = ne %13 4
+    if_cond %302
+      st %2 6 2
+      ret false
+    end
+    %303:usize = ld %3 1
+    %304:usize = ld %3 33
+    %305:usize = ld %3 2
+    %306:usize = ld %3 34
+    %307:usize = ld %3 3
+    %308:usize = ld %3 35
+    %309:i64 = call parse_reg_tok %0 %303 %304
+    %310:bool = lt %309 0
+    if_cond %310
+      st %2 6 3
+      ret false
+    end
+    %311:usize = cast usize %309
+    %312:bool = lt %311 2048
+    %313:bool = not %312
+    if_cond %313
+      st %2 6 3
+      ret false
+    end
+    %314:usize = call load_operand %0 %1 %2 %305 %306 9 %6
+    %315:usize = call load_operand %0 %1 %2 %307 %308 9 %6
+    %316:bool = eq %314 0
+    %317:bool = eq %315 0
+    %318:bool = or %316 %317
+    if_cond %318
+      ret false
+    end
+    %319:usize = mul %311 4
+    %320:usize = add %319 2
+    %321:u8 = ld %6 %320
+    %322:bool = ne %321 0
+    if_cond %322
+      st %2 6 3
+      ret false
+    end
+    st %6 %320 1
+    %323:usize = call fresh_tmp %2
+    %324:usize = shl %323 1
+    call emit_pack %1 %2 0x2020 2 // "  "
+    call emit_val %1 %2 %324
+    call emit_pack %1 %2 0x6920646461203D20 8 // " = add i"
+    call emit_pack %1 %2 0x203436 3 // "64 "
+    call emit_val %1 %2 %315
+    call emit_pack %1 %2 0xA30202C 4 // ", 0\n"
+    %325:u64 = cast u64 %311
+    call emit_pack %1 %2 0x2065726F74732020 8 // "  store "
+    call emit_pack %1 %2 0x20343669 4 // "i64 "
+    call emit_val %1 %2 %314
+    call emit_pack %1 %2 0x762520727470202C 8 // ", ptr %v"
+    call emit_byte %1 %2 95 // "_"
+    call emit_u64 %1 %2 %325
+    call emit_pack %1 %2 0x206E67696C61202C 8 // ", align "
+    call emit_pack %1 %2 0xA38 2 // "8\n"
+    %326:usize = call fresh_lbl %2
+    %327:usize = call fresh_lbl %2
+    %328:usize = call fresh_lbl %2
+    %329:usize = call fresh_lbl %2
+    %330:u64 = cast u64 %326
+    %331:u64 = cast u64 %327
+    %332:u64 = cast u64 %329
+    %333:usize = call fresh_tmp %2
+    %334:usize = call fresh_tmp %2
+    %335:u64 = cast u64 %333
+    %336:u64 = cast u64 %334
+    call emit_pack %1 %2 0x62616C2072622020 8 // "  br lab"
+    call emit_pack %1 %2 0x4C25206C65 5 // "el %L"
+    call emit_u64 %1 %2 %330
+    call emit_pack %1 %2 0x4C0A 2 // "\nL"
+    call emit_u64 %1 %2 %330
+    call emit_pack %1 %2 0x742520200A3A 6 // ":\n  %t"
+    call emit_u64 %1 %2 %335
+    call emit_pack %1 %2 0x2064616F6C203D20 8 // " = load "
+    call emit_pack %1 %2 0x727470202C343669 8 // "i64, ptr"
+    call emit_pack %1 %2 0x5F762520 4 // " %v_"
+    call emit_u64 %1 %2 %325
+    call emit_pack %1 %2 0x206E67696C61202C 8 // ", align "
+    call emit_pack %1 %2 0x742520200A38 6 // "8\n  %t"
+    call emit_u64 %1 %2 %336
+    call emit_pack %1 %2 0x20706D6369203D20 8 // " = icmp "
+    call emit_pack %1 %2 0x2034366920746C75 8 // "ult i64 "
+    call emit_pack %1 %2 0x7425 2 // "%t"
+    call emit_u64 %1 %2 %335
+    call emit_pack %1 %2 0x202C 2 // ", "
+    call emit_val %1 %2 %324
+    call emit_pack %1 %2 0x316920726220200A 8 // "\n  br i1"
+    call emit_pack %1 %2 0x742520 3 // " %t"
+    call emit_u64 %1 %2 %336
+    call emit_pack %1 %2 0x206C6562616C202C 8 // ", label "
+    call emit_pack %1 %2 0x4C25 2 // "%L"
+    call emit_u64 %1 %2 %331
+    call emit_pack %1 %2 0x206C6562616C202C 8 // ", label "
+    call emit_pack %1 %2 0x4C25 2 // "%L"
+    call emit_u64 %1 %2 %332
+    call emit_pack %1 %2 0x4C0A 2 // "\nL"
+    call emit_u64 %1 %2 %331
+    call emit_pack %1 %2 0xA3A 2 // ":\n"
+    %337:usize = ld %2 5
+    %338:bool = lt %337 64
+    %339:bool = not %338
+    if_cond %339
+      st %2 6 5
+      ret false
+    end
+    %340:usize = mul %337 8
+    %341:usize = add %340 1
+    %342:usize = add %340 2
+    %343:usize = add %340 3
+    %344:usize = add %340 4
+    st %7 %340 2
+    st %7 %341 %326
+    st %7 %342 %328
+    st %7 %343 %329
+    st %7 %344 %311
+    %345:usize = add %337 1
+    st %2 5 %345
+    ret false
+  end
+  %346:bool = eq %15 8
+  %347:bool = eq %16 0x746C5F656C696877 // == "while_lt"
+  %348:bool = and %346 %347
+  if_cond %348
+    %349:bool = ne %13 3
+    if_cond %349
+      st %2 6 2
+      ret false
+    end
+    %350:usize = ld %3 1
+    %351:usize = ld %3 33
+    %352:usize = ld %3 2
+    %353:usize = ld %3 34
+    %354:u8 = call infer_op_ty %0 %350 %351 %6 %2
+    %355:u8 = call infer_op_ty %0 %352 %353 %6 %2
+    %356:bool = lt %350 %8
+    var %357:bool = false
+    if_cond %356
+      %358:u8 = ld %0 %350
+      %359:bool = eq %358 37
+      set %357 = %359
+    end
+    %360:bool = lt %352 %8
+    var %361:bool = false
+    if_cond %360
+      %362:u8 = ld %0 %352
+      %363:bool = eq %362 37
+      set %361 = %363
+    end
+    var %364:u8 = %354
+    %365:bool = not %357
+    %366:bool = and %365 %361
+    if_cond %366
+      set %364 = %355
+    end
+    %367:bool = eq %364 0
+    if_cond %367
+      st %2 6 3
+      ret false
+    end
+    %368:usize = call fresh_lbl %2
+    %369:usize = call fresh_lbl %2
+    %370:usize = call fresh_lbl %2
+    %371:u64 = cast u64 %368
+    %372:u64 = cast u64 %369
+    %373:u64 = cast u64 %370
+    call emit_pack %1 %2 0x62616C2072622020 8 // "  br lab"
+    call emit_pack %1 %2 0x4C25206C65 5 // "el %L"
+    call emit_u64 %1 %2 %371
+    call emit_pack %1 %2 0x4C0A 2 // "\nL"
+    call emit_u64 %1 %2 %371
+    call emit_pack %1 %2 0xA3A 2 // ":\n"
+    %374:usize = call load_operand %0 %1 %2 %350 %351 %364 %6
+    %375:usize = call load_operand %0 %1 %2 %352 %353 %364 %6
+    %376:bool = eq %374 0
+    %377:bool = eq %375 0
+    %378:bool = or %376 %377
+    if_cond %378
+      ret false
+    end
+    %379:usize = call fresh_tmp %2
+    %380:usize = shl %379 1
+    call emit_cmp_instr %1 %2 %380 3 %364 %374 %375
+    call emit_pack %1 %2 0x2031692072622020 8 // "  br i1 "
+    call emit_val %1 %2 %380
+    call emit_pack %1 %2 0x206C6562616C202C 8 // ", label "
+    call emit_pack %1 %2 0x4C25 2 // "%L"
+    call emit_u64 %1 %2 %372
+    call emit_pack %1 %2 0x206C6562616C202C 8 // ", label "
+    call emit_pack %1 %2 0x4C25 2 // "%L"
+    call emit_u64 %1 %2 %373
+    call emit_pack %1 %2 0x4C0A 2 // "\nL"
+    call emit_u64 %1 %2 %372
+    call emit_pack %1 %2 0xA3A 2 // ":\n"
+    %381:usize = ld %2 5
+    %382:bool = lt %381 64
+    %383:bool = not %382
+    if_cond %383
+      st %2 6 5
+      ret false
+    end
+    %384:usize = mul %381 8
+    %385:usize = add %384 1
+    %386:usize = add %384 2
+    %387:usize = add %384 3
+    st %7 %384 3
+    st %7 %385 %368
+    st %7 %386 %368
+    st %7 %387 %370
+    %388:usize = add %381 1
+    st %2 5 %388
+    ret false
+  end
+  %389:bool = eq %15 7
+  %390:bool = eq %16 0x646E6F635F6669 // == "if_cond"
+  %391:bool = and %389 %390
+  if_cond %391
+    %392:bool = ne %13 2
+    if_cond %392
+      st %2 6 2
+      ret false
+    end
+    %393:usize = ld %3 1
+    %394:usize = ld %3 33
+    %395:usize = call load_operand %0 %1 %2 %393 %394 12 %6
+    %396:bool = eq %395 0
+    if_cond %396
+      ret false
+    end
+    %397:usize = call fresh_lbl %2
+    %398:usize = call fresh_lbl %2
+    %399:usize = call fresh_lbl %2
+    %400:u64 = cast u64 %397
+    %401:u64 = cast u64 %398
+    call emit_pack %1 %2 0x2031692072622020 8 // "  br i1 "
+    call emit_val %1 %2 %395
+    call emit_pack %1 %2 0x206C6562616C202C 8 // ", label "
+    call emit_pack %1 %2 0x4C25 2 // "%L"
+    call emit_u64 %1 %2 %400
+    call emit_pack %1 %2 0x206C6562616C202C 8 // ", label "
+    call emit_pack %1 %2 0x4C25 2 // "%L"
+    call emit_u64 %1 %2 %401
+    call emit_pack %1 %2 0x4C0A 2 // "\nL"
+    call emit_u64 %1 %2 %400
+    call emit_pack %1 %2 0xA3A 2 // ":\n"
+    %402:usize = ld %2 5
+    %403:bool = lt %402 64
+    %404:bool = not %403
+    if_cond %404
+      st %2 6 5
+      ret false
+    end
+    %405:usize = mul %402 8
+    %406:usize = add %405 1
+    %407:usize = add %405 2
+    st %7 %405 4
+    st %7 %406 %398
+    st %7 %407 %399
+    %408:usize = add %402 1
+    st %2 5 %408
+    ret false
+  end
+  %409:bool = eq %15 10
+  %410:bool = eq %16 0x6F6C5F6B61657262 // == "break_loop"
+  %411:bool = and %409 %410
+  %412:bool = eq %17 0x706F
+  %413:bool = and %411 %412
+  %414:bool = eq %15 13
+  %415:bool = eq %16 0x65756E69746E6F63 // == "continue_loop"
+  %416:bool = and %414 %415
+  %417:bool = eq %17 0x706F6F6C5F
+  %418:bool = and %416 %417
+  %419:bool = or %413 %418
+  if_cond %419
+    %420:bool = ne %13 1
+    if_cond %420
+      st %2 6 2
+      ret false
+    end
+    %421:usize = ld %2 5
+    var %422:usize = %421
+    while_lt 0 %422
+      %423:usize = sub %422 1
+      set %422 = %423
+      %424:bool = lt %423 64
+      if_cond %424
+        %425:usize = mul %423 8
+        %426:usize = ld %7 %425
+        %427:bool = eq %426 2
+        %428:bool = eq %426 3
+        %429:bool = or %427 %428
+        if_cond %429
+          if_cond %413
+            %430:usize = add %425 3
+            %431:usize = ld %7 %430
+            %432:u64 = cast u64 %431
+            call emit_pack %1 %2 0x62616C2072622020 8 // "  br lab"
+            call emit_pack %1 %2 0x4C25206C65 5 // "el %L"
+            call emit_u64 %1 %2 %432
+            call emit_byte %1 %2 10 // "\n"
+          else_br
+            %433:usize = add %425 2
+            %434:usize = ld %7 %433
+            %435:u64 = cast u64 %434
+            call emit_pack %1 %2 0x62616C2072622020 8 // "  br lab"
+            call emit_pack %1 %2 0x4C25206C65 5 // "el %L"
+            call emit_u64 %1 %2 %435
+            call emit_byte %1 %2 10 // "\n"
+          end
+          st %2 8 1
+          ret false
+        end
+        %436:bool = eq %426 6
+        if_cond %436
+          st %2 6 2
+          ret false
+        end
+      end
+    end
+    st %2 6 2
+    ret false
+  end
+  %437:bool = eq %15 3
+  %438:bool = eq %16 0x746572 // == "ret"
+  %439:bool = and %437 %438
+  if_cond %439
+    %440:usize = ld %2 7
+    %441:u8 = cast u8 %440
+    %442:bool = eq %441 13
+    if_cond %442
+      %443:bool = ne %13 1
+      if_cond %443
+        st %2 6 2
+        ret false
+      end
+      call emit_pack %1 %2 0x6F76207465722020 8 // "  ret vo"
+      call emit_pack %1 %2 0xA6469 3 // "id\n"
+    else_br
+      %444:bool = ne %13 2
+      if_cond %444
+        st %2 6 2
+        ret false
+      end
+      %445:usize = ld %3 1
+      %446:usize = ld %3 33
+      %447:usize = call load_operand %0 %1 %2 %445 %446 %441 %6
+      %448:bool = eq %447 0
+      if_cond %448
+        ret false
+      end
+      call emit_pack %1 %2 0x207465722020 6 // "  ret "
+      call emit_llvm_ty %1 %2 %441
+      call emit_byte %1 %2 32 // " "
+      call emit_val %1 %2 %447
+      call emit_byte %1 %2 10 // "\n"
+    end
+    st %2 8 1
+    ret false
+  end
+  st %2 6 2
+  ret false
+end

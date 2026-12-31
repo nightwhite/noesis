@@ -1,0 +1,748 @@
+!N2
+
+// =============================================================================
+// `selfhost/noesisc/expr_emit.noe` — Layer 5: Expression & Call IR Emitters
+// =============================================================================
+// Pure `!N2` (0 `unsafe`, 0 `trusted`, 100% statically proven bounds).
+// LLVM 18 IR emitters for comparisons (`icmp`/`fcmp`), zero-UB binary ALU ops,
+// scalar conversions (`emit_cast_instr`), and System V C-ABI internal calls.
+// =============================================================================
+
+use emit_buf emit_byte
+use emit_buf emit_pack
+use emit_buf emit_slice
+use emit_buf emit_u64
+use emit_buf emit_val
+use emit_buf fresh_tmp
+use types scalar_bits
+use types emit_llvm_ty
+use types emit_ext_attr
+use lexer parse_reg_tok
+use lexer find_fn
+use operands load_operand
+use operands prep_slice_ptr
+use operands prep_slice_len
+
+// Emit `icmp`/`fcmp` for `eq=1, ne=2, lt=3, le=4, gt=5, ge=6` into `dst_vc`.
+pub fn emit_cmp_instr %0:mut<u8> %1:mut<usize> %2:usize %3:u8 %4:u8 %5:usize %6:usize -> void
+  call emit_pack %0 %1 0x2020 2 // "  "
+  call emit_val %0 %1 %2
+  %7:bool = eq %4 10
+  %8:bool = eq %4 11
+  %9:bool = or %7 %8
+  if_cond %9
+    call emit_pack %0 %1 0x20706D6366203D20 8 // " = fcmp "
+    %10:bool = eq %3 1
+    if_cond %10
+      call emit_pack %0 %1 0x2071656F 4 // "oeq "
+    end
+    %11:bool = eq %3 2
+    if_cond %11
+      call emit_pack %0 %1 0x20656E6F 4 // "one "
+    end
+    %12:bool = eq %3 3
+    if_cond %12
+      call emit_pack %0 %1 0x20746C6F 4 // "olt "
+    end
+    %13:bool = eq %3 4
+    if_cond %13
+      call emit_pack %0 %1 0x20656C6F 4 // "ole "
+    end
+    %14:bool = eq %3 5
+    if_cond %14
+      call emit_pack %0 %1 0x2074676F 4 // "ogt "
+    end
+    %15:bool = eq %3 6
+    if_cond %15
+      call emit_pack %0 %1 0x2065676F 4 // "oge "
+    end
+  else_br
+    call emit_pack %0 %1 0x20706D6369203D20 8 // " = icmp "
+    %16:bool = eq %3 1
+    if_cond %16
+      call emit_pack %0 %1 0x207165 3 // "eq "
+    end
+    %17:bool = eq %3 2
+    if_cond %17
+      call emit_pack %0 %1 0x20656E 3 // "ne "
+    end
+    %18:bool = le %4 4
+    if_cond %18
+      %19:bool = eq %3 3
+      if_cond %19
+        call emit_pack %0 %1 0x20746C73 4 // "slt "
+      end
+      %20:bool = eq %3 4
+      if_cond %20
+        call emit_pack %0 %1 0x20656C73 4 // "sle "
+      end
+      %21:bool = eq %3 5
+      if_cond %21
+        call emit_pack %0 %1 0x20746773 4 // "sgt "
+      end
+      %22:bool = eq %3 6
+      if_cond %22
+        call emit_pack %0 %1 0x20656773 4 // "sge "
+      end
+    else_br
+      %23:bool = eq %3 3
+      if_cond %23
+        call emit_pack %0 %1 0x20746C75 4 // "ult "
+      end
+      %24:bool = eq %3 4
+      if_cond %24
+        call emit_pack %0 %1 0x20656C75 4 // "ule "
+      end
+      %25:bool = eq %3 5
+      if_cond %25
+        call emit_pack %0 %1 0x20746775 4 // "ugt "
+      end
+      %26:bool = eq %3 6
+      if_cond %26
+        call emit_pack %0 %1 0x20656775 4 // "uge "
+      end
+    end
+  end
+  call emit_llvm_ty %0 %1 %4
+  call emit_byte %0 %1 32 // " "
+  call emit_val %0 %1 %5
+  call emit_pack %0 %1 0x202C 2 // ", "
+  call emit_val %0 %1 %6
+  call emit_byte %0 %1 10 // "\n"
+  ret
+end
+
+// Emit binary ALU instruction (add/sub/mul/div/rem/min/max/and/or/xor/shl/shr) with zero-UB div/shift.
+pub fn emit_binop_instr %0:mut<u8> %1:mut<usize> %2:usize %3:u8 %4:u8 %5:usize %6:usize -> void
+  %7:bool = eq %4 10
+  %8:bool = eq %4 11
+  %9:bool = or %7 %8
+  %10:bool = le %4 4
+  %11:bool = eq %3 6
+  %12:bool = eq %3 7
+  %13:bool = or %11 %12
+  if_cond %13
+    %14:usize = call fresh_tmp %1
+    %15:usize = shl %14 1
+    %16:u8 = sel %11 3 5
+    call emit_cmp_instr %0 %1 %15 %16 %4 %5 %6
+    call emit_pack %0 %1 0x2020 2 // "  "
+    call emit_val %0 %1 %2
+    call emit_pack %0 %1 0x63656C6573203D20 8 // " = selec"
+    call emit_pack %0 %1 0x2031692074 5 // "t i1 "
+    call emit_val %0 %1 %15
+    call emit_pack %0 %1 0x202C 2 // ", "
+    call emit_llvm_ty %0 %1 %4
+    call emit_byte %0 %1 32 // " "
+    call emit_val %0 %1 %5
+    call emit_pack %0 %1 0x202C 2 // ", "
+    call emit_llvm_ty %0 %1 %4
+    call emit_byte %0 %1 32 // " "
+    call emit_val %0 %1 %6
+    call emit_byte %0 %1 10 // "\n"
+    ret
+  end
+  %17:bool = eq %3 4
+  %18:bool = eq %3 5
+  %19:bool = or %17 %18
+  %20:bool = not %9
+  %21:bool = and %19 %20
+  if_cond %21
+    %22:usize = call fresh_tmp %1
+    %23:usize = call fresh_tmp %1
+    %24:usize = call fresh_tmp %1
+    %25:usize = shl %22 1
+    %26:usize = shl %23 1
+    %27:usize = shl %24 1
+    call emit_pack %0 %1 0x2020 2 // "  "
+    call emit_val %0 %1 %25
+    call emit_pack %0 %1 0x20706D6369203D20 8 // " = icmp "
+    call emit_pack %0 %1 0x207165 3 // "eq "
+    call emit_llvm_ty %0 %1 %4
+    call emit_byte %0 %1 32 // " "
+    call emit_val %0 %1 %6
+    call emit_pack %0 %1 0xA30202C 4 // ", 0\n"
+    call emit_pack %0 %1 0x2020 2 // "  "
+    call emit_val %0 %1 %26
+    call emit_pack %0 %1 0x63656C6573203D20 8 // " = selec"
+    call emit_pack %0 %1 0x2031692074 5 // "t i1 "
+    call emit_val %0 %1 %25
+    call emit_pack %0 %1 0x202C 2 // ", "
+    call emit_llvm_ty %0 %1 %4
+    call emit_pack %0 %1 0x202C3120 4 // " 1, "
+    call emit_llvm_ty %0 %1 %4
+    call emit_byte %0 %1 32 // " "
+    call emit_val %0 %1 %6
+    call emit_byte %0 %1 10 // "\n"
+    call emit_pack %0 %1 0x2020 2 // "  "
+    call emit_val %0 %1 %27
+    if_cond %10
+      if_cond %17
+        call emit_pack %0 %1 0x2076696473203D20 8 // " = sdiv "
+      else_br
+        call emit_pack %0 %1 0x206D657273203D20 8 // " = srem "
+      end
+    else_br
+      if_cond %17
+        call emit_pack %0 %1 0x2076696475203D20 8 // " = udiv "
+      else_br
+        call emit_pack %0 %1 0x206D657275203D20 8 // " = urem "
+      end
+    end
+    call emit_llvm_ty %0 %1 %4
+    call emit_byte %0 %1 32 // " "
+    call emit_val %0 %1 %5
+    call emit_pack %0 %1 0x202C 2 // ", "
+    call emit_val %0 %1 %26
+    call emit_byte %0 %1 10 // "\n"
+    call emit_pack %0 %1 0x2020 2 // "  "
+    call emit_val %0 %1 %2
+    call emit_pack %0 %1 0x63656C6573203D20 8 // " = selec"
+    call emit_pack %0 %1 0x2031692074 5 // "t i1 "
+    call emit_val %0 %1 %25
+    call emit_pack %0 %1 0x202C 2 // ", "
+    call emit_llvm_ty %0 %1 %4
+    call emit_pack %0 %1 0x202C3020 4 // " 0, "
+    call emit_llvm_ty %0 %1 %4
+    call emit_byte %0 %1 32 // " "
+    call emit_val %0 %1 %27
+    call emit_byte %0 %1 10 // "\n"
+    ret
+  end
+  %28:bool = eq %3 11
+  %29:bool = eq %3 12
+  %30:bool = or %28 %29
+  if_cond %30
+    %31:usize = call scalar_bits %4
+    %32:usize = sub %31 1
+    %33:u64 = cast u64 %32
+    %34:usize = call fresh_tmp %1
+    %35:usize = shl %34 1
+    call emit_pack %0 %1 0x2020 2 // "  "
+    call emit_val %0 %1 %35
+    call emit_pack %0 %1 0x20646E61203D20 7 // " = and "
+    call emit_llvm_ty %0 %1 %4
+    call emit_byte %0 %1 32 // " "
+    call emit_val %0 %1 %6
+    call emit_pack %0 %1 0x202C 2 // ", "
+    call emit_u64 %0 %1 %33
+    call emit_pack %0 %1 0x20200A 3 // "\n  "
+    call emit_val %0 %1 %2
+    if_cond %28
+      call emit_pack %0 %1 0x206C6873203D20 7 // " = shl "
+    else_br
+      if_cond %10
+        call emit_pack %0 %1 0x2072687361203D20 8 // " = ashr "
+      else_br
+        call emit_pack %0 %1 0x207268736C203D20 8 // " = lshr "
+      end
+    end
+    call emit_llvm_ty %0 %1 %4
+    call emit_byte %0 %1 32 // " "
+    call emit_val %0 %1 %5
+    call emit_pack %0 %1 0x202C 2 // ", "
+    call emit_val %0 %1 %35
+    call emit_byte %0 %1 10 // "\n"
+    ret
+  end
+  call emit_pack %0 %1 0x2020 2 // "  "
+  call emit_val %0 %1 %2
+  if_cond %9
+    %36:bool = eq %3 1
+    if_cond %36
+      call emit_pack %0 %1 0x2064646166203D20 8 // " = fadd "
+    end
+    %37:bool = eq %3 2
+    if_cond %37
+      call emit_pack %0 %1 0x2062757366203D20 8 // " = fsub "
+    end
+    %38:bool = eq %3 3
+    if_cond %38
+      call emit_pack %0 %1 0x206C756D66203D20 8 // " = fmul "
+    end
+    %39:bool = eq %3 4
+    if_cond %39
+      call emit_pack %0 %1 0x2076696466203D20 8 // " = fdiv "
+    end
+    %40:bool = eq %3 5
+    if_cond %40
+      call emit_pack %0 %1 0x206D657266203D20 8 // " = frem "
+    end
+  else_br
+    %41:bool = eq %3 1
+    if_cond %41
+      call emit_pack %0 %1 0x20646461203D20 7 // " = add "
+    end
+    %42:bool = eq %3 2
+    if_cond %42
+      call emit_pack %0 %1 0x20627573203D20 7 // " = sub "
+    end
+    %43:bool = eq %3 3
+    if_cond %43
+      call emit_pack %0 %1 0x206C756D203D20 7 // " = mul "
+    end
+    %44:bool = eq %3 8
+    if_cond %44
+      call emit_pack %0 %1 0x20646E61203D20 7 // " = and "
+    end
+    %45:bool = eq %3 9
+    if_cond %45
+      call emit_pack %0 %1 0x20726F203D20 6 // " = or "
+    end
+    %46:bool = eq %3 10
+    if_cond %46
+      call emit_pack %0 %1 0x20726F78203D20 7 // " = xor "
+    end
+  end
+  call emit_llvm_ty %0 %1 %4
+  call emit_byte %0 %1 32 // " "
+  call emit_val %0 %1 %5
+  call emit_pack %0 %1 0x202C 2 // ", "
+  call emit_val %0 %1 %6
+  call emit_byte %0 %1 10 // "\n"
+  ret
+end
+
+// Emit exact LLVM 18 scalar conversion between any pair of scalar types.
+pub fn emit_cast_instr %0:mut<u8> %1:mut<usize> %2:usize %3:u8 %4:u8 %5:usize -> void
+  %6:bool = eq %3 10
+  %7:bool = eq %3 11
+  %8:bool = or %6 %7
+  %9:bool = eq %4 10
+  %10:bool = eq %4 11
+  %11:bool = or %9 %10
+  %12:bool = le %3 4
+  %13:bool = le %4 4
+  %14:bool = eq %3 12
+  %15:bool = eq %4 12
+  call emit_pack %0 %1 0x2020 2 // "  "
+  call emit_val %0 %1 %2
+  %16:bool = eq %3 %4
+  if_cond %16
+    if_cond %11
+      call emit_pack %0 %1 0x2064646166203D20 8 // " = fadd "
+      call emit_llvm_ty %0 %1 %4
+      call emit_byte %0 %1 32 // " "
+      call emit_val %0 %1 %5
+      call emit_pack %0 %1 0xA302E302D202C 7 // ", -0.0\n"
+    else_br
+      if_cond %15
+        call emit_pack %0 %1 0x316920726F203D20 8 // " = or i1"
+        call emit_byte %0 %1 32 // " "
+        call emit_val %0 %1 %5
+        call emit_pack %0 %1 0xA65736C6166202C 8 // ", false\n"
+      else_br
+        call emit_pack %0 %1 0x20646461203D20 7 // " = add "
+        call emit_llvm_ty %0 %1 %4
+        call emit_byte %0 %1 32 // " "
+        call emit_val %0 %1 %5
+        call emit_pack %0 %1 0xA30202C 4 // ", 0\n"
+      end
+    end
+    ret
+  end
+  if_cond %15
+    if_cond %8
+      call emit_pack %0 %1 0x20706D6366203D20 8 // " = fcmp "
+      call emit_pack %0 %1 0x20656E75 4 // "une "
+      call emit_llvm_ty %0 %1 %3
+      call emit_byte %0 %1 32 // " "
+      call emit_val %0 %1 %5
+      call emit_pack %0 %1 0xA302E30202C 6 // ", 0.0\n"
+    else_br
+      call emit_pack %0 %1 0x20706D6369203D20 8 // " = icmp "
+      call emit_pack %0 %1 0x20656E 3 // "ne "
+      call emit_llvm_ty %0 %1 %3
+      call emit_byte %0 %1 32 // " "
+      call emit_val %0 %1 %5
+      call emit_pack %0 %1 0xA30202C 4 // ", 0\n"
+    end
+    ret
+  end
+  if_cond %14
+    if_cond %11
+      call emit_pack %0 %1 0x666F746975203D20 8 // " = uitof"
+      call emit_pack %0 %1 0x2031692070 5 // "p i1 "
+    else_br
+      call emit_pack %0 %1 0x207478657A203D20 8 // " = zext "
+      call emit_pack %0 %1 0x203169 3 // "i1 "
+    end
+    call emit_val %0 %1 %5
+    call emit_pack %0 %1 0x206F7420 4 // " to "
+    call emit_llvm_ty %0 %1 %4
+    call emit_byte %0 %1 10 // "\n"
+    ret
+  end
+  %17:bool = and %8 %11
+  if_cond %17
+    if_cond %6
+      call emit_pack %0 %1 0x7478657066203D20 8 // " = fpext"
+      call emit_pack %0 %1 0x2074616F6C6620 7 // " float "
+      call emit_val %0 %1 %5
+      call emit_pack %0 %1 0x62756F64206F7420 8 // " to doub"
+      call emit_pack %0 %1 0xA656C 3 // "le\n"
+    else_br
+      call emit_pack %0 %1 0x7572747066203D20 8 // " = fptru"
+      call emit_pack %0 %1 0x6C62756F6420636E 8 // "nc doubl"
+      call emit_pack %0 %1 0x2065 2 // "e "
+      call emit_val %0 %1 %5
+      call emit_pack %0 %1 0x616F6C66206F7420 8 // " to floa"
+      call emit_pack %0 %1 0xA74 2 // "t\n"
+    end
+    ret
+  end
+  if_cond %11
+    if_cond %12
+      call emit_pack %0 %1 0x666F746973203D20 8 // " = sitof"
+      call emit_pack %0 %1 0x2070 2 // "p "
+    else_br
+      call emit_pack %0 %1 0x666F746975203D20 8 // " = uitof"
+      call emit_pack %0 %1 0x2070 2 // "p "
+    end
+    call emit_llvm_ty %0 %1 %3
+    call emit_byte %0 %1 32 // " "
+    call emit_val %0 %1 %5
+    call emit_pack %0 %1 0x206F7420 4 // " to "
+    call emit_llvm_ty %0 %1 %4
+    call emit_byte %0 %1 10 // "\n"
+    ret
+  end
+  if_cond %8
+    if_cond %13
+      call emit_pack %0 %1 0x736F747066203D20 8 // " = fptos"
+      call emit_pack %0 %1 0x2069 2 // "i "
+    else_br
+      call emit_pack %0 %1 0x756F747066203D20 8 // " = fptou"
+      call emit_pack %0 %1 0x2069 2 // "i "
+    end
+    call emit_llvm_ty %0 %1 %3
+    call emit_byte %0 %1 32 // " "
+    call emit_val %0 %1 %5
+    call emit_pack %0 %1 0x206F7420 4 // " to "
+    call emit_llvm_ty %0 %1 %4
+    call emit_byte %0 %1 10 // "\n"
+    ret
+  end
+  %18:usize = call scalar_bits %3
+  %19:usize = call scalar_bits %4
+  %20:bool = eq %18 %19
+  if_cond %20
+    call emit_pack %0 %1 0x20646461203D20 7 // " = add "
+    call emit_llvm_ty %0 %1 %4
+    call emit_byte %0 %1 32 // " "
+    call emit_val %0 %1 %5
+    call emit_pack %0 %1 0xA30202C 4 // ", 0\n"
+  else_br
+    %21:bool = gt %18 %19
+    if_cond %21
+      call emit_pack %0 %1 0x636E757274203D20 8 // " = trunc"
+      call emit_byte %0 %1 32 // " "
+    else_br
+      if_cond %12
+        call emit_pack %0 %1 0x2074786573203D20 8 // " = sext "
+      else_br
+        call emit_pack %0 %1 0x207478657A203D20 8 // " = zext "
+      end
+    end
+    call emit_llvm_ty %0 %1 %3
+    call emit_byte %0 %1 32 // " "
+    call emit_val %0 %1 %5
+    call emit_pack %0 %1 0x206F7420 4 // " to "
+    call emit_llvm_ty %0 %1 %4
+    call emit_byte %0 %1 10 // "\n"
+  end
+  ret
+end
+
+// Compile internal function call (both value-returning and void) with System V C-ABI.
+pub fn emit_call_instr %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:ro<usize> %4:ro<usize> %5:ro<u8> %6:ro<u8> %7:usize %8:bool %9:usize %10:u8 -> void
+  %11:usize = len %2
+  %12:usize = len %3
+  %13:usize = len %5
+  %14:usize = len %6
+  guard <= 32 %11
+  guard <= 64 %12
+  guard <= 8192 %13
+  guard <= 8192 %14
+  %15:usize = ld %2 10
+  %16:usize = ld %2 4
+  %17:bool = ge %7 1
+  %18:bool = le %7 %15
+  %19:bool = and %17 %18
+  %20:bool = not %19
+  if_cond %20
+    st %2 6 2
+    ret
+  end
+  %21:usize = sub %7 1
+  %22:bool = lt %21 32
+  %23:bool = not %22
+  if_cond %23
+    st %2 6 2
+    ret
+  end
+  %24:usize = add %21 32
+  %25:usize = ld %3 %21
+  %26:usize = ld %3 %24
+  %27:i64 = call find_fn %0 %25 %26 %4 %16
+  %28:bool = lt %27 0
+  if_cond %28
+    st %2 6 2
+    ret
+  end
+  %29:usize = cast usize %27
+  %30:bool = lt %29 256
+  %31:bool = not %30
+  if_cond %31
+    st %2 6 2
+    ret
+  end
+  %32:usize = mul %29 32
+  %33:usize = add %32 1
+  %34:u8 = ld %5 %32
+  %35:u8 = ld %5 %33
+  %36:usize = cast usize %35
+  %37:usize = sub %15 %7
+  %38:bool = ne %37 %36
+  if_cond %38
+    st %2 6 2
+    ret
+  end
+  if_cond %8
+    %39:bool = ne %34 %10
+    if_cond %39
+      st %2 6 3
+      ret
+    end
+  else_br
+    %40:bool = ne %34 13
+    if_cond %40
+      st %2 6 3
+      ret
+    end
+  end
+  for_range %41 0 %36
+    %42:usize = add %7 %41
+    %43:bool = lt %42 32
+    %44:bool = not %43
+    if_cond %44
+      st %2 6 2
+      ret
+    end
+    %45:usize = add %42 32
+    %46:usize = ld %3 %42
+    %47:usize = ld %3 %45
+    %48:bool = lt %41 16
+    %49:bool = not %48
+    if_cond %49
+      st %2 6 2
+      ret
+    end
+    %50:usize = add %32 2
+    %51:usize = add %50 %41
+    %52:u8 = ld %5 %51
+    %53:usize = add %41 16
+    %54:bool = le %52 12
+    if_cond %54
+      %55:usize = call load_operand %0 %1 %2 %46 %47 %52 %6
+      %56:bool = eq %55 0
+      if_cond %56
+        ret
+      end
+      st %2 %53 %55
+    else_br
+      %57:i64 = call parse_reg_tok %0 %46 %47
+      %58:bool = lt %57 0
+      if_cond %58
+        st %2 6 3
+        ret
+      end
+      %59:usize = cast usize %57
+      %60:bool = lt %59 2048
+      %61:bool = not %60
+      if_cond %61
+        st %2 6 3
+        ret
+      end
+      %62:usize = mul %59 4
+      %63:usize = add %62 1
+      %64:usize = add %62 2
+      %65:u8 = ld %6 %62
+      %66:u8 = ld %6 %63
+      %67:u8 = ld %6 %64
+      %68:bool = eq %67 0
+      if_cond %68
+        st %2 6 3
+        ret
+      end
+      %69:bool = eq %52 48
+      if_cond %69
+        %70:bool = ne %65 7
+        if_cond %70
+          st %2 6 3
+          ret
+        end
+        %71:u64 = cast u64 %59
+        %72:usize = call fresh_tmp %2
+        %73:usize = call fresh_tmp %2
+        %74:usize = call fresh_tmp %2
+        %75:usize = call fresh_tmp %2
+        %76:usize = call fresh_tmp %2
+        %77:u64 = cast u64 %72
+        %78:u64 = cast u64 %73
+        %79:u64 = cast u64 %74
+        %80:u64 = cast u64 %75
+        %81:u64 = cast u64 %76
+        call emit_pack %1 %2 0x74252020 4 // "  %t"
+        call emit_u64 %1 %2 %77
+        call emit_pack %1 %2 0x2064616F6C203D20 8 // " = load "
+        call emit_pack %1 %2 0x727470202C343669 8 // "i64, ptr"
+        call emit_pack %1 %2 0x5F6F612520 5 // " %ao_"
+        call emit_u64 %1 %2 %71
+        call emit_pack %1 %2 0x206E67696C61202C 8 // ", align "
+        call emit_pack %1 %2 0x742520200A38 6 // "8\n  %t"
+        call emit_u64 %1 %2 %78
+        call emit_pack %1 %2 0x20706D6369203D20 8 // " = icmp "
+        call emit_pack %1 %2 0x2520343669207165 8 // "eq i64 %"
+        call emit_byte %1 %2 116 // "t"
+        call emit_u64 %1 %2 %77
+        call emit_pack %1 %2 0x742520200A30202C 8 // ", 0\n  %t"
+        call emit_u64 %1 %2 %79
+        call emit_pack %1 %2 0x6C65746567203D20 8 // " = getel"
+        call emit_pack %1 %2 0x727470746E656D65 8 // "ementptr"
+        call emit_pack %1 %2 0x646E756F626E6920 8 // " inbound"
+        call emit_pack %1 %2 0x7470202C38692073 8 // "s i8, pt"
+        call emit_pack %1 %2 0x70252072 4 // "r %p"
+        call emit_u64 %1 %2 %71
+        call emit_pack %1 %2 0x3669202C7274705F 8 // "_ptr, i6"
+        call emit_pack %1 %2 0x74252034 4 // "4 %t"
+        call emit_u64 %1 %2 %77
+        call emit_pack %1 %2 0x742520200A 5 // "\n  %t"
+        call emit_u64 %1 %2 %80
+        call emit_pack %1 %2 0x63656C6573203D20 8 // " = selec"
+        call emit_pack %1 %2 0x74252031692074 7 // "t i1 %t"
+        call emit_u64 %1 %2 %78
+        call emit_pack %1 %2 0x702520727470202C 8 // ", ptr %p"
+        call emit_u64 %1 %2 %71
+        call emit_pack %1 %2 0x7470202C7274705F 8 // "_ptr, pt"
+        call emit_pack %1 %2 0x74252072 4 // "r %t"
+        call emit_u64 %1 %2 %79
+        call emit_pack %1 %2 0x742520200A 5 // "\n  %t"
+        call emit_u64 %1 %2 %81
+        call emit_pack %1 %2 0x6920627573203D20 8 // " = sub i"
+        call emit_pack %1 %2 0x7025203436 5 // "64 %p"
+        call emit_u64 %1 %2 %71
+        call emit_pack %1 %2 0x7425202C6E656C5F 8 // "_len, %t"
+        call emit_u64 %1 %2 %77
+        call emit_byte %1 %2 10 // "\n"
+        st %2 %53 %75
+      else_br
+        %82:bool = ge %52 32
+        %83:u8 = and %52 15
+        %84:bool = ne %66 %83
+        if_cond %84
+          st %2 6 3
+          ret
+        end
+        if_cond %82
+          %85:bool = eq %65 5
+          %86:bool = eq %65 6
+          %87:bool = or %85 %86
+          %88:bool = not %87
+          if_cond %88
+            st %2 6 3
+            ret
+          end
+        else_br
+          %89:bool = ge %65 4
+          %90:bool = le %65 6
+          %91:bool = and %89 %90
+          %92:bool = not %91
+          if_cond %92
+            st %2 6 3
+            ret
+          end
+        end
+        %93:bool = eq %65 6
+        if_cond %93
+          %94:usize = call prep_slice_ptr %1 %2 %59 %65
+          %95:usize = call prep_slice_len %1 %2 %59 %65
+          %96:usize = shl %94 1
+          st %2 %53 %96
+        else_br
+          %97:usize = shl %59 1
+          %98:usize = add %97 1
+          st %2 %53 %98
+        end
+      end
+    end
+  end
+  call emit_pack %1 %2 0x2020 2 // "  "
+  if_cond %8
+    %99:u64 = cast u64 %9
+    call emit_pack %1 %2 0x7225 2 // "%r"
+    call emit_u64 %1 %2 %99
+    call emit_pack %1 %2 0x203D20 3 // " = "
+  end
+  call emit_pack %1 %2 0x206C6C6163 5 // "call "
+  call emit_ext_attr %1 %2 %34
+  call emit_llvm_ty %1 %2 %34
+  call emit_pack %1 %2 0x736973656F6E4020 8 // " @noesis"
+  call emit_byte %1 %2 95 // "_"
+  call emit_slice %1 %2 %0 %25 %26
+  call emit_byte %1 %2 40 // "("
+  for_range %100 0 %36
+    %101:bool = gt %100 0
+    if_cond %101
+      call emit_pack %1 %2 0x202C 2 // ", "
+    end
+    %102:bool = lt %100 16
+    if_cond %102
+      %103:usize = add %32 2
+      %104:usize = add %103 %100
+      %105:u8 = ld %5 %104
+      %106:usize = add %100 16
+      %107:usize = ld %2 %106
+      %108:bool = le %105 12
+      if_cond %108
+        call emit_llvm_ty %1 %2 %105
+        call emit_byte %1 %2 32 // " "
+        call emit_ext_attr %1 %2 %105
+        call emit_val %1 %2 %107
+      else_br
+        %109:bool = eq %105 48
+        if_cond %109
+          %110:u64 = cast u64 %107
+          %111:usize = add %107 1
+          %112:u64 = cast u64 %111
+          call emit_pack %1 %2 0x742520727470 6 // "ptr %t"
+          call emit_u64 %1 %2 %110
+          call emit_pack %1 %2 0x742520343669202C 8 // ", i64 %t"
+          call emit_u64 %1 %2 %112
+        else_br
+          %113:usize = and %107 1
+          %114:usize = shr %107 1
+          %115:u64 = cast u64 %114
+          %116:bool = eq %113 1
+          if_cond %116
+            call emit_pack %1 %2 0x702520727470 6 // "ptr %p"
+            call emit_u64 %1 %2 %115
+            call emit_pack %1 %2 0x3669202C7274705F 8 // "_ptr, i6"
+            call emit_pack %1 %2 0x70252034 4 // "4 %p"
+            call emit_u64 %1 %2 %115
+            call emit_pack %1 %2 0x6E656C5F 4 // "_len"
+          else_br
+            %117:usize = add %114 1
+            %118:u64 = cast u64 %117
+            call emit_pack %1 %2 0x742520727470 6 // "ptr %t"
+            call emit_u64 %1 %2 %115
+            call emit_pack %1 %2 0x742520343669202C 8 // ", i64 %t"
+            call emit_u64 %1 %2 %118
+          end
+        end
+      end
+    end
+  end
+  call emit_pack %1 %2 0xA29 2 // ")\n"
+  ret
+end

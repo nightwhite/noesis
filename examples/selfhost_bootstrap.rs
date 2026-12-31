@@ -16,13 +16,13 @@ fn main() {
         }
     };
 
-    println!("\n[1] Source & Stage-0 Formal Safety Proof (`selfhost/noesisc.noe`)");
+    println!("\n[1] Modular Source & Stage-0 Formal Safety Proof (`selfhost/noesisc/`)");
     println!(
-        "  Source size           : {} bytes ({} lines, {} functions)",
-        report.source_bytes, report.source_lines, report.source_functions
+        "  Modular source        : {} modules -> {} bytes linked ({} lines, {} functions)",
+        report.source_modules, report.source_bytes, report.source_lines, report.source_functions
     );
-    println!("  Source SHA-256        : {}", hex32(&report.source_sha256));
-    println!("  Source BLAKE3         : {}", hex32(&report.source_blake3));
+    println!("  Linked SHA-256        : {}", hex32(&report.source_sha256));
+    println!("  Linked BLAKE3         : {}", hex32(&report.source_blake3));
     println!(
         "  unsafe / trusted      : {} unsafe, {} trusted",
         report.unsafe_blocks, report.trusted_blocks
@@ -146,10 +146,11 @@ end
     println!("  Native execution      : got={got}, rust_ref={expected} [EXACT MATCH]");
 
     // Throughput benchmark: warm Stage-2 self-compilation latency vs rustc
+    let linked_src = noesis::selfhost::noesisc_source();
     let mut best_us = u64::MAX;
     for _ in 0..10 {
         let (_, us) = stage2
-            .compile(noesis::selfhost::NOESISC_SOURCE)
+            .compile(linked_src)
             .expect("warm Stage-2 self-compile failed");
         best_us = best_us.min(us);
     }
@@ -160,7 +161,8 @@ end
     };
     println!("\n[5] Self-Compilation Latency Benchmark (Pure Noesis-in-Noesis vs rustc)");
     println!(
-        "  Stage-2 warm self-compile ({} lines / {} KB) : {} us ({:.3} ms) [{:.1} MB/s]",
+        "  Stage-2 warm self-compile ({} mods / {} lines / {} KB) : {} us ({:.3} ms) [{:.1} MB/s]",
+        report.source_modules,
         report.source_lines,
         report.source_bytes / 1024,
         best_us,
@@ -175,7 +177,7 @@ end
             rustc_us as f64 / 1000.0
         );
         println!(
-            "  Front-end speedup (5.5k-line selfhost vs 14-line rustc): {:.1}x faster!",
+            "  Front-end speedup (10-module selfhost vs 14-line rustc): {:.1}x faster!",
             ratio
         );
     }

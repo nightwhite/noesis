@@ -1,27 +1,28 @@
-/* Noesis (Νόησις) v1.0 Launch Site — Zero-CDN Bilingual Interactive Application */
+/* Noesis (Νόησις) v1.0 Launch Site — Zero-CDN Bilingual Swiss-Editorial Application */
 "use strict";
 
 (function () {
   const I18N = {
     en: {
-      "brand.pill": "v1.0 Launch Kit",
+      "brand.version": "v1.0",
       "nav.usecases": "What It Solves",
       "nav.benchmarks": "Benchmarks",
       "nav.compare": "!N2 vs Rust",
       "nav.architecture": "Architecture",
       "nav.agents": "AI Agents",
       "nav.governance": "Governance",
-      "hero.eyebrow": "Edition 2026 &middot; 0 External Cargo Deps &middot; 0 Application <code>unsafe</code> &middot; Stage-1==2==3 Self-Hosted",
-      "hero.title_prefix": "The Post-Human Systems Language Built for",
-      "hero.title_accent": "AI Coding Agents",
-      "hero.lead": "Designed for Transformer attention, not human retinas. Flat bracket-free SSA (<code>!N2</code>), compile-time Octagon/Presburger bounds proofs, Tier-1 sub-millisecond JIT, Direct LLVM 18 IR, and single-binary <code>noesis skills</code> + <code>noesis mcp</code> — provably memory-safe and faster than idiomatic Safe Rust.",
-      "hero.cta_usecases": "30-Second Plain-English Guide",
-      "hero.cta_bench": "Explore Live Benchmarks",
-      "hero.cta_agents": "Connect Coding Agent (MCP)",
+      "hero.eyebrow":
+        "Edition 2026 &middot; 0 Cargo Deps &middot; 0 Application <code>unsafe</code> &middot; Stage-1==2==3 Self-Hosted",
+      "hero.title": "The Post-Human Systems Language Built for AI Coding Agents",
+      "hero.lead":
+        "Designed for Transformer attention, not human retinas. Flat bracket-free SSA (<code class=\"nowrap\">!N2</code>), compile-time Octagon/Presburger bounds proofs, Tier-1 sub-millisecond JIT, Direct LLVM 18 IR, and single-binary <code class=\"nowrap\">noesis skills</code> + <code class=\"nowrap\">noesis mcp</code> &mdash; provably memory-safe and faster than idiomatic Safe Rust.",
+      "hero.cta_usecases": "30-Second Guide",
+      "hero.cta_bench": "Live Benchmarks",
+      "hero.cta_agents": "Connect Agent (MCP)",
       "install.label": "Single-Binary Zero-Dep Toolchain",
       "install.badge": "SHA-256 Verified",
-      "install.tab_pinned": "Pinned v1.0",
-      "install.tab_verify": "Verify SHA-256",
+      "install.tab_pinned": "v1.0 Pin",
+      "install.tab_verify": "SHA-256",
       "kpi.bench_label": "Noesis-Bench Geomean",
       "kpi.bench_sub": "10/10 tasks faster than Safe Rust · 310 BCs eliminated",
       "kpi.server_label": "Mixed Server QPS",
@@ -30,25 +31,30 @@
       "kpi.dogfood_sub": "Rust+Noesis P99 / Python+Noesis P50 · Ed25519 lens v2",
       "kpi.selfhost_label": "Self-Hosting Compiler",
       "kpi.selfhost_sub": "Stage-1==2==3 SHA-256 identity · 551 BCs proved · 15.4x vs rustc",
-      "usecases.kicker": "30-Second Plain-English Summary · Zero Compiler Jargon",
+      "usecases.kicker": "01 — 30-Second Plain-English Summary",
       "usecases.title": "What Real-World Systems Does Noesis Accelerate?",
-      "usecases.hint": "Click any card to jump directly to its verified benchmark proof",
-      "usecases.reassure_tag": "Can't read !N2 code?",
-      "usecases.reassure_body": "<strong>That's the whole point.</strong> Humans don't write or read <code>!N2</code> by hand — your AI coding agent (Claude Code, Cursor, Codex, Antigravity) writes and proves it via <code>noesis skills</code> + <code>noesis mcp</code>, while <code>noesis lens --v2 --sign</code> generates a human-readable safety &amp; audit report sealed with Ed25519.",
+      "usecases.hint": "Select any workload to jump directly to its host-measured proof",
+      "usecases.reassure_tag": "Can't read !N2? That's the point.",
+      "usecases.reassure_body":
+        "Humans never hand-write or audit raw <code>!N2</code> &mdash; your AI coding agent (Claude Code, Cursor, Codex, Antigravity) writes and proves it via <code>noesis skills</code> + <code>noesis mcp</code>, while <code>noesis lens --v2 --sign</code> generates a human-readable safety &amp; audit report sealed with Ed25519.",
       "uc1.tag": "AI Infrastructure & RAG",
       "uc1.title": "Vector Search & Real-Time Scoring",
-      "uc1.desc": "Accelerates RAG vector reranking (like Milvus/Qdrant) and real-time trading/ad filtering (9.80x) while shrinking vector index RAM by 4.19x.",
+      "uc1.desc":
+        "Accelerates RAG vector reranking (like Milvus/Qdrant) and real-time trading/ad filtering (9.80x) while shrinking vector index RAM by 4.19x.",
       "uc2.tag": "High-Concurrency Backends",
       "uc2.title": "API Gateways, JSON & In-Memory KV",
-      "uc2.desc": "Parses JSON 3.41x faster than Safe Rust, hits 107,162 mixed QPS with 7.41x lower P99 tail latency, and proves +0 KiB RSS leak under sustained load.",
+      "uc2.desc":
+        "Parses JSON 3.41x faster than Safe Rust, hits 107,162 mixed QPS with 7.41x lower P99 tail latency, and proves +0 KiB RSS leak under sustained load.",
       "uc3.tag": "Zero-Rewrite Drop-In",
       "uc3.title": "Turbocharge Existing Python & Rust Apps",
-      "uc3.desc": "No need to rewrite your stack. Let AI write just the hot kernels in Noesis and ship them as native Python wheels or Safe Rust crates — cutting CPU by up to 99.6%.",
+      "uc3.desc":
+        "No need to rewrite your stack. Let AI write just the hot kernels in Noesis and ship them as native Python wheels or Safe Rust crates — cutting CPU by up to 99.6%.",
       "uc4.tag": "Production-Grade Language",
       "uc4.title": "Database Cores & True Self-Hosting",
-      "uc4.desc": "Beats Rust std HashMap, sort, and binary search with 0 unsafe blocks. The compiler compiles itself across 3 stages with bit-exact SHA-256 identity in 2.83 ms.",
-      "uc.link": "Inspect verified numbers ->",
-      "bench.kicker": "100% Real Host-Measured Telemetry",
+      "uc4.desc":
+        "Beats Rust std HashMap, sort, and binary search with 0 unsafe blocks. The compiler compiles itself across 3 stages with bit-exact SHA-256 identity in 2.83 ms.",
+      "uc.link": "Inspect verified numbers →",
+      "bench.kicker": "02 — 100% Real Host-Measured Telemetry",
       "bench.title": "Interactive Multi-Suite Benchmark Explorer",
       "bench.loading": "Loading verified repository benchmark telemetry...",
       "suite.bench_title": "Noesis-Bench (10 Tasks)",
@@ -59,16 +65,16 @@
       "suite.dogfood_meta": "8.21x Rust P99 · 282.9x Python P50",
       "suite.selfhost_title": "Stage-1/2/3 Self-Hosting",
       "suite.selfhost_meta": "2.83 ms · SHA-256 fixed point",
-      "compare.kicker": "Zero Unsafe · Zero Runtime Bounds Checks",
+      "compare.kicker": "03 — Zero Unsafe · Zero Runtime Bounds Checks",
       "compare.title": "Side-by-Side <code>!N2</code> vs. Idiomatic Safe Rust",
       "compare.toggle": "Highlight Octagon Proofs & Rust Bottlenecks",
       "compare.noesis_pane": "Noesis <code>!N2</code> (0 <code>unsafe</code>, 0 runtime bounds checks)",
       "compare.rust_pane": "Idiomatic Safe Rust (<code>rustc -O3 -C target-cpu=native</code>)",
       "compare.rust_badge": "Runtime Checks / AoS",
-      "arch.kicker": "Zero External Cargo Dependencies",
+      "arch.kicker": "04 — Zero External Cargo Dependencies",
       "arch.title": "Interactive Compiler & Verification Pipeline",
-      "arch.hint": "Click any stage to inspect modules, error codes, and CLI commands",
-      "agents.kicker": "Built-In Single-Binary Distribution",
+      "arch.hint": "Select any stage to inspect modules, error codes, and CLI commands",
+      "agents.kicker": "05 — Built-In Single-Binary Distribution",
       "agents.title": "1-Command AI Coding Agent Setup (<code>noesis skills</code> + <code>noesis mcp</code>)",
       "agents.badge": "MCP 2024-11-05 · 7 Native Tools",
       "agents.step1": "1. Select Coding Agent Ecosystem",
@@ -82,66 +88,76 @@
       "agents.stepB": "Step B — Register Built-In MCP Server",
       "agents.stepC": "Step C — Closed-Loop Self-Healing Check",
       "agents.stepC_sub": "1-turn witness + JSON patch",
-      "gov.kicker": "Open-Source Stewardship & Reproducibility",
+      "gov.kicker": "06 — Open-Source Stewardship & Reproducibility",
       "gov.title": "v1.0 Documentation, RFC Governance & Artifact Suite",
       "gov.paper_title": "Technical Launch Whitepaper",
-      "gov.paper_desc": "Full systems paper covering the post-human design thesis, Octagon/Presburger solver, unified NIR, E-Graph superoptimizer, empirical benchmarks, honest ablations, and reproducibility scripts.",
+      "gov.paper_desc":
+        "Full systems paper covering the post-human design thesis, Octagon/Presburger solver, unified NIR, E-Graph superoptimizer, empirical benchmarks, honest ablations, and reproducibility scripts.",
       "gov.rfc_title": "RFC Governance & Edition 2026",
-      "gov.rfc_desc": "Team charters, 6-stage RFC lifecycle, 10-day Final Comment Period (FCP), SemVer <code>1.x</code> / <code>.noeb</code> v2 ABI freeze commitment, security disclosure SLA, and <code>RFC-0000</code> template.",
+      "gov.rfc_desc":
+        "Team charters, 6-stage RFC lifecycle, 10-day Final Comment Period (FCP), SemVer <code>1.x</code> / <code>.noeb</code> v2 ABI freeze commitment, security disclosure SLA, and <code>RFC-0000</code> template.",
       "gov.repro_title": "Reproduce Every Number Locally",
-      "gov.repro_desc": "Zero fabricated telemetry. Every chart on this page mirrors verified host runs checked directly into <code>bench/leaderboard/</code> and <code>examples/selfhost_bootstrap.rs</code>.",
-      "footer.copy": "<strong>Noesis (Νόησις)</strong> &mdash; Dual-licensed MIT / Apache-2.0 &middot; Zero external Cargo dependencies &middot; Zero external site CDNs.",
+      "gov.repro_desc":
+        "Zero fabricated telemetry. Every chart on this page mirrors verified host runs checked directly into <code>bench/leaderboard/</code> and <code>examples/selfhost_bootstrap.rs</code>.",
+      "footer.copy":
+        "<strong>Noesis (Νόησις)</strong> &mdash; Dual-licensed MIT / Apache-2.0 &middot; Zero external Cargo dependencies &middot; Zero external site CDNs.",
       "footer.repo": "Repository",
       "footer.paper": "Launch Paper",
       "footer.rfc": "RFC Process",
       "footer.releases": "Releases"
     },
     zh: {
-      "brand.pill": "v1.0 正式发布",
-      "nav.usecases": "人话速览",
+      "brand.version": "v1.0",
+      "nav.usecases": "核心场景",
       "nav.benchmarks": "实测跑分",
       "nav.compare": "!N2 对比 Rust",
-      "nav.architecture": "编译器架构",
+      "nav.architecture": "编译架构",
       "nav.agents": "接入 AI 代理",
       "nav.governance": "论文与治理",
-      "hero.eyebrow": "Edition 2026 &middot; 0 外部 Cargo 依赖 &middot; 0 业务 <code>unsafe</code> &middot; Stage-1==2==3 三阶段自举",
-      "hero.title_prefix": "专为 AI 编程代理打造的",
-      "hero.title_accent": "后人类系统编程语言",
-      "hero.lead": "为 Transformer 注意力而生，而非为人类肉眼妥协。扁平无括号 SSA（<code>!N2</code>）、编译期 Octagon/Presburger 零越界数学证明、微秒级原生 JIT、直出 LLVM 18 IR，以及单二进制内置 <code>noesis skills</code> + <code>noesis mcp</code> —— 数学级内存安全，实测全面快过地道 Safe Rust。",
-      "hero.cta_usecases": "30 秒人话看懂它干嘛用",
+      "hero.eyebrow":
+        "Edition 2026 &middot; 0 外部 Cargo 依赖 &middot; 0 业务 <code>unsafe</code> &middot; Stage-1==2==3 三阶段自举",
+      "hero.title": "<span class=\"nowrap\">专为 AI 编程代理</span><span class=\"nowrap\">打造的</span><span class=\"nowrap\">后人类</span><span class=\"nowrap\">系统语言</span>",
+      "hero.lead":
+        "面向 Transformer 注意力机制设计，而非向人类阅读习惯妥协。扁平无括号 SSA（<code class=\"nowrap\">!N2</code>）、编译期 Octagon/Presburger 零越界数学证明、微秒级原生 JIT、直出 LLVM 18 IR，以及单二进制内置 <code class=\"nowrap\">noesis skills</code> + <code class=\"nowrap\">noesis mcp</code> —— 数学级内存安全，实测全面快于地道 Safe Rust。",
+      "hero.cta_usecases": "30 秒速览核心价值",
       "hero.cta_bench": "查看全套实测跑分",
-      "hero.cta_agents": "一行命令接入 AI Agent",
+      "hero.cta_agents": "一行接入 AI 代理",
       "install.label": "零依赖单二进制工具链",
-      "install.badge": "SHA-256 签名校验",
+      "install.badge": "SHA-256 校验",
       "install.tab_pinned": "锁定 v1.0",
-      "install.tab_verify": "校验 SHA-256",
+      "install.tab_verify": "SHA-256",
       "kpi.bench_label": "10 项系统跑分几何平均",
-      "kpi.bench_sub": "10/10 全部快于 Safe Rust · 消除 310 处边界检查",
+      "kpi.bench_sub": "10/10 全部快于 Safe Rust · 消除 310 处越界检查",
       "kpi.server_label": "多核混合服务器吞吐",
       "kpi.server_sub": "P99 尾延迟低 7.41 倍 (126.2 vs 935.4 us) · 零内存泄漏",
       "kpi.dogfood_label": "现有项目混合加速",
       "kpi.dogfood_sub": "Rust 提速 8.21x P99 / Python 提速 282.9x P50",
       "kpi.selfhost_label": "三阶段真·自举编译",
-      "kpi.selfhost_sub": "1==2==3 代 SHA-256 一字不差 · 551 处证毕 · 比 rustc 快 15.4x",
-      "usecases.kicker": "30 秒人话总览 · 不用懂编译器黑话",
-      "usecases.title": "Noesis 到底能加速哪些最烧钱的真实业务？",
-      "usecases.hint": "点击任意场景卡片，直接跳转到对应的主机实测数据",
-      "usecases.reassure_tag": "看不懂 !N2 代码？",
-      "usecases.reassure_body": "<strong>这正是核心设计！</strong> 人类本来就不需要手写或肉眼读 <code>!N2</code> —— 交给 Claude Code、Cursor、Codex、Antigravity 通过 <code>noesis skills</code> + <code>noesis mcp</code> 自动写并自动验证；人类只需要看 <code>noesis lens --v2 --sign</code> 自动生成的带 Ed25519 签名的可读安全审计报告。",
+      "kpi.selfhost_sub": "1==2==3 代 SHA-256 逐字节一致 · 551 处证毕 · 15.4x 快于 rustc",
+      "usecases.kicker": "01 — 30 秒人话总览 · 零编译器黑话",
+      "usecases.title": "Noesis 到底能加速哪些最耗资源的真实系统？",
+      "usecases.hint": "点击任意场景，直接定位至对应的宿主机实测证明",
+      "usecases.reassure_tag": "看不懂 !N2 代码？这正是核心设计。",
+      "usecases.reassure_body":
+        "人类本来就不需要手写或肉眼审查 <code>!N2</code> —— 交给 Claude Code、Cursor、Codex、Antigravity 通过 <code>noesis skills</code> + <code>noesis mcp</code> 自动生成并完成形式化验证；人类只需审阅 <code>noesis lens --v2 --sign</code> 生成的 Ed25519 签名可读安全审计报告。",
       "uc1.tag": "AI 基础设施 / RAG 检索",
-      "uc1.title": "向量数据库检索 & 实时风控过滤",
-      "uc1.desc": "直接加速 RAG 向量重排（类 Milvus/Qdrant）达 9.14 倍、实时量化/广告行情过滤达 9.80 倍，同时让向量索引内存占用直降 4.19 倍。",
+      "uc1.title": "向量检索重排 & 实时风控过滤",
+      "uc1.desc":
+        "直接加速 RAG 向量重排（类 Milvus/Qdrant）达 9.14 倍、实时量化与广告行情过滤达 9.80 倍，同时让向量索引内存占用直降 4.19 倍。",
       "uc2.tag": "高并发后端与网关",
       "uc2.title": "API 网关、JSON 解析与内存缓存",
-      "uc2.desc": "JSON 解析比 Safe Rust 快 3.41 倍；真实多核混合压测跑到 107,162 QPS、P99 尾延迟降低 7.41 倍，持续压测 +0 KiB 内存增长、绝不卡顿。",
+      "uc2.desc":
+        "JSON 解析比 Safe Rust 快 3.41 倍；多核混合压测达 107,162 QPS、P99 尾延迟降低 7.41 倍，持续压测证明 +0 KiB 内存增长。",
       "uc3.tag": "无需推倒重写",
       "uc3.title": "给现有 Python / Rust 项目插槽提速",
-      "uc3.desc": "不用重写整个公司代码库：让 AI 用 Noesis 写最慢的热点函数，一键打包成 Python Wheel 或 Safe Rust Crate，CPU 消耗最高直省 99.6%。",
-      "uc4.tag": "真·工业级系统语言",
-      "uc4.title": "数据库底层引擎 & 三阶段自举",
-      "uc4.desc": "哈希表、排序、B-Tree 查找 0 行 unsafe 硬刚 Rust 标准库全面小胜；编译器自己编译自己只需 2.83 ms，三代产物哈希完全一致。",
-      "uc.link": "查看实测证据 ->",
-      "bench.kicker": "100% 宿主机实测数据（可本地一键复现）",
+      "uc3.desc":
+        "无需重写现有代码库：让 AI 用 Noesis 编写热点内核，一键打包为原生 Python Wheel 或 Safe Rust Crate，CPU 消耗最高直省 99.6%。",
+      "uc4.tag": "生产级系统语言",
+      "uc4.title": "数据库核心算法 & 三阶段自举",
+      "uc4.desc":
+        "哈希表、排序、B-Tree 查找 0 行 unsafe 全面超越 Rust 标准库；编译器自身 3 阶段自举仅需 2.83 ms，三代产物 SHA-256 完全一致。",
+      "uc.link": "查看实测数据 →",
+      "bench.kicker": "02 — 100% 宿主机实测遥测（支持本地复现）",
       "bench.title": "四大核心实测榜单交互浏览器",
       "bench.loading": "正在加载仓库校验的真实测试数据...",
       "suite.bench_title": "Noesis-Bench (10 项全能榜)",
@@ -150,22 +166,22 @@
       "suite.server_meta": "107k QPS · 7.41x 低 P99 · +0 KiB RSS",
       "suite.dogfood_title": "Rust / Python 混合实战提速",
       "suite.dogfood_meta": "Rust 8.21x P99 · Python 282.9x P50",
-      "suite.selfhost_title": "Stage-1/2/3 自举不动点证明",
+      "suite.selfhost_title": "Stage-1/2/3 自举不动点",
       "suite.selfhost_meta": "2.83 ms · SHA-256 逐字节一致",
-      "compare.kicker": "0 unsafe · 0 运行时越界检查",
-      "compare.title": "代码级原理拆解：<code>!N2</code> 为什么比 Safe Rust 快？",
-      "compare.toggle": "高亮显示：数学证明行（青/绿）与 Rust 性能瓶颈（红）",
+      "compare.kicker": "03 — 0 unsafe · 0 运行时越界检查",
+      "compare.title": "代码级对比：<code>!N2</code> 为何快于地道 Safe Rust",
+      "compare.toggle": "高亮标注：数学证明行与 Rust 性能瓶颈",
       "compare.noesis_pane": "Noesis <code>!N2</code>（0 <code>unsafe</code>，零运行时越界检查）",
       "compare.rust_pane": "地道 Safe Rust（<code>rustc -O3 -C target-cpu=native</code>）",
-      "compare.rust_badge": "含运行时检查 / 内存布局受限",
-      "arch.kicker": "零外部 Cargo 依赖 · 端到端全自研",
-      "arch.title": "交互式 6 阶段编译器与验证管线",
-      "arch.hint": "点击任意阶段查看源码模块、错误码和一键 CLI 命令",
-      "agents.kicker": "单二进制内建分发 · 无需装插件生态",
+      "compare.rust_badge": "含运行时检查 / AoS 布局",
+      "arch.kicker": "04 — 零外部 Cargo 依赖 · 端到端全自研",
+      "arch.title": "交互式 6 阶段编译器与形式化验证管线",
+      "arch.hint": "点击任意阶段查看源码模块、错误码及 CLI 命令",
+      "agents.kicker": "05 — 单二进制内建分发 · 零插件生态门槛",
       "agents.title": "一行命令接入 AI 编程代理（<code>noesis skills</code> + <code>noesis mcp</code>）",
-      "agents.badge": "MCP 2024-11-05 · 内置 7 大原生工具",
+      "agents.badge": "MCP 2024-11-05 · 7 大原生工具",
       "agents.step1": "1. 选择你的 AI 编程工具",
-      "agents.step2": "2. Skill 注入方式",
+      "agents.step2": "2. Skill 交付模式",
       "agents.mode_install": "一键写入项目目录",
       "agents.mode_md": "输出完整 SKILL.md",
       "agents.mode_compact": "精简提示卡 (<550 tok)",
@@ -175,15 +191,19 @@
       "agents.stepB": "步骤 B — 注册内置 MCP 服务",
       "agents.stepC": "步骤 C — 1 轮闭环自愈验证",
       "agents.stepC_sub": "反例证人 + JSON 补丁一键自修",
-      "gov.kicker": "开源治理与科学可复现性",
+      "gov.kicker": "06 — 开源治理与科学可复现性",
       "gov.title": "v1.0 技术白皮书、RFC 治理与本地复现套件",
       "gov.paper_title": "v1.0 技术发布白皮书",
-      "gov.paper_desc": "完整系统论文，涵盖后人类语言设计论点、Octagon/Presburger 求解器、统一 NIR、E-Graph 超优化器、全量实测数据、诚实消融实验与复现脚本。",
+      "gov.paper_desc":
+        "完整系统论文，涵盖后人类语言设计论点、Octagon/Presburger 求解器、统一 NIR、E-Graph 超优化器、全量实测数据、诚实消融实验与复现脚本。",
       "gov.rfc_title": "RFC 演进治理与 Edition 2026",
-      "gov.rfc_desc": "团队宪章、6 阶段 RFC 流程、10 天最终公示期（FCP）、SemVer <code>1.x</code> 与 <code>.noeb</code> v2 ABI 冻结承诺、安全响应 SLA 与 <code>RFC-0000</code> 模板。",
+      "gov.rfc_desc":
+        "团队宪章、6 阶段 RFC 流程、10 天最终公示期（FCP）、SemVer <code>1.x</code> 与 <code>.noeb</code> v2 ABI 冻结承诺、安全响应 SLA 与 <code>RFC-0000</code> 模板。",
       "gov.repro_title": "在你的机器上逐项复现",
-      "gov.repro_desc": "零造假数据。本页面每一个柱状图都与仓库内 <code>bench/leaderboard/</code> 及 <code>examples/selfhost_bootstrap.rs</code> 真实运行结果严格一致。",
-      "footer.copy": "<strong>Noesis (Νόησις)</strong> &mdash; MIT / Apache-2.0 双协议开源 &middot; 0 外部 Cargo 依赖 &middot; 官网 0 外部 CDN。",
+      "gov.repro_desc":
+        "零造假数据。本页所有图表均严格对应仓库 <code>bench/leaderboard/</code> 与 <code>examples/selfhost_bootstrap.rs</code> 中的宿主机实测产物。",
+      "footer.copy":
+        "<strong>Noesis (Νόησις)</strong> &mdash; MIT / Apache-2.0 双协议开源 &middot; 0 外部 Cargo 依赖 &middot; 官网 0 外部 CDN。",
       "footer.repo": "GitHub 仓库",
       "footer.paper": "技术白皮书",
       "footer.rfc": "RFC 治理规范",
@@ -199,13 +219,24 @@
     hnsw_rerank: { en: "AI RAG vector search", zh: "AI 向量检索 / RAG" },
     btree_lookup: { en: "Database B-Tree index", zh: "数据库 B-Tree 索引" },
     ringbuffer: { en: "Kafka-like lock-free queue", zh: "高并发消息队列" },
-    ray_sphere: { en: "3D engine / ray tracing", zh: "3D 游戏 / 光线追踪" },
+    ray_sphere: { en: "3D engine / ray tracing", zh: "3D 渲染 / 光线追踪" },
     csv_scanner: { en: "Big-data CSV ingestion", zh: "大数据表格解析" },
     dex_reflex: { en: "Embodied robotics control", zh: "具身机器人实时控制" }
   };
 
+  const MCP_TOOL_DESC_ZH = {
+    noesis_check: "执行 Octagon/Presburger 形式化验证（--diag json v2 反例证人与 1 轮自动修复补丁）。",
+    noesis_mask: "导出 !N2 GBNF 语法、<550-token 精简卡片，或执行有状态 MaskEngine 词表前缀过滤。",
+    noesis_jit_run: "亚毫秒级 Tier-1 x86_64 W^X 原生 JIT 编译与类型化执行（27–79 us）。",
+    noesis_build: "直出 Tier-2 LLVM 18 IR 与多平台原生产物（x86_64/aarch64/wasm32/no_std）及 Rust/C FFI。",
+    noesis_tune: "混合前向 Dual64 自动微分 + Hansen CMA-ES 连续优化器（面向 @Q8/@Q4 反射单元）。",
+    noesis_lens: "生成形式化越界消除、能力约束与 Ed25519 签名的可读安全审计证书。",
+    noesis_skills: "以 md、compact 或 json 格式获取内嵌通用 AI 编程代理 SKILL.md。"
+  };
+
   const INSTALL_TABS = {
     curl: {
+      title: "POSIX sh — install.sh",
       command:
         "curl -fsSL https://raw.githubusercontent.com/nightwhite/noesis/main/scripts/install.sh | sh",
       note: {
@@ -214,6 +245,7 @@
       }
     },
     pinned: {
+      title: "POSIX sh — pinned v1.0.0",
       command:
         "curl -fsSL https://raw.githubusercontent.com/nightwhite/noesis/main/scripts/install.sh | sh -s -- --version v1.0.0 --prefix \"$HOME/.local\"",
       note: {
@@ -222,6 +254,7 @@
       }
     },
     cargo: {
+      title: "Cargo — zero external crates",
       command:
         "cargo install --git https://github.com/nightwhite/noesis --tag v1.0.0 noesis",
       note: {
@@ -230,6 +263,7 @@
       }
     },
     verify: {
+      title: "SHA-256 + Cosign / SLSA attestation",
       command:
         "sha256sum -c SHA256SUMS.txt --ignore-missing && gh attestation verify noesis-v1.0.0-x86_64-unknown-linux-gnu.tar.gz --repo nightwhite/noesis",
       note: {
@@ -277,11 +311,11 @@
     {
       id: "prover",
       step: "STAGE 03",
-      title: { en: "Octagon / Presburger Prover", zh: "Octagon / Presburger 数学证明器" },
-      sub: { en: "0 unsafe, 0 runtime bounds checks", zh: "0 unsafe，编译期消除全部越界检查" },
+      title: { en: "Octagon / Presburger Prover", zh: "Octagon / Presburger 证明器" },
+      sub: { en: "0 unsafe, 0 runtime bounds checks", zh: "0 unsafe，编译期消除越界检查" },
       desc: {
         en: "2N x 2N relational Octagon/Presburger solver discharging transitive inequalities, 2D overflow-checked mul_checked affine indexing, guard_pow2 bitmask bounds, inductive monotonic vars, multi-cursor Conservation-of-Span, SIMD idx+L<=len, cross-function requires/ensures, linear own<T> ownership, and E3007 data-race freedom. Emits concrete algebraic counterexample witnesses and minimal 1-turn JSON patches.",
-        zh: "2N x 2N 关系域求解器，在编译期用数学证明消解所有数组越界、二维仿射索引、位掩码环缓冲、多游标二分查找、跨函数契约、线性内存泄漏与并发数据竞争（E3007）。校验失败时自动给出反例证人与 1 轮修复 JSON 补丁。"
+        zh: "2N x 2N 关系域求解器，在编译期用数学证明消解数组越界、二维仿射索引、位掩码环缓冲、多游标二分查找、跨函数契约、线性内存泄漏与并发数据竞争（E3007）。校验失败时自动给出反例证人与 1 轮修复 JSON 补丁。"
       },
       modules: ["src/sys/prover.rs", "src/sys/octagon.rs", "src/sys/diag.rs"],
       cli: "noesis check kernel.noe --diag json",
@@ -298,8 +332,8 @@
     {
       id: "nir",
       step: "STAGE 04",
-      title: { en: "Unified NIR + E-Graph", zh: "统一中间表示 NIR + E-Graph 超优化" },
-      sub: { en: "BLAKE3 semantic hashing + .noeb v2", zh: "BLAKE3 内容寻址 + .noeb v2 冻结 ABI" },
+      title: { en: "Unified NIR + E-Graph", zh: "统一 NIR + E-Graph 超优化" },
+      sub: { en: "BLAKE3 semantic hashing + .noeb v2", zh: "BLAKE3 内容寻址 + .noeb v2" },
       desc: {
         en: "Single canonical typed CFG/SSA representation unifying !N2 systems modules and !N1 reflex capsules. Features lossless .noeb v2 (NOE\\x02) binary serialization, pure-Rust BLAKE3-256 content-addressed module graphs, E-Graph equality-saturation superoptimization, LICM, Auto-SoA analysis, and value-range narrow-lane SIMD strip-mining.",
         zh: "统一 !N2 系统代码与 !N1 反射胶囊的规范类型化 SSA 中间表示；内置无损 .noeb v2 二进制序列化、BLAKE3-256 语义哈希增量缓存、E-Graph 等价饱和超优化器、自动 SoA 分析与值域窄通道 SIMD 切分。"
@@ -318,16 +352,16 @@
       id: "backends",
       step: "STAGE 05",
       title: { en: "Dual Native Backends", zh: "双层原生机器码后端" },
-      sub: { en: "27-79 us JIT + Direct LLVM 18 IR", zh: "27-79 微秒 JIT + 直出 LLVM 18 IR" },
+      sub: { en: "27-79 us JIT + Direct LLVM 18 IR", zh: "27-79 微秒 JIT + LLVM 18 IR" },
       desc: {
-        en: "Tier-1 pure-Rust x86_64 native JIT compiles NIR directly into strict W^X memory in 27-79 us for rapid agent edit-run-verify loops. Tier-2 emits LLVM 18 opaque-pointer IR directly (noalias, nounwind, scoped reassoc contract, <L x T> vectors) targeting x86_64, aarch64, wasm32-simd128, and bare-metal no_std, plus self-hosted Stage-1/2/3 noesisc.noe.",
-        zh: "Tier-1 纯 Rust x86_64 原生 JIT 仅需 27–79 微秒即可编译执行（严格 W^X 内存隔离），让 AI 极速试错；Tier-2 直出 LLVM 18 IR（带 noalias/SIMD/精确归约语义），支持 x86_64、aarch64、wasm32 与裸机 no_std，并包含三阶段自举编译器 noesisc.noe。"
+        en: "Tier-1 pure-Rust x86_64 native JIT compiles NIR directly into strict W^X memory in 27-79 us for rapid agent edit-run-verify loops. Tier-2 emits LLVM 18 opaque-pointer IR directly (noalias, nounwind, scoped reassoc contract, <L x T> vectors) targeting x86_64, aarch64, wasm32-simd128, and bare-metal no_std, plus the Stage-1/2/3 self-hosted compiler.",
+        zh: "Tier-1 纯 Rust x86_64 原生 JIT 仅需 27–79 微秒即可编译执行（严格 W^X 内存隔离），让 AI 极速试错；Tier-2 直出 LLVM 18 IR（带 noalias/SIMD/精确归约语义），支持 x86_64、aarch64、wasm32 与裸机 no_std，并包含三阶段自举编译器。"
       },
       modules: [
         "src/jit/x86_64.rs",
         "src/jit/memory.rs",
         "src/nir/llvm/mod.rs",
-        "selfhost/noesisc.noe"
+        "__SELFHOST_PATH__"
       ],
       cli: "noesis build kernel.noe -o libkernel.so --target x86_64 --emit-rs ffi.rs --emit-h kernel.h",
       codes: ["Tier-1 W^X JIT", "Direct LLVM 18 IR", "Stage-1==2==3 Self-Host"]
@@ -335,11 +369,11 @@
     {
       id: "trust",
       step: "STAGE 06",
-      title: { en: "Polyglot Bind & Lens v2", zh: "多语言零拷贝绑定 & Lens v2 审计" },
-      sub: { en: "Ed25519 audit certs + zero-copy FFI", zh: "Ed25519 防篡改审计证书 + 一键打包" },
+      title: { en: "Polyglot Bind & Lens v2", zh: "多语言绑定 & Lens v2 审计" },
+      sub: { en: "Ed25519 audit certs + zero-copy FFI", zh: "Ed25519 审计证书 + 零拷贝 FFI" },
       desc: {
         en: "noesis::bind packages zero-unsafe kernels into drop-in Safe Rust crates, PEP 3118 zero-copy Python wheels, Node N-API, C libraries, and WASM components. noesis lens v2 projects formal bounds proofs, peak stack, WCET complexity, and Rust-style pseudocode sealed with RFC 8032 Ed25519 signatures.",
-        zh: "noesis bind 一键把验证过的 Noesis 内核打包为 Safe Rust Crate、PEP 3118 零拷贝 Python Wheel、Node N-API、C 库与 WASM 组件；noesis lens v2 把晦涩的 !N2 自动翻译为人类可读的 Rust 风格安全审计证书，并用 Ed25519 签名防篡改。"
+        zh: "noesis bind 一键把验证过的 Noesis 内核打包为 Safe Rust Crate、PEP 3118 零拷贝 Python Wheel、Node N-API、C 库与 WASM 组件；noesis lens v2 把 !N2 自动投影为人类可读的 Rust 风格安全审计证书，并用 Ed25519 签名防篡改。"
       },
       modules: ["src/bind/mod.rs", "src/sys/lens.rs", "src/sec_std/mod.rs"],
       cli: "noesis lens examples/sys/systems_kernels.noe --v2 --sign",
@@ -358,8 +392,19 @@
     return nav.indexOf("zh") === 0 ? "zh" : "en";
   }
 
+  function detectInitialTheme() {
+    try {
+      const saved = window.localStorage.getItem("noesis_theme");
+      if (saved === "dark" || saved === "light") return saved;
+    } catch (_e) {
+      /* ignore */
+    }
+    return "light";
+  }
+
   const state = {
     lang: detectInitialLang(),
+    theme: detectInitialTheme(),
     data: null,
     activeInstallTab: "curl",
     activeSuite: "noesis_bench",
@@ -399,6 +444,142 @@
     });
   }
 
+  function getSelfHostMeta(sh) {
+    const sourcePath = (sh && sh.source_path) || "selfhost/noesisc/";
+    let modCount = null;
+    let modList = null;
+
+    if (sh) {
+      if (typeof sh.source_modules === "number") {
+        modCount = sh.source_modules;
+      } else if (Array.isArray(sh.source_modules)) {
+        modCount = sh.source_modules.length;
+        modList = sh.source_modules;
+      } else if (typeof sh.module_count === "number") {
+        modCount = sh.module_count;
+      } else if (Array.isArray(sh.modules)) {
+        modCount = sh.modules.length;
+        modList = sh.modules;
+      }
+    }
+
+    return {
+      sourcePath: sourcePath,
+      modCount: modCount,
+      modList: modList
+    };
+  }
+
+  function renderBarPair(noesisLabel, noesisVal, noesisPct, baseLabel, baseVal, basePct) {
+    return (
+      '<div class="bar-pair">' +
+      '  <div class="bar-item">' +
+      '    <div class="bar-item-head">' +
+      '      <span class="bar-item-label bar-item-label-noesis">' +
+      escapeHtml(noesisLabel) +
+      "</span>" +
+      '      <span class="bar-item-val bar-item-val-noesis">' +
+      escapeHtml(noesisVal) +
+      "</span>" +
+      "    </div>" +
+      '    <div class="bar-track"><div class="bar-fill bar-fill-noesis" style="width:' +
+      noesisPct.toFixed(1) +
+      '%"></div></div>' +
+      "  </div>" +
+      '  <div class="bar-item">' +
+      '    <div class="bar-item-head">' +
+      '      <span class="bar-item-label">' +
+      escapeHtml(baseLabel) +
+      "</span>" +
+      '      <span class="bar-item-val">' +
+      escapeHtml(baseVal) +
+      "</span>" +
+      "    </div>" +
+      '    <div class="bar-track"><div class="bar-fill bar-fill-baseline" style="width:' +
+      basePct.toFixed(1) +
+      '%"></div></div>' +
+      "  </div>" +
+      "</div>"
+    );
+  }
+
+  function applyTheme() {
+    const isDark = state.theme === "dark";
+    if (isDark) {
+      document.documentElement.setAttribute("data-theme", "dark");
+    } else {
+      document.documentElement.removeAttribute("data-theme");
+    }
+    const btn = document.getElementById("theme-toggle");
+    const label = document.getElementById("theme-toggle-label");
+    if (btn) {
+      btn.setAttribute("aria-pressed", isDark ? "true" : "false");
+      btn.setAttribute(
+        "aria-label",
+        isDark
+          ? tr("Switch to light theme", "切换到浅色主题")
+          : tr("Switch to dark theme", "切换到暗色主题")
+      );
+    }
+    if (label) {
+      label.textContent = isDark ? tr("Light", "浅色") : tr("Dark", "暗色");
+    }
+  }
+
+  function initThemeToggle() {
+    const btn = document.getElementById("theme-toggle");
+    if (!btn) return;
+    btn.addEventListener("click", function () {
+      state.theme = state.theme === "dark" ? "light" : "dark";
+      try {
+        window.localStorage.setItem("noesis_theme", state.theme);
+      } catch (_e) {
+        /* ignore */
+      }
+      applyTheme();
+    });
+  }
+
+  function initMobileMenu() {
+    const btn = document.getElementById("mobile-menu-btn");
+    const drawer = document.getElementById("mobile-nav-drawer");
+    if (!btn || !drawer) return;
+
+    function setOpen(open) {
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+      btn.setAttribute(
+        "aria-label",
+        open
+          ? tr("Close navigation menu", "关闭导航菜单")
+          : tr("Open navigation menu", "打开导航菜单")
+      );
+      drawer.hidden = !open;
+    }
+
+    btn.addEventListener("click", function () {
+      setOpen(drawer.hidden);
+    });
+
+    drawer.querySelectorAll("a").forEach(function (link) {
+      link.addEventListener("click", function () {
+        setOpen(false);
+      });
+    });
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && !drawer.hidden) {
+        setOpen(false);
+        btn.focus();
+      }
+    });
+
+    window.addEventListener("resize", function () {
+      if (window.innerWidth > 960 && !drawer.hidden) {
+        setOpen(false);
+      }
+    });
+  }
+
   function applyStaticI18n() {
     const dict = I18N[state.lang] || I18N.en;
     document.documentElement.lang = isZh() ? "zh-CN" : "en";
@@ -419,14 +600,20 @@
     document.querySelectorAll(".copy-btn").forEach(function (btn) {
       if (!btn.classList.contains("copied")) btn.textContent = copyLabel;
     });
+    applyTheme();
     updateInstallTabDisplay();
+    if (state.data) {
+      renderHeadlineKpis();
+    }
   }
 
   function updateInstallTabDisplay() {
     const cfg = INSTALL_TABS[state.activeInstallTab];
     if (!cfg) return;
+    const titleEl = document.getElementById("install-cmd-title");
     const cmdEl = document.getElementById("install-command");
     const noteEl = document.getElementById("install-note");
+    if (titleEl) titleEl.textContent = cfg.title;
     if (cmdEl) cmdEl.textContent = cfg.command;
     if (noteEl) noteEl.textContent = cfg.note[state.lang] || cfg.note.en;
   }
@@ -440,7 +627,7 @@
       if (!el) return;
       const text = el.textContent || "";
       const markCopied = function () {
-        btn.textContent = tr("Copied!", "已复制!");
+        btn.textContent = tr("Copied", "已复制");
         btn.classList.add("copied");
         window.setTimeout(function () {
           btn.textContent = tr("Copy", "复制");
@@ -551,12 +738,16 @@
     const df = state.data.dogfood;
     const sh = state.data.selfhost;
     const host = state.data.host;
+    const shMeta = getSelfHostMeta(sh);
 
     const benchEl = document.getElementById("kpi-bench-speedup");
     const qpsEl = document.getElementById("kpi-server-qps");
     const dfEl = document.getElementById("kpi-dogfood-speedup");
     const shEl = document.getElementById("kpi-selfhost-ms");
+    const shSubEl = document.getElementById("kpi-selfhost-sub");
     const hostEl = document.getElementById("host-meta-pill");
+    const uc4Badge = document.getElementById("uc4-badge");
+    const suiteMetaSh = document.getElementById("suite-meta-selfhost");
 
     if (benchEl) benchEl.textContent = fmtNum(nb.geo_mean_speedup_vs_rust, 2) + "x";
     if (qpsEl) qpsEl.textContent = fmtNum(srv.mixed_noesis_qps, 0);
@@ -568,6 +759,60 @@
         "x";
     }
     if (shEl) shEl.textContent = fmtNum(sh.warm_self_compile_ms, 2) + " ms";
+
+    if (shSubEl) {
+      const modBit = shMeta.modCount
+        ? " · " + shMeta.modCount + tr(" modules", " 模块")
+        : "";
+      shSubEl.textContent = tr(
+        "Stage-1==2==3 SHA-256 identity" +
+          modBit +
+          " · " +
+          sh.eliminated_bounds_checks +
+          " BCs proved · " +
+          fmtNum(sh.frontend_speedup_vs_rustc, 1) +
+          "x vs rustc",
+        "1==2==3 代 SHA-256 逐字节一致" +
+          modBit +
+          " · " +
+          sh.eliminated_bounds_checks +
+          " 处证毕 · " +
+          fmtNum(sh.frontend_speedup_vs_rustc, 1) +
+          "x 快于 rustc"
+      );
+    }
+
+    if (uc4Badge) {
+      uc4Badge.textContent =
+        fmtNum(sh.warm_self_compile_ms, 2) +
+        " ms · " +
+        fmtNum(sh.frontend_speedup_vs_rustc, 1) +
+        "x rustc";
+    }
+
+    const uc4Desc = document.getElementById("uc4-desc");
+    if (uc4Desc) {
+      const msStr = fmtNum(sh.warm_self_compile_ms, 2);
+      uc4Desc.textContent = tr(
+        "Beats Rust std HashMap, sort, and binary search with 0 unsafe blocks. The compiler compiles itself across 3 stages with bit-exact SHA-256 identity in " +
+          msStr +
+          " ms.",
+        "哈希表、排序、B-Tree 查找 0 行 unsafe 全面超越 Rust 标准库；编译器自身 3 阶段自举仅需 " +
+          msStr +
+          " ms，三代产物 SHA-256 完全一致。"
+      );
+    }
+
+    if (suiteMetaSh) {
+      const modLabel = shMeta.modCount
+        ? shMeta.modCount + tr(" modules · ", " 模块 · ")
+        : "";
+      suiteMetaSh.textContent =
+        modLabel +
+        fmtNum(sh.warm_self_compile_ms, 2) +
+        tr(" ms · SHA-256 fixed point", " ms · SHA-256 逐字节一致");
+    }
+
     if (hostEl) {
       hostEl.textContent =
         host.cpu_model +
@@ -626,10 +871,10 @@
       .join("");
 
     const sortOpts = [
-      ["speedup", tr("Sort: Speedup vs Safe Rust (High -> Low)", "排序：相对 Safe Rust 加速比（高 -> 低）")],
-      ["bcs", tr("Sort: Eliminated Bounds Checks (High -> Low)", "排序：消除越界检查数（高 -> 低）")],
-      ["latency", tr("Sort: Noesis Min Latency (Fast -> Slow)", "排序：Noesis 最低耗时（快 -> 慢）")],
-      ["compile", tr("Sort: Direct LLVM Compile Time (Fast -> Slow)", "排序：LLVM 编译耗时（快 -> 慢）")]
+      ["speedup", tr("Sort: Speedup vs Safe Rust (High → Low)", "排序：相对 Safe Rust 加速比（高 → 低）")],
+      ["bcs", tr("Sort: Eliminated Bounds Checks (High → Low)", "排序：消除越界检查数（高 → 低）")],
+      ["latency", tr("Sort: Noesis Min Latency (Fast → Slow)", "排序：Noesis 最低耗时（快 → 慢）")],
+      ["compile", tr("Sort: Direct LLVM Compile Time (Fast → Slow)", "排序：LLVM 编译耗时（快 → 慢）")]
     ]
       .map(function (pair) {
         return (
@@ -654,7 +899,7 @@
         return (
           '<div class="chart-row">' +
           '  <div class="chart-row-head">' +
-          '    <div><span class="chart-name">' +
+          '    <div class="chart-title-wrap"><span class="chart-name">' +
           escapeHtml(t.title) +
           "</span>" +
           (plain ? '<span class="plain-tag">' + escapeHtml(plain) + "</span>" : "") +
@@ -666,30 +911,14 @@
           tr("x vs Safe Rust", "x 快于 Safe Rust") +
           "</span>" +
           "  </div>" +
-          '  <div class="bar-pair">' +
-          '    <div class="bar-line">' +
-          "      <span>Noesis !N2</span>" +
-          '      <div class="bar-track"><div class="bar-fill bar-fill-noesis" style="width:' +
-          noesisPct.toFixed(1) +
-          '%"></div></div>' +
-          '      <span class="bar-val">' +
-          fmtNum(rt.noesis_throughput, 1) +
-          " " +
-          escapeHtml(rt.unit) +
-          "</span>" +
-          "    </div>" +
-          '    <div class="bar-line">' +
-          "      <span>Safe Rust</span>" +
-          '      <div class="bar-track"><div class="bar-fill bar-fill-rust" style="width:' +
-          rustPct.toFixed(1) +
-          '%"></div></div>' +
-          '      <span class="bar-val">' +
-          fmtNum(rt.rust_throughput, 1) +
-          " " +
-          escapeHtml(rt.unit) +
-          "</span>" +
-          "    </div>" +
-          "  </div>" +
+          renderBarPair(
+            "Noesis !N2",
+            fmtNum(rt.noesis_throughput, 1) + " " + rt.unit,
+            noesisPct,
+            "Safe Rust",
+            fmtNum(rt.rust_throughput, 1) + " " + rt.unit,
+            rustPct
+          ) +
           '  <div class="chart-meta">' +
           "    <span>" +
           tr("Workload: ", "测试负载：") +
@@ -777,7 +1006,7 @@
       "</select>" +
       "  </div>" +
       '  <div class="toolbar-group">' +
-      '    <span class="badge-mono">' +
+      '    <span class="mono-tag">' +
       tr("Geomean ", "几何平均 ") +
       fmtNum(nb.summary.geo_mean_speedup_vs_rust, 2) +
       tr("x · Median ", "x · 中位数 ") +
@@ -792,12 +1021,14 @@
       '<div class="chart-list">' +
       barsHtml +
       "</div>" +
-      "<h3>" +
+      '<div class="suite-subhead">' +
+      "  <h3>" +
       tr(
         "5-LLM 1-Turn Self-Healing Matrix (<code>--diag json v2</code>)",
         "5 大模型家族 1 轮闭环自愈矩阵（<code>--diag json v2</code>）"
       ) +
       "</h3>" +
+      "</div>" +
       '<div class="table-wrap">' +
       '  <table class="data-table">' +
       "    <thead><tr><th>" +
@@ -857,39 +1088,23 @@
         return (
           '<div class="chart-row">' +
           '  <div class="chart-row-head">' +
-          '    <div><span class="chart-name">' +
+          '    <div class="chart-title-wrap"><span class="chart-name">' +
           escapeHtml(w.label) +
           '</span><span class="chart-domain">' +
           escapeHtml(w.description) +
           "</span></div>" +
           '    <span class="speedup-badge">' +
-          badge +
+          escapeHtml(badge) +
           "</span>" +
           "  </div>" +
-          '  <div class="bar-pair">' +
-          '    <div class="bar-line">' +
-          "      <span>Noesis</span>" +
-          '      <div class="bar-track"><div class="bar-fill bar-fill-noesis" style="width:' +
-          nPct.toFixed(1) +
-          '%"></div></div>' +
-          '      <span class="bar-val">' +
-          fmtNum(nVal, digits) +
-          " " +
-          unit +
-          "</span>" +
-          "    </div>" +
-          '    <div class="bar-line">' +
-          "      <span>Safe Rust</span>" +
-          '      <div class="bar-track"><div class="bar-fill bar-fill-rust" style="width:' +
-          rPct.toFixed(1) +
-          '%"></div></div>' +
-          '      <span class="bar-val">' +
-          fmtNum(rVal, digits) +
-          " " +
-          unit +
-          "</span>" +
-          "    </div>" +
-          "  </div>" +
+          renderBarPair(
+            "Noesis",
+            fmtNum(nVal, digits) + " " + unit,
+            nPct,
+            "Safe Rust",
+            fmtNum(rVal, digits) + " " + unit,
+            rPct
+          ) +
           '  <div class="chart-meta">' +
           "    <span>" +
           fmtNum(w.reqs, 0) +
@@ -952,7 +1167,7 @@
       '    <button class="seg-btn' +
       (!isQps && !isP50 ? " is-active" : "") +
       '" type="button" data-server-metric="p99">' +
-      tr("Tail Latency (P99 us, lower is better)", "高峰尾延迟 P99 us（越低越好）") +
+      tr("Tail Latency (P99 us, lower is better)", "尾延迟 P99 us（越低越好）") +
       "</button>" +
       '    <button class="seg-btn' +
       (isP50 ? " is-active" : "") +
@@ -960,7 +1175,7 @@
       tr("Median Latency (P50 us)", "中位延迟 P50 us") +
       "</button>" +
       "  </div>" +
-      '  <span class="badge-mono">' +
+      '  <span class="mono-tag">' +
       escapeHtml(srv.io_backend) +
       " · " +
       srv.worker_reactors +
@@ -969,12 +1184,12 @@
       '<div class="chart-list">' +
       barsHtml +
       "</div>" +
-      '<div class="subgrid-2">' +
-      '  <div class="subcard">' +
+      '<div class="ruled-split">' +
+      '  <div class="ruled-split-col">' +
       "    <h3>" +
       tr("Sustained Zero-Memory-Leak Proof (24,000 Reqs)", "持续压测零内存泄漏证明（24,000 请求）") +
       "</h3>" +
-      '    <p class="muted-note">' +
+      "    <p>" +
       tr(
         "Per-worker 512 KiB <code>RequestArena</code> resets to offset 0 after every request (",
         "每个工作线程独占 512 KiB <code>RequestArena</code>，每次请求结束瞬时清零复用（"
@@ -985,7 +1200,7 @@
       tr(" = 100%, peak ", " = 100%，峰值 ") +
       fmtNum(srv.arena_peak_bytes, 0) +
       " B).</p>" +
-      '    <div class="hash-box">' +
+      '    <div class="hash-ledger">' +
       '      <div class="hash-row"><span class="hash-key">' +
       tr("Noesis Sustained QPS / P99", "Noesis 持续吞吐 / P99") +
       '</span><span class="hash-val">' +
@@ -995,7 +1210,7 @@
       " us</span></div>" +
       '      <div class="hash-row"><span class="hash-key">' +
       tr("Rust Sustained QPS / P99", "Safe Rust 持续吞吐 / P99") +
-      '</span><span class="hash-key">' +
+      '</span><span class="hash-val-neutral">' +
       fmtNum(srv.sustained.rust.qps, 0) +
       " QPS · " +
       fmtNum(srv.sustained.rust.p99_us, 1) +
@@ -1004,25 +1219,25 @@
       tr("VmRSS Post-Warmup Delta", "预热后 VmRSS 内存增量") +
       '</span><span class="hash-val">+' +
       srv.sustained.noesis.rss_delta_kib +
-      " KiB (13,368 -> 13,368 KiB)</span></div>" +
+      " KiB (13,368 → 13,368 KiB)</span></div>" +
       "    </div>" +
       "  </div>" +
-      '  <div class="subcard">' +
+      '  <div class="ruled-split-col">' +
       "    <h3>" +
       tr("@Q8 Flat Index Memory Footprint (1024 x 128)", "@Q8 扁平向量索引内存占用（1024 x 128）") +
       "</h3>" +
-      '    <p class="muted-note">' +
+      "    <p>" +
       tr(
         "Flat cache-aligned <code>@Q8</code> quantization eliminates 1,024 heap pointer indirections compared to Rust AoS <code>Vec&lt;Vec&lt;f32&gt;&gt;</code>.",
         "缓存行对齐的扁平 <code>@Q8</code> 量化索引，相比 Rust <code>Vec&lt;Vec&lt;f32&gt;&gt;</code> 消除 1,024 次堆指针跳转。"
       ) +
       "</p>" +
-      '    <div class="hash-box">' +
+      '    <div class="hash-ledger">' +
       '      <div class="hash-row"><span class="hash-key">Noesis @Q8 Flat Index</span><span class="hash-val">' +
       srv.vector_index_noesis_kib +
       tr(" KiB (1 allocation)", " KiB（仅 1 次连续分配）") +
       "</span></div>" +
-      '      <div class="hash-row"><span class="hash-key">Safe Rust AoS Vec&lt;Vec&lt;f32&gt;&gt;</span><span class="hash-key">' +
+      '      <div class="hash-row"><span class="hash-key">Safe Rust AoS Vec&lt;Vec&lt;f32&gt;&gt;</span><span class="hash-val-neutral">' +
       srv.vector_index_rust_kib +
       tr(" KiB (1,025 allocations)", " KiB（1,025 次堆分配）") +
       "</span></div>" +
@@ -1071,7 +1286,7 @@
         return (
           '<div class="chart-row">' +
           '  <div class="chart-row-head">' +
-          '    <div><span class="chart-name"><code>' +
+          '    <div class="chart-title-wrap"><span class="chart-name"><code>' +
           escapeHtml(w.id) +
           '</code></span><span class="chart-domain">' +
           escapeHtml(w.payload) +
@@ -1083,28 +1298,14 @@
           tr("% CPU saved", "% CPU 节省") +
           "</span>" +
           "  </div>" +
-          '  <div class="bar-pair">' +
-          '    <div class="bar-line">' +
-          "      <span>Noesis</span>" +
-          '      <div class="bar-track"><div class="bar-fill bar-fill-noesis" style="width:' +
-          nPct.toFixed(1) +
-          '%"></div></div>' +
-          '      <span class="bar-val">' +
-          fmtNum(w.noesis_p99_us, 1) +
-          " us P99</span>" +
-          "    </div>" +
-          '    <div class="bar-line">' +
-          "      <span>" +
-          escapeHtml(baseLabel) +
-          "</span>" +
-          '      <div class="bar-track"><div class="bar-fill bar-fill-rust" style="width:' +
-          bPct.toFixed(1) +
-          '%"></div></div>' +
-          '      <span class="bar-val">' +
-          fmtNum(w.baseline_p99_us, 1) +
-          " us P99</span>" +
-          "    </div>" +
-          "  </div>" +
+          renderBarPair(
+            "Noesis",
+            fmtNum(w.noesis_p99_us, 1) + " us P99",
+            nPct,
+            baseLabel,
+            fmtNum(w.baseline_p99_us, 1) + " us P99",
+            bPct
+          ) +
           '  <div class="chart-meta">' +
           "    <span>P50: " +
           fmtNum(w.noesis_p50_us, 1) +
@@ -1174,7 +1375,7 @@
       tr("Hybrid Python+Noesis (282.9x P50 / 138.9x P99)", "Python + Noesis 混合加速（282.9x P50 / 138.9x P99）") +
       "</button>" +
       "  </div>" +
-      '  <span class="badge-mono">noesis::bind ' +
+      '  <span class="mono-tag">noesis::bind ' +
       fmtNum(block.bind_ms, 1) +
       " ms · " +
       fmtNum(block.native_bytes, 0) +
@@ -1186,13 +1387,14 @@
       '<div class="chart-list">' +
       rows +
       "</div>" +
-      "<h3>" +
+      '<div class="suite-subhead">' +
+      "  <h3>" +
       tr(
         "Enterprise <code>noesis::sys::lens::v2</code> Ed25519 Signed Audit Certificates",
         "企业级 <code>noesis::sys::lens::v2</code> Ed25519 签名安全审计证书"
       ) +
       "</h3>" +
-      '<p class="muted-note">' +
+      "  <p>" +
       tr("Scheme: ", "签名方案：") +
       "<code>" +
       escapeHtml(df.audit_scheme) +
@@ -1205,6 +1407,7 @@
       "<code>" +
       escapeHtml(block.artifact) +
       "</code></p>" +
+      "</div>" +
       '<div class="table-wrap">' +
       '  <table class="data-table">' +
       "    <thead><tr><th>" +
@@ -1213,7 +1416,7 @@
       tr("0-BC Proved", "越界证毕") +
       '</th><th class="num">' +
       tr("Peak Stack", "峰值栈深") +
-      "</th><th>WCET</th><th class=\"num\">.noeb v2</th><th>" +
+      '</th><th>WCET</th><th class="num">.noeb v2</th><th>' +
       tr("Tamper Gate", "防篡改门禁") +
       "</th></tr></thead>" +
       "    <tbody>" +
@@ -1226,9 +1429,28 @@
 
   function renderSelfHostPanel() {
     const sh = state.data.selfhost;
+    const meta = getSelfHostMeta(sh);
+    const modSuffix = meta.modCount
+      ? meta.modCount + tr(" modules, ", " 个模块，")
+      : "";
+    const modChipsHtml =
+      meta.modList && meta.modList.length
+        ? '<div class="selfhost-modules-strip">' +
+          meta.modList
+            .map(function (m) {
+              const label =
+                typeof m === "string"
+                  ? m
+                  : m.name || m.path || m.file || String(m);
+              return '<span class="target-chip">' + escapeHtml(label) + "</span>";
+            })
+            .join("") +
+          "</div>"
+        : "";
+
     return (
-      '<div class="diamond-grid">' +
-      '  <div class="stage-card">' +
+      '<div class="diamond-ledger">' +
+      '  <div class="stage-cell">' +
       '    <div class="stage-tag">' +
       tr("STAGE 0 (Rust Host)", "STAGE 0（Rust 宿主引导）") +
       "</div>" +
@@ -1237,16 +1459,20 @@
       " ms</div>" +
       '    <div class="kpi-sub">' +
       tr("Verifies ", "形式化验证 ") +
-      "<code>selfhost/noesisc.noe</code> (" +
+      "<code>" +
+      escapeHtml(meta.sourcePath) +
+      "</code> (" +
+      modSuffix +
       fmtNum(sh.source_lines, 0) +
       tr(" lines, ", " 行，") +
       sh.source_functions +
       tr(" fns, ", " 函数，") +
       sh.eliminated_bounds_checks +
-      tr(" BCs proved, 0 unsafe) -> ", " 处越界证毕，0 unsafe) -> ") +
-      "<code>stage1.so</code></div>" +
+      tr(" BCs proved, ", " 处越界证毕，") +
+      sh.unsafe_blocks +
+      " unsafe) → <code>stage1.so</code></div>" +
       "  </div>" +
-      '  <div class="stage-card is-fixed">' +
+      '  <div class="stage-cell is-fixed">' +
       '    <div class="stage-tag">' +
       tr("STAGE 1 (Noesis Native)", "STAGE 1（纯 Noesis 原生）") +
       "</div>" +
@@ -1254,13 +1480,13 @@
       fmtNum(sh.stage1_compile_ms, 3) +
       " ms</div>" +
       '    <div class="kpi-sub"><code>stage1.so</code> ' +
-      tr("compiles itself -> ", "编译自身源码 -> 产出 ") +
+      tr("compiles itself → ", "编译自身源码 → 产出 ") +
       fmtNum(sh.emitted_ir_bytes, 0) +
-      " B LLVM 18 IR -> <code>stage2.o</code> (" +
+      " B LLVM 18 IR → <code>stage2.o</code> (" +
       fmtNum(sh.emitted_obj_bytes, 0) +
       " B)</div>" +
       "  </div>" +
-      '  <div class="stage-card is-fixed">' +
+      '  <div class="stage-cell is-fixed">' +
       '    <div class="stage-tag">' +
       tr("STAGE 2 (Self-Compiled)", "STAGE 2（自编译产物）") +
       "</div>" +
@@ -1268,12 +1494,12 @@
       fmtNum(sh.stage2_compile_ms, 3) +
       " ms</div>" +
       '    <div class="kpi-sub"><code>stage2.so</code> ' +
-      tr("compiles itself -> identical ", "再次编译自身 -> 吐出完全一致的 ") +
+      tr("compiles itself → identical ", "再次编译自身 → 吐出完全一致的 ") +
       fmtNum(sh.emitted_ir_bytes, 0) +
-      tr(" B IR -> <code>stage3.o</code> (byte-for-byte identical)", " B IR 与逐字节相同的 <code>stage3.o</code>") +
+      tr(" B IR → <code>stage3.o</code> (byte-for-byte identical)", " B IR 与逐字节相同的 <code>stage3.o</code>") +
       "</div>" +
       "  </div>" +
-      '  <div class="stage-card is-fixed">' +
+      '  <div class="stage-cell is-fixed">' +
       '    <div class="stage-tag">' +
       tr("STAGE 3 (Fixed-Point Proof)", "STAGE 3（不动点证毕）") +
       "</div>" +
@@ -1291,14 +1517,22 @@
       "</div>" +
       "  </div>" +
       "</div>" +
-      "<h3>" +
+      '<div class="suite-subhead">' +
+      "  <h3>" +
       tr(
         "Cryptographic Fixed-Point Identity Proof (Zero-Dep SHA-256 &amp; BLAKE3)",
         "密码学不动点一致性证明（零依赖 SHA-256 &amp; BLAKE3）"
       ) +
       "</h3>" +
-      '<div class="hash-box">' +
-      '  <div class="hash-row"><span class="hash-key">Source (selfhost/noesisc.noe, 164,436 B) SHA-256</span><span class="hash-val">' +
+      "</div>" +
+      modChipsHtml +
+      '<div class="hash-ledger">' +
+      '  <div class="hash-row"><span class="hash-key">Source (' +
+      escapeHtml(meta.sourcePath) +
+      (meta.modCount ? ", " + meta.modCount + tr(" modules", " 模块") : "") +
+      ", " +
+      fmtNum(sh.source_bytes, 0) +
+      ' B) SHA-256</span><span class="hash-val">' +
       escapeHtml(sh.source_sha256) +
       "</span></div>" +
       '  <div class="hash-row"><span class="hash-key">Stage-1 == Stage-2 == Stage-3 LLVM IR SHA-256</span><span class="hash-val">' +
@@ -1315,7 +1549,17 @@
       "</span></div>" +
       '  <div class="hash-row"><span class="hash-key">' +
       tr("Verification Status", "校验结论") +
-      '</span><span class="hash-val">IR_FIXED_POINT=true · ELF_OBJ_FIXED_POINT=true · 0 unsafe · 0 trusted · 551 BCs proved (' +
+      '</span><span class="hash-val">IR_FIXED_POINT=' +
+      String(Boolean(sh.ir_fixed_point_verified)) +
+      " · ELF_OBJ_FIXED_POINT=" +
+      String(Boolean(sh.obj_fixed_point_verified)) +
+      " · " +
+      sh.unsafe_blocks +
+      " unsafe · " +
+      sh.trusted_blocks +
+      " trusted · " +
+      sh.eliminated_bounds_checks +
+      " BCs proved (" +
       sh.proven_loads +
       " loads + " +
       sh.proven_stores +
@@ -1453,11 +1697,11 @@
 
     if (banner) {
       banner.innerHTML =
-        "<div><strong>" +
+        '<div class="compare-summary-text"><strong>' +
         tr("Theorem Discharged: ", "编译期证毕定理：") +
         "</strong>" +
         escapeHtml(active.theorem) +
-        '<div class="muted-note">' +
+        '<div class="compare-summary-desc">' +
         escapeHtml(active.summary) +
         "</div></div>" +
         '<div class="toolbar-group">' +
@@ -1465,7 +1709,7 @@
         escapeHtml(active.speedup) +
         tr(" vs Safe Rust", " 快于 Safe Rust") +
         "</span>" +
-        '<span class="badge-mono">' +
+        '<span class="mono-tag">' +
         active.eliminated_bcs +
         tr(" Inner-Loop BCs Eliminated", " 处内循环越界检查消除") +
         "</span>" +
@@ -1504,6 +1748,10 @@
       ARCH_STAGES.find(function (s) {
         return s.id === state.activeArchId;
       }) || ARCH_STAGES[0];
+    const selfhostPath =
+      state.data && state.data.selfhost && state.data.selfhost.source_path
+        ? state.data.selfhost.source_path
+        : "selfhost/noesisc/";
 
     if (pipe) {
       pipe.innerHTML = ARCH_STAGES.map(function (s) {
@@ -1540,45 +1788,56 @@
     if (insp) {
       const modChips = active.modules
         .map(function (m) {
-          return '<span class="target-chip">' + escapeHtml(m) + "</span>";
+          const resolved = m === "__SELFHOST_PATH__" ? selfhostPath : m;
+          return '<span class="target-chip">' + escapeHtml(resolved) + "</span>";
         })
         .join("");
       const codeChips = active.codes
         .map(function (c) {
-          return '<span class="badge-mono">' + escapeHtml(c) + "</span>";
+          return '<span class="mono-tag">' + escapeHtml(c) + "</span>";
         })
         .join("");
 
       insp.innerHTML =
-        "<div>" +
-        '<span class="section-kicker">' +
+        '<div class="arch-detail-col">' +
+        '  <span class="meta-label">' +
         escapeHtml(active.step) +
         "</span>" +
-        "<h3>" +
+        "  <h3>" +
         escapeHtml(active.title[state.lang] || active.title.en) +
         "</h3>" +
-        "<p>" +
+        "  <p>" +
         escapeHtml(active.desc[state.lang] || active.desc.en) +
         "</p>" +
-        '<div class="chip-list">' +
+        '  <div class="chip-list">' +
         codeChips +
         "</div>" +
         "</div>" +
-        "<div>" +
-        '<div class="control-label">' +
+        '<div class="arch-detail-col">' +
+        '  <div class="arch-detail-block">' +
+        '    <div class="meta-label">' +
         tr("Repository Modules", "仓库源码模块") +
         "</div>" +
-        '<div class="chip-list" style="margin-bottom:0.9rem">' +
+        '    <div class="chip-list">' +
         modChips +
         "</div>" +
-        '<div class="control-label">' +
+        "  </div>" +
+        '  <div class="arch-detail-block">' +
+        '    <div class="meta-label" style="margin-bottom:0.48rem">' +
         tr("Direct CLI Invocation", "直接命令行调用") +
         "</div>" +
-        '<div class="code-box"><pre><code id="arch-cli-cmd">' +
-        escapeHtml(active.cli) +
-        '</code></pre><button class="copy-btn" type="button" data-copy-target="arch-cli-cmd">' +
+        '    <div class="code-block code-block-wrap">' +
+        '      <div class="code-block-head">' +
+        '        <span class="code-block-title">noesis cli</span>' +
+        '        <button class="copy-btn" type="button" data-copy-target="arch-cli-cmd">' +
         tr("Copy", "复制") +
-        "</button></div>" +
+        "</button>" +
+        "      </div>" +
+        '      <pre class="code-block-body"><code id="arch-cli-cmd">' +
+        escapeHtml(active.cli) +
+        "</code></pre>" +
+        "    </div>" +
+        "  </div>" +
         "</div>";
     }
   }
@@ -1624,19 +1883,22 @@
       });
     }
 
-    if (toolsEl && !toolsEl.dataset.rendered) {
+    if (toolsEl) {
       toolsEl.innerHTML = agents.mcp_tools
         .map(function (t) {
+          const desc = isZh() && MCP_TOOL_DESC_ZH[t.name] ? MCP_TOOL_DESC_ZH[t.name] : t.desc;
           return (
-            '<div class="mcp-tool-item"><strong>' +
+            '<div class="mcp-tool-row">' +
+            '  <span class="mcp-tool-name">' +
             escapeHtml(t.name) +
-            "</strong><span>" +
-            escapeHtml(t.desc) +
-            "</span></div>"
+            "</span>" +
+            '  <span class="mcp-tool-desc">' +
+            escapeHtml(desc) +
+            "</span>" +
+            "</div>"
           );
         })
         .join("");
-      toolsEl.dataset.rendered = "1";
     }
 
     let skillCmd = active.install_cmd;
@@ -1676,6 +1938,8 @@
 
   function boot() {
     wireCopyButtons();
+    initThemeToggle();
+    initMobileMenu();
     initLangToggle();
     initUseCaseJumps();
     initInstallTabs();
@@ -1698,6 +1962,7 @@
         renderHeadlineKpis();
         renderActiveSuite();
         renderComparison();
+        renderArchitecture();
         renderAgentSetup();
       })
       .catch(function (err) {

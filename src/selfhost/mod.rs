@@ -1,18 +1,22 @@
 //! Self-Hosting Noesis Compiler (`noesisc`) Bootstrap & Cryptographic Fixed-Point Verifier.
 //!
 //! Executes the full 4-stage self-hosting bootstrap diamond using **zero external Cargo
-//! dependencies**:
-//! - **Stage-0 (Rust `noesis`)**: Parses `selfhost/noesisc.noe` (`!N2`), formally proves
-//!   memory & bounds safety (`verify_sys_module`, 0 `unsafe`, 0 `trusted`), lowers to NIR,
+//! dependencies** over the 10-module pure-`!N2` compiler in `selfhost/noesisc/`:
+//! - **Module Linking (`resolve_modules`)**: Links all 10 explicit-import modules
+//!   (`emit_buf`, `types`, `lexer`, `operands`, `expr_emit`, `arena_emit`, `let_emit`,
+//!   `stmt_emit`, `driver`, `main`) via Noesis's native module system into one canonical
+//!   48-function `!N2` translation unit with unmangled root entrypoint `noesisc_compile`.
+//! - **Stage-0 (Rust `noesis`)**: Parses the linked `selfhost/noesisc/` source (`!N2`), formally
+//!   proves memory & bounds safety (`verify_sys_module`, 0 `unsafe`, 0 `trusted`), lowers to NIR,
 //!   and compiles via Tier-2 Direct LLVM 18 IR (`-O3 -march=native`) into `stage1.so`.
-//! - **Stage-1 (`stage1.so`, native code from `selfhost/noesisc.noe`)**: Loaded via `dlopen`,
-//!   compiles `selfhost/noesisc.noe` (its own source) into `stage1_emitted.ll`, assembled via
+//! - **Stage-1 (`stage1.so`, native code from `selfhost/noesisc/`)**: Loaded via `dlopen`,
+//!   compiles the linked `selfhost/noesisc/` source into `stage1_emitted.ll`, assembled via
 //!   `clang-18 -x ir -O3 -march=native -fPIC -c` into `stage2.o` and linked into `stage2.so`.
 //! - **Stage-2 (`stage2.so`, compiled BY Stage-1 Noesis!)**: Loaded via `dlopen`, compiles
-//!   `selfhost/noesisc.noe` again into `stage2_emitted.ll`, assembled into `stage3.o` and
-//!   linked into `stage3.so`.
+//!   the linked `selfhost/noesisc/` source again into `stage2_emitted.ll`, assembled into
+//!   `stage3.o` and linked into `stage3.so`.
 //! - **Stage-3 (`stage3.so`, compiled BY Stage-2 Noesis!)**: Loaded via `dlopen`, compiles
-//!   `selfhost/noesisc.noe` a third time into `stage3_emitted.ll`.
+//!   the linked `selfhost/noesisc/` source a third time into `stage3_emitted.ll`.
 //! - **Cryptographic Fixed-Point Proof**: Verifies bit-exact SHA-256 and BLAKE3 identity of
 //!   both emitted LLVM 18 IR (`stage1_emitted.ll == stage2_emitted.ll == stage3_emitted.ll`)
 //!   and assembled native ELF machine code (`stage2.o == stage3.o`).
@@ -24,6 +28,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use crate::nir::llvm::driver::detect_llvm_clang;
@@ -31,10 +36,78 @@ use crate::nir::{
     blake3_256, compile_nir_llvm, lower_n2_module, CrateType, LlvmBuildOptions, TargetTriple,
 };
 use crate::sec_std::crypto::sha256;
+use crate::sys::frontend::modules::{resolve_modules, FsModuleLoader, MemoryModuleLoader};
 use crate::sys::{parse_sys_noe, verify_sys_module, ProofCertificate, SysModule};
 
-/// Embedded pure `!N2` source of the self-hosting `noesisc` compiler (`selfhost/noesisc.noe`).
-pub const NOESISC_SOURCE: &str = include_str!("../../selfhost/noesisc.noe");
+/// Embedded pure-`!N2` source modules of the modular self-hosting `noesisc` compiler
+/// (`selfhost/noesisc/*.noe`), ordered from lowest layer to root entrypoint (`main`).
+pub const NOESISC_MODULES: &[(&str, &str)] = &[
+    (
+        "emit_buf",
+        include_str!("../../selfhost/noesisc/emit_buf.noe"),
+    ),
+    ("types", include_str!("../../selfhost/noesisc/types.noe")),
+    ("lexer", include_str!("../../selfhost/noesisc/lexer.noe")),
+    (
+        "operands",
+        include_str!("../../selfhost/noesisc/operands.noe"),
+    ),
+    (
+        "expr_emit",
+        include_str!("../../selfhost/noesisc/expr_emit.noe"),
+    ),
+    (
+        "arena_emit",
+        include_str!("../../selfhost/noesisc/arena_emit.noe"),
+    ),
+    (
+        "let_emit",
+        include_str!("../../selfhost/noesisc/let_emit.noe"),
+    ),
+    (
+        "stmt_emit",
+        include_str!("../../selfhost/noesisc/stmt_emit.noe"),
+    ),
+    ("driver", include_str!("../../selfhost/noesisc/driver.noe")),
+    ("main", include_str!("../../selfhost/noesisc/main.noe")),
+];
+
+/// Links the 10 embedded pure-`!N2` modules in [`NOESISC_MODULES`] via Noesis's native
+/// multi-file module resolver ([`resolve_modules`]) into a single canonical `!N2` translation unit.
+///
+/// Memoized via [`OnceLock`] so the single zero-dependency binary bootstraps anywhere without
+/// requiring external files on disk.
+pub fn noesisc_source() -> &'static str {
+    static LINKED: OnceLock<String> = OnceLock::new();
+    LINKED.get_or_init(|| {
+        let mut loader = MemoryModuleLoader::new();
+        let mut main_src = None;
+        for &(mod_name, src) in NOESISC_MODULES {
+            if mod_name == "main" {
+                main_src = Some(src);
+            } else {
+                loader.insert(mod_name, src);
+            }
+        }
+        let entry = main_src.expect("NOESISC_MODULES must contain root `main` module");
+        resolve_modules("main", entry, &loader)
+            .expect("embedded selfhost/noesisc modules must resolve cleanly")
+    })
+}
+
+/// Loads `main.noe` and all transitive `use` dependencies directly from `dir` on disk using
+/// [`FsModuleLoader`] + [`resolve_modules`], returning the linked canonical `!N2` source.
+pub fn load_noesisc_from_fs(dir: &Path) -> Result<String, SelfHostError> {
+    let main_path = dir.join("main.noe");
+    let main_src = fs::read_to_string(&main_path).map_err(|e| {
+        SelfHostError::Io(format!(
+            "failed to read selfhost root module `{}`: {e}",
+            main_path.display()
+        ))
+    })?;
+    let loader = FsModuleLoader::new(dir);
+    resolve_modules("main", &main_src, &loader).map_err(|e| SelfHostError::Parse(e.to_string()))
+}
 
 /// Default output buffer capacity (16 MiB) for emitted LLVM 18 IR.
 pub const DEFAULT_OUTPUT_CAPACITY: usize = 16 * 1024 * 1024;
@@ -79,7 +152,7 @@ unsafe fn dlclose(_handle: *mut c_void) -> c_int {
     -1
 }
 
-/// C-ABI function signature of `noesis_noesisc_compile` exported by `selfhost/noesisc.noe`.
+/// C-ABI function signature of `noesis_noesisc_compile` exported by `selfhost/noesisc/main.noe`.
 type NoesiscCompileFn = unsafe extern "C" fn(
     src_ptr: *const u8,
     src_len: usize,
@@ -349,6 +422,7 @@ impl Drop for LoadedNoesisc {
 /// Complete cryptographic fixed-point & performance report from a 4-stage self-hosting bootstrap.
 #[derive(Debug, Clone)]
 pub struct BootstrapReport {
+    pub source_modules: usize,
     pub source_bytes: usize,
     pub source_lines: usize,
     pub source_functions: usize,
@@ -386,7 +460,7 @@ pub struct BootstrapReport {
     pub obj_fixed_point_verified: bool,
 }
 
-/// Parses and formally verifies `selfhost/noesisc.noe` using Stage-0 `noesis`.
+/// Parses and formally verifies linked `selfhost/noesisc/` source using Stage-0 `noesis`.
 pub fn verify_noesisc_source(src: &str) -> Result<(SysModule, ProofCertificate), SelfHostError> {
     let sys_mod = parse_sys_noe(src).map_err(|e| SelfHostError::Parse(e.to_string()))?;
     let cert = verify_sys_module(&sys_mod).map_err(|e| SelfHostError::Proof(e.to_string()))?;
@@ -488,20 +562,22 @@ pub fn build_stage1(
 /// Returns `(BootstrapReport, stage2_compiler)` so callers can immediately compile and execute
 /// user `.noe` programs with the verified Stage-2 self-hosted compiler.
 pub fn run_full_bootstrap() -> Result<(BootstrapReport, LoadedNoesisc), SelfHostError> {
-    let src = NOESISC_SOURCE;
+    let src = noesisc_source();
     let source_sha256 = sha256(src.as_bytes());
     let source_blake3 = blake3_256(src.as_bytes());
 
-    // Ensure 0 `unsafe` and 0 `trusted` tokens in executable source lines.
+    // Ensure 0 `unsafe` and 0 `trusted` tokens in executable source lines across all 10 modules.
     let mut unsafe_blocks = 0usize;
     let mut trusted_blocks = 0usize;
-    for raw_line in src.lines() {
-        let code = raw_line.split("//").next().unwrap_or("").trim();
-        if code.split_whitespace().any(|t| t == "unsafe") {
-            unsafe_blocks += 1;
-        }
-        if code.split_whitespace().any(|t| t == "trusted") {
-            trusted_blocks += 1;
+    for &(_, mod_src) in NOESISC_MODULES {
+        for raw_line in mod_src.lines() {
+            let code = raw_line.split("//").next().unwrap_or("").trim();
+            if code.split_whitespace().any(|t| t == "unsafe") {
+                unsafe_blocks += 1;
+            }
+            if code.split_whitespace().any(|t| t == "trusted") {
+                trusted_blocks += 1;
+            }
         }
     }
 
@@ -512,7 +588,7 @@ pub fn run_full_bootstrap() -> Result<(BootstrapReport, LoadedNoesisc), SelfHost
     let eliminated_bounds_checks = cert.total_eliminated_bounds_checks();
     let arena_allocs: usize = cert.functions.iter().map(|f| f.arena_allocs).sum();
 
-    // Stage-1 compiles `selfhost/noesisc.noe` -> `stage1_emitted.ll` -> `stage2.o` -> `stage2.so`
+    // Stage-1 compiles linked `selfhost/noesisc/` -> `stage1_emitted.ll` -> `stage2.o` -> `stage2.so`
     let (stage1_ir, stage1_compile_us) = stage1.compile(src)?;
     let t_c1 = Instant::now();
     let stage2_obj_path = tmp_artifact("stage2", "o");
@@ -524,7 +600,7 @@ pub fn run_full_bootstrap() -> Result<(BootstrapReport, LoadedNoesisc), SelfHost
     let stage1_clang_us = t_c1.elapsed().as_micros() as u64;
     let stage2 = LoadedNoesisc::open("stage2", stage2_so_path)?;
 
-    // Stage-2 compiles `selfhost/noesisc.noe` -> `stage2_emitted.ll` -> `stage3.o` -> `stage3.so`
+    // Stage-2 compiles linked `selfhost/noesisc/` -> `stage2_emitted.ll` -> `stage3.o` -> `stage3.so`
     let (stage2_ir, stage2_compile_us) = stage2.compile(src)?;
     let t_c2 = Instant::now();
     let stage3_obj_path = tmp_artifact("stage3", "o");
@@ -536,7 +612,7 @@ pub fn run_full_bootstrap() -> Result<(BootstrapReport, LoadedNoesisc), SelfHost
     let stage2_clang_us = t_c2.elapsed().as_micros() as u64;
     let stage3 = LoadedNoesisc::open("stage3", stage3_so_path)?;
 
-    // Stage-3 compiles `selfhost/noesisc.noe` -> `stage3_emitted.ll`
+    // Stage-3 compiles linked `selfhost/noesisc/` -> `stage3_emitted.ll`
     let (stage3_ir, stage3_compile_us) = stage3.compile(src)?;
 
     // Cryptographic fixed-point digests (zero-dependency FIPS 180-4 SHA-256 + BLAKE3)
@@ -580,6 +656,7 @@ pub fn run_full_bootstrap() -> Result<(BootstrapReport, LoadedNoesisc), SelfHost
     }
 
     let report = BootstrapReport {
+        source_modules: NOESISC_MODULES.len(),
         source_bytes: src.len(),
         source_lines: src.lines().count(),
         source_functions: cert.functions.len(),

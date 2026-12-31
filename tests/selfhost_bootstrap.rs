@@ -1,11 +1,12 @@
+use std::path::Path;
 use std::sync::OnceLock;
 
 use noesis::nir::blake3_256;
 use noesis::sec_std::crypto::sha256;
 use noesis::selfhost::{
-    run_full_bootstrap, verify_noesisc_source, BootstrapReport, LoadedNoesisc,
-    DEFAULT_ARENA_CAPACITY, ERR_MISSING_HEADER, ERR_OUTPUT_OVERFLOW, ERR_SYNTAX, ERR_TYPE_OR_REG,
-    ERR_UNCLOSED_BLOCK, NOESISC_SOURCE,
+    load_noesisc_from_fs, noesisc_source, run_full_bootstrap, verify_noesisc_source,
+    BootstrapReport, LoadedNoesisc, DEFAULT_ARENA_CAPACITY, ERR_MISSING_HEADER,
+    ERR_OUTPUT_OVERFLOW, ERR_SYNTAX, ERR_TYPE_OR_REG, ERR_UNCLOSED_BLOCK, NOESISC_MODULES,
 };
 
 struct SharedBootstrap {
@@ -28,16 +29,78 @@ fn shared_bootstrap() -> &'static SharedBootstrap {
 }
 
 // ============================================================================
-// 1. Stage-0 Formal Safety Proof (`verify_sys_module`, 0 unsafe, 0 trusted)
+// 1. Modular Source Audit & Stage-0 Formal Safety Proof (0 unsafe, 0 trusted)
 // ============================================================================
 
 #[test]
-fn stage0_formal_verification_zero_unsafe_and_proven_bounds() {
-    let (sys_mod, cert) =
-        verify_noesisc_source(NOESISC_SOURCE).expect("Stage-0 formal verification failed");
+fn modular_selfhost_source_files_and_fs_loader_parity() {
+    let selfhost_dir = Path::new("selfhost/noesisc");
     assert!(
-        sys_mod.functions.len() >= 40,
-        "expected modular self-hosting compiler with >= 40 functions, got {}",
+        !Path::new("selfhost/noesisc.noe").exists(),
+        "monolithic selfhost/noesisc.noe must be removed in favor of modular selfhost/noesisc/"
+    );
+    assert_eq!(
+        NOESISC_MODULES.len(),
+        10,
+        "expected exactly 10 modular files in NOESISC_MODULES"
+    );
+
+    for &(mod_name, embedded_src) in NOESISC_MODULES {
+        let file_path = selfhost_dir.join(format!("{mod_name}.noe"));
+        assert!(
+            file_path.is_file(),
+            "missing modular selfhost file `{}`",
+            file_path.display()
+        );
+        let disk_src = std::fs::read_to_string(&file_path)
+            .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", file_path.display()));
+        assert_eq!(
+            disk_src,
+            embedded_src,
+            "embedded NOESISC_MODULES entry `{mod_name}` diverged from `{}`",
+            file_path.display()
+        );
+
+        let line_count = disk_src.lines().count();
+        assert!(
+            line_count <= 1_200,
+            "modular selfhost file `{}` exceeds 1,200-line budget: {line_count} lines",
+            file_path.display()
+        );
+
+        for raw_line in disk_src.lines() {
+            let code = raw_line.split("//").next().unwrap_or("").trim();
+            assert!(
+                !code.split_whitespace().any(|t| t == "unsafe"),
+                "forbidden `unsafe` token found in `{}`: {code}",
+                file_path.display()
+            );
+            assert!(
+                !code.split_whitespace().any(|t| t == "trusted"),
+                "forbidden `trusted` token found in `{}`: {code}",
+                file_path.display()
+            );
+        }
+    }
+
+    let linked_fs =
+        load_noesisc_from_fs(selfhost_dir).expect("live FsModuleLoader resolution failed");
+    assert_eq!(
+        linked_fs,
+        noesisc_source(),
+        "live load_noesisc_from_fs(\"selfhost/noesisc\") must match embedded noesisc_source() byte-for-byte"
+    );
+}
+
+#[test]
+fn stage0_formal_verification_zero_unsafe_and_proven_bounds() {
+    let linked = noesisc_source();
+    let (sys_mod, cert) =
+        verify_noesisc_source(linked).expect("Stage-0 formal verification failed");
+    assert_eq!(
+        sys_mod.functions.len(),
+        48,
+        "expected exact 48 functions after resolve_modules with zero duplication, got {}",
         sys_mod.functions.len()
     );
     assert!(
@@ -45,27 +108,27 @@ fn stage0_formal_verification_zero_unsafe_and_proven_bounds() {
             .functions
             .iter()
             .any(|f| f.name == "noesisc_compile"),
-        "missing exported `noesisc_compile` entrypoint"
+        "missing exported unmangled `noesisc_compile` entrypoint"
     );
 
-    // Zero `unsafe` and zero `trusted` in executable code
-    for raw_line in NOESISC_SOURCE.lines() {
+    // Zero `unsafe` and zero `trusted` in linked executable code
+    for raw_line in linked.lines() {
         let code = raw_line.split("//").next().unwrap_or("").trim();
         assert!(
             !code.split_whitespace().any(|t| t == "unsafe"),
-            "forbidden `unsafe` token found in selfhost/noesisc.noe: {code}"
+            "forbidden `unsafe` token found in linked selfhost/noesisc/: {code}"
         );
         assert!(
             !code.split_whitespace().any(|t| t == "trusted"),
-            "forbidden `trusted` token found in selfhost/noesisc.noe: {code}"
+            "forbidden `trusted` token found in linked selfhost/noesisc/: {code}"
         );
     }
 
     let eliminated = cert.total_eliminated_bounds_checks();
     let arena_allocs: usize = cert.functions.iter().map(|f| f.arena_allocs).sum();
     assert!(
-        eliminated >= 100,
-        "expected >= 100 statically eliminated bounds checks, got {eliminated}"
+        eliminated >= 500,
+        "expected >= 500 statically eliminated bounds checks, got {eliminated}"
     );
     assert!(
         arena_allocs >= 6,
@@ -82,9 +145,11 @@ fn full_four_stage_bootstrap_cryptographic_fixed_point() {
     let boot = shared_bootstrap();
     let r = &boot.report;
 
+    assert_eq!(r.source_modules, 10);
+    assert_eq!(r.source_functions, 48);
     assert_eq!(r.unsafe_blocks, 0);
     assert_eq!(r.trusted_blocks, 0);
-    assert!(r.eliminated_bounds_checks >= 100);
+    assert!(r.eliminated_bounds_checks >= 500);
     assert!(r.ir_fixed_point_verified);
     assert!(r.obj_fixed_point_verified);
 
@@ -104,7 +169,7 @@ fn full_four_stage_bootstrap_cryptographic_fixed_point() {
     assert_eq!(r.stage2_obj_blake3, r.stage3_obj_blake3);
 
     // Sanity-check emitted LLVM 18 IR attributes from Stage-2
-    let (ir, _) = boot.stage2.compile(NOESISC_SOURCE).unwrap();
+    let (ir, _) = boot.stage2.compile(noesisc_source()).unwrap();
     assert!(ir.contains("target triple = \"x86_64-pc-linux-gnu\""));
     assert!(ir.contains("define i64 @noesis_noesisc_compile("));
     assert!(ir.contains("ptr noalias readonly"));
@@ -659,15 +724,14 @@ fn stage2_rejects_unclosed_blocks() {
 #[test]
 fn stage2_self_compilation_speed_budget() {
     let s2 = &shared_bootstrap().stage2;
+    let src = noesisc_source();
     let mut best_us = u64::MAX;
     for _ in 0..5 {
-        let (ir, us) = s2
-            .compile(NOESISC_SOURCE)
-            .expect("Stage-2 self-compile failed");
+        let (ir, us) = s2.compile(src).expect("Stage-2 self-compile failed");
         assert_eq!(ir.len(), shared_bootstrap().report.stage2_ir_bytes);
         best_us = best_us.min(us);
     }
-    // Pure native Stage-2 self-compilation of the entire 5,500+ line compiler must be < 50 ms
+    // Pure native Stage-2 self-compilation of the entire 10-module compiler must be < 50 ms
     assert!(
         best_us < 50_000,
         "Stage-2 self-compile too slow: {best_us} us (expected < 50,000 us)"
@@ -677,12 +741,13 @@ fn stage2_self_compilation_speed_budget() {
 #[test]
 fn stage2_deterministic_across_repeated_invocations() {
     let boot = shared_bootstrap();
+    let src = noesisc_source();
     let expected_sha = boot.report.stage2_ir_sha256;
     let expected_b3 = boot.report.stage2_ir_blake3;
     for run in 0..5 {
         let (ir, _) = boot
             .stage2
-            .compile(NOESISC_SOURCE)
+            .compile(src)
             .expect("repeated Stage-2 compile failed");
         assert_eq!(
             sha256(ir.as_bytes()),

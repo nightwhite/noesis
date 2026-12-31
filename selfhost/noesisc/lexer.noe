@@ -1,0 +1,736 @@
+!N2
+
+// =============================================================================
+// `selfhost/noesisc/lexer.noe` — Layer 3: Line Tokenizer & Token Parsers
+// =============================================================================
+// Pure `!N2` (0 `unsafe`, 0 `trusted`, 100% statically proven bounds).
+// Zero-allocation line lexer, 64-bit little-endian token packers, slice equality,
+// register/type/identifier/literal parsers, and function-table name lookup.
+// =============================================================================
+
+// Lex next non-empty, non-comment line from `src[st[9]..]`; writes offsets to `tok[0..32]` and lengths to `tok[32..64]`.
+pub fn next_line_tokens %0:ro<u8> %1:mut<usize> %2:mut<usize> -> usize
+  %3:usize = len %0
+  %4:usize = len %1
+  %5:usize = len %2
+  guard <= 32 %4
+  guard <= 64 %5
+  var %6:usize = 0
+  %7:usize = ld %1 9
+  set %6 = %7
+  var %8:usize = 0
+  while_lt %6 %3
+    set %8 = 0
+    var %9:usize = %6
+    while_lt %9 %3
+      %10:u8 = ld %0 %9
+      %11:bool = eq %10 10
+      if_cond %11
+        break_loop
+      end
+      %12:usize = add %9 1
+      set %9 = %12
+    end
+    %13:bool = le %9 %3
+    if_cond %13
+      var %14:usize = %6
+      while_lt %14 %9
+        while_lt %14 %9
+          %15:u8 = ld %0 %14
+          %16:bool = eq %15 32
+          %17:bool = eq %15 9
+          %18:bool = eq %15 13
+          %19:bool = or %16 %17
+          %20:bool = or %19 %18
+          if_cond %20
+            %21:usize = add %14 1
+            set %14 = %21
+          else_br
+            break_loop
+          end
+        end
+        %22:bool = ge %14 %9
+        if_cond %22
+          break_loop
+        end
+        %23:u8 = ld %0 %14
+        %24:bool = eq %23 47
+        if_cond %24
+          %25:usize = add %14 1
+          %26:bool = lt %25 %9
+          if_cond %26
+            %27:u8 = ld %0 %25
+            %28:bool = eq %27 47
+            if_cond %28
+              break_loop
+            end
+          end
+        end
+        %29:usize = const %14
+        var %30:usize = 0
+        var %31:bool = false
+        while_lt %14 %9
+          %32:u8 = ld %0 %14
+          %33:bool = eq %32 32
+          %34:bool = eq %32 9
+          %35:bool = eq %32 13
+          %36:bool = or %33 %34
+          %37:bool = or %36 %35
+          %38:bool = eq %30 0
+          %39:bool = and %37 %38
+          if_cond %39
+            break_loop
+          end
+          %40:bool = eq %32 47
+          %41:bool = and %40 %38
+          if_cond %41
+            %42:usize = add %14 1
+            %43:bool = lt %42 %9
+            if_cond %43
+              %44:u8 = ld %0 %42
+              %45:bool = eq %44 47
+              if_cond %45
+                break_loop
+              end
+            end
+          end
+          %46:bool = eq %32 60
+          %47:bool = and %46 %31
+          if_cond %47
+            %48:usize = add %30 1
+            set %30 = %48
+          else_br
+            %49:bool = eq %32 62
+            %50:bool = gt %30 0
+            %51:bool = and %49 %50
+            if_cond %51
+              %52:usize = sub %30 1
+              set %30 = %52
+            end
+          end
+          %53:bool = ge %32 97
+          %54:bool = le %32 122
+          %55:bool = and %53 %54
+          %56:bool = ge %32 65
+          %57:bool = le %32 90
+          %58:bool = and %56 %57
+          %59:bool = ge %32 48
+          %60:bool = le %32 57
+          %61:bool = and %59 %60
+          %62:bool = eq %32 95
+          %63:bool = or %55 %58
+          %64:bool = or %61 %62
+          %65:bool = or %63 %64
+          set %31 = %65
+          %66:usize = add %14 1
+          set %14 = %66
+        end
+        %67:usize = sub %14 %29
+        %68:bool = lt %8 32
+        if_cond %68
+          st %2 %8 %29
+          %69:usize = add %8 32
+          st %2 %69 %67
+          %70:usize = add %8 1
+          set %8 = %70
+        else_br
+          st %1 6 2
+          ret 0
+        end
+      end
+    end
+    %71:bool = lt %9 %3
+    if_cond %71
+      %72:usize = add %9 1
+      set %6 = %72
+    else_br
+      set %6 = %3
+    end
+    %73:bool = gt %8 0
+    if_cond %73
+      st %1 9 %6
+      st %1 10 %8
+      ret %8
+    end
+  end
+  st %1 9 %6
+  st %1 10 0
+  ret 0
+end
+
+// Pack up to the first 8 bytes of `src[off..off+tlen]` little-endian into a `u64`.
+pub fn pack_tok_lo %0:ro<u8> %1:usize %2:usize -> u64
+  %3:usize = len %0
+  var %4:u64 = 0
+  %5:usize = min %2 8
+  %6:bool = le %1 %3
+  if_cond %6
+    %7:usize = sub %3 %1
+    %8:usize = min %5 %7
+    %9:usize = add %1 %8
+    %10:bool = le %9 %3
+    if_cond %10
+      for_range %11 %1 %9
+        %12:u8 = ld %0 %11
+        %13:u64 = cast u64 %12
+        %14:usize = sub %11 %1
+        %15:u64 = cast u64 %14
+        %16:u64 = shl %15 3
+        %17:u64 = shl %13 %16
+        %18:u64 = or %4 %17
+        set %4 = %18
+      end
+    end
+  end
+  ret %4
+end
+
+// Pack bytes `8..min(tlen, 16)` of `src[off..off+tlen]` little-endian into a `u64`.
+pub fn pack_tok_hi %0:ro<u8> %1:usize %2:usize -> u64
+  %3:bool = gt %2 8
+  if_cond %3
+    %4:usize = add %1 8
+    %5:usize = sub %2 8
+    %6:u64 = call pack_tok_lo %0 %4 %5
+    ret %6
+  end
+  ret 0
+end
+
+// Compare two byte slices inside `src` for exact equality.
+pub fn tok_eq_slice %0:ro<u8> %1:usize %2:usize %3:usize %4:usize -> bool
+  %5:usize = len %0
+  %6:bool = eq %2 %4
+  if_cond %6
+    %7:bool = le %1 %5
+    if_cond %7
+      %8:bool = le %3 %5
+      if_cond %8
+        %9:usize = sub %5 %1
+        %10:usize = sub %5 %3
+        %11:bool = le %2 %9
+        if_cond %11
+          %12:bool = le %4 %10
+          if_cond %12
+            %13:usize = add %1 %2
+            %14:bool = le %13 %5
+            if_cond %14
+              var %15:usize = %3
+              for_range %16 %1 %13
+                %17:u8 = ld %0 %16
+                %18:bool = lt %15 %5
+                if_cond %18
+                  %19:u8 = ld %0 %15
+                  %20:bool = ne %17 %19
+                  if_cond %20
+                    ret false
+                  end
+                  %21:usize = add %15 1
+                  set %15 = %21
+                else_br
+                  ret false
+                end
+              end
+              ret true
+            end
+          end
+        end
+      end
+    end
+  end
+  ret false
+end
+
+// Parse non-negative decimal digits in `src[off..off+tlen]`; returns `-1` if invalid.
+pub fn parse_u64_dec %0:ro<u8> %1:usize %2:usize -> i64
+  %3:usize = len %0
+  %4:bool = gt %2 0
+  if_cond %4
+    %5:bool = le %1 %3
+    if_cond %5
+      %6:usize = sub %3 %1
+      %7:bool = le %2 %6
+      if_cond %7
+        %8:usize = add %1 %2
+        %9:bool = le %8 %3
+        if_cond %9
+          var %10:i64 = 0
+          for_range %11 %1 %8
+            %12:u8 = ld %0 %11
+            %13:bool = ge %12 48
+            %14:bool = le %12 57
+            %15:bool = and %13 %14
+            if_cond %15
+              %16:u8 = sub %12 48
+              %17:i64 = cast i64 %16
+              %18:i64 = mul %10 10
+              %19:i64 = add %18 %17
+              set %10 = %19
+            else_br
+              ret -1
+            end
+          end
+          ret %10
+        end
+      end
+    end
+  end
+  ret -1
+end
+
+// Parse `%<digits>` register token (0..2047); returns `-1` if invalid.
+pub fn parse_reg_tok %0:ro<u8> %1:usize %2:usize -> i64
+  %3:usize = len %0
+  %4:bool = ge %2 2
+  if_cond %4
+    %5:bool = lt %1 %3
+    if_cond %5
+      %6:u8 = ld %0 %1
+      %7:bool = eq %6 37
+      if_cond %7
+        %8:usize = add %1 1
+        %9:usize = sub %2 1
+        %10:i64 = call parse_u64_dec %0 %8 %9
+        %11:bool = ge %10 0
+        %12:bool = lt %10 2048
+        %13:bool = and %11 %12
+        if_cond %13
+          ret %10
+        end
+      end
+    end
+  end
+  ret -1
+end
+
+// Parse scalar/void type tag (`i8`=1..`i64`=4, `u8`=5..`usize`=9, `f32`=10, `f64`=11, `bool`=12, `void`=13; 0=err).
+pub fn parse_scalar_tok %0:ro<u8> %1:usize %2:usize -> u8
+  %3:u64 = call pack_tok_lo %0 %1 %2
+  %4:u64 = call pack_tok_hi %0 %1 %2
+  %5:bool = eq %2 2
+  %6:bool = eq %3 0x3869 // == "i8"
+  %7:bool = and %5 %6
+  if_cond %7
+    ret 1
+  end
+  %8:bool = eq %2 3
+  %9:bool = eq %3 0x363169 // == "i16"
+  %10:bool = and %8 %9
+  if_cond %10
+    ret 2
+  end
+  %11:bool = eq %2 3
+  %12:bool = eq %3 0x323369 // == "i32"
+  %13:bool = and %11 %12
+  if_cond %13
+    ret 3
+  end
+  %14:bool = eq %2 3
+  %15:bool = eq %3 0x343669 // == "i64"
+  %16:bool = and %14 %15
+  if_cond %16
+    ret 4
+  end
+  %17:bool = eq %2 2
+  %18:bool = eq %3 0x3875 // == "u8"
+  %19:bool = and %17 %18
+  if_cond %19
+    ret 5
+  end
+  %20:bool = eq %2 3
+  %21:bool = eq %3 0x363175 // == "u16"
+  %22:bool = and %20 %21
+  if_cond %22
+    ret 6
+  end
+  %23:bool = eq %2 3
+  %24:bool = eq %3 0x323375 // == "u32"
+  %25:bool = and %23 %24
+  if_cond %25
+    ret 7
+  end
+  %26:bool = eq %2 3
+  %27:bool = eq %3 0x343675 // == "u64"
+  %28:bool = and %26 %27
+  if_cond %28
+    ret 8
+  end
+  %29:bool = eq %2 5
+  %30:bool = eq %3 0x657A697375 // == "usize"
+  %31:bool = and %29 %30
+  if_cond %31
+    ret 9
+  end
+  %32:bool = eq %2 3
+  %33:bool = eq %3 0x323366 // == "f32"
+  %34:bool = and %32 %33
+  if_cond %34
+    ret 10
+  end
+  %35:bool = eq %2 3
+  %36:bool = eq %3 0x343666 // == "f64"
+  %37:bool = and %35 %36
+  if_cond %37
+    ret 11
+  end
+  %38:bool = eq %2 4
+  %39:bool = eq %3 0x6C6F6F62 // == "bool"
+  %40:bool = and %38 %39
+  if_cond %40
+    ret 12
+  end
+  %41:bool = eq %2 4
+  %42:bool = eq %3 0x64696F76 // == "void"
+  %43:bool = and %41 %42
+  if_cond %43
+    ret 13
+  end
+  ret 0
+end
+
+// Parse full `!N2` type tag (scalar 1..13, `ro<T>`=16+T, `mut<T>`=32+T, `arena`=48; 0=invalid).
+pub fn parse_type_tok %0:ro<u8> %1:usize %2:usize -> u8
+  %3:usize = len %0
+  %4:u8 = call parse_scalar_tok %0 %1 %2
+  %5:bool = ne %4 0
+  if_cond %5
+    ret %4
+  end
+  %6:u64 = call pack_tok_lo %0 %1 %2
+  %7:u64 = call pack_tok_hi %0 %1 %2
+  %8:bool = eq %2 5
+  %9:bool = eq %6 0x616E657261 // == "arena"
+  %10:bool = and %8 %9
+  if_cond %10
+    ret 48
+  end
+  %11:bool = le %1 %3
+  if_cond %11
+    %12:usize = sub %3 %1
+    %13:bool = le %2 %12
+    if_cond %13
+      %14:bool = ge %2 5
+      if_cond %14
+        %15:usize = add %1 %2
+        %16:usize = sub %15 1
+        %17:bool = lt %16 %3
+        if_cond %17
+          %18:u8 = ld %0 %16
+          %19:bool = eq %18 62
+          if_cond %19
+            %20:u64 = and %6 0xFFFFFF
+            %21:bool = eq %20 0x3C6F72 // prefix "ro<"
+            if_cond %21
+              %22:usize = add %1 3
+              %23:usize = sub %2 4
+              %24:u8 = call parse_scalar_tok %0 %22 %23
+              %25:bool = ge %24 1
+              %26:bool = le %24 12
+              %27:bool = and %25 %26
+              if_cond %27
+                %28:u8 = add %24 16
+                ret %28
+              end
+            end
+            %29:bool = ge %2 6
+            %30:u64 = and %6 0xFFFFFFFF
+            %31:bool = eq %30 0x3C74756D // prefix "mut<"
+            %32:bool = and %29 %31
+            if_cond %32
+              %33:usize = add %1 4
+              %34:usize = sub %2 5
+              %35:u8 = call parse_scalar_tok %0 %33 %34
+              %36:bool = ge %35 1
+              %37:bool = le %35 12
+              %38:bool = and %36 %37
+              if_cond %38
+                %39:u8 = add %35 32
+                ret %39
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  ret 0
+end
+
+// Parse `%<id>:<type>` token; writes `<id>` into `st[11]` and returns type tag (`0` on error).
+pub fn parse_reg_ty_tok %0:ro<u8> %1:usize %2:usize %3:mut<usize> -> u8
+  %4:usize = len %0
+  %5:usize = len %3
+  guard <= 32 %5
+  %6:bool = le %1 %4
+  if_cond %6
+    %7:usize = sub %4 %1
+    %8:bool = le %2 %7
+    if_cond %8
+      %9:usize = add %1 %2
+      %10:bool = le %9 %4
+      if_cond %10
+        var %11:usize = %9
+        for_range %12 %1 %9
+          %13:u8 = ld %0 %12
+          %14:bool = eq %13 58
+          if_cond %14
+            set %11 = %12
+            break_loop
+          end
+        end
+        %15:bool = lt %11 %9
+        if_cond %15
+          %16:usize = sub %11 %1
+          %17:i64 = call parse_reg_tok %0 %1 %16
+          %18:bool = ge %17 0
+          if_cond %18
+            %19:usize = add %11 1
+            %20:usize = sub %9 %19
+            %21:u8 = call parse_type_tok %0 %19 %20
+            %22:bool = ne %21 0
+            if_cond %22
+              %23:usize = cast usize %17
+              st %3 11 %23
+              ret %21
+            end
+          end
+        end
+      end
+    end
+  end
+  ret 0
+end
+
+// Check `[A-Za-z_][A-Za-z0-9_]*` identifier syntax.
+pub fn is_valid_ident %0:ro<u8> %1:usize %2:usize -> bool
+  %3:usize = len %0
+  %4:bool = gt %2 0
+  if_cond %4
+    %5:bool = le %1 %3
+    if_cond %5
+      %6:usize = sub %3 %1
+      %7:bool = le %2 %6
+      if_cond %7
+        %8:usize = add %1 %2
+        %9:bool = le %8 %3
+        if_cond %9
+          for_range %10 %1 %8
+            %11:u8 = ld %0 %10
+            %12:bool = ge %11 97
+            %13:bool = le %11 122
+            %14:bool = and %12 %13
+            %15:bool = ge %11 65
+            %16:bool = le %11 90
+            %17:bool = and %15 %16
+            %18:bool = eq %11 95
+            %19:bool = or %14 %17
+            %20:bool = or %19 %18
+            %21:bool = eq %10 %1
+            if_cond %21
+              %22:bool = not %20
+              if_cond %22
+                ret false
+              end
+            else_br
+              %23:bool = ge %11 48
+              %24:bool = le %11 57
+              %25:bool = and %23 %24
+              %26:bool = or %20 %25
+              %27:bool = not %26
+              if_cond %27
+                ret false
+              end
+            end
+          end
+          ret true
+        end
+      end
+    end
+  end
+  ret false
+end
+
+// Look up function index by name slice; returns `-1` if undefined.
+pub fn find_fn %0:ro<u8> %1:usize %2:usize %3:ro<usize> %4:usize -> i64
+  %5:usize = len %3
+  guard <= 512 %5
+  %6:usize = min %4 256
+  for_range %7 0 %6
+    %8:usize = mul %7 2
+    %9:usize = add %8 1
+    %10:usize = ld %3 %8
+    %11:usize = ld %3 %9
+    %12:bool = call tok_eq_slice %0 %1 %2 %10 %11
+    if_cond %12
+      %13:i64 = cast i64 %7
+      ret %13
+    end
+  end
+  ret -1
+end
+
+// Parse `0x<hex>` literal into `st[12]` (64-bit unsigned); returns true if valid.
+pub fn parse_hex_u64 %0:ro<u8> %1:usize %2:usize %3:mut<usize> -> bool
+  %4:usize = len %0
+  %5:usize = len %3
+  guard <= 32 %5
+  %6:bool = ge %2 3
+  if_cond %6
+    %7:bool = lt %1 %4
+    if_cond %7
+      %8:usize = sub %4 %1
+      %9:bool = le %2 %8
+      if_cond %9
+        %10:u8 = ld %0 %1
+        %11:usize = add %1 1
+        %12:bool = lt %11 %4
+        if_cond %12
+          %13:u8 = ld %0 %11
+          %14:bool = eq %10 48
+          %15:bool = eq %13 120
+          %16:bool = eq %13 88
+          %17:bool = or %15 %16
+          %18:bool = and %14 %17
+          if_cond %18
+            %19:usize = add %1 2
+            %20:usize = add %1 %2
+            %21:bool = le %20 %4
+            if_cond %21
+              var %22:u64 = 0
+              for_range %23 %19 %20
+                %24:u8 = ld %0 %23
+                %25:bool = ge %24 48
+                %26:bool = le %24 57
+                %27:bool = and %25 %26
+                %28:bool = ge %24 97
+                %29:bool = le %24 102
+                %30:bool = and %28 %29
+                %31:bool = ge %24 65
+                %32:bool = le %24 70
+                %33:bool = and %31 %32
+                %34:u64 = shl %22 4
+                if_cond %27
+                  %35:u8 = sub %24 48
+                  %36:u64 = cast u64 %35
+                  %37:u64 = or %34 %36
+                  set %22 = %37
+                else_br
+                  if_cond %30
+                    %38:u8 = sub %24 87
+                    %39:u64 = cast u64 %38
+                    %40:u64 = or %34 %39
+                    set %22 = %40
+                  else_br
+                    if_cond %33
+                      %41:u8 = sub %24 55
+                      %42:u64 = cast u64 %41
+                      %43:u64 = or %34 %42
+                      set %22 = %43
+                    else_br
+                      ret false
+                    end
+                  end
+                end
+              end
+              %44:usize = cast usize %22
+              st %3 12 %44
+              ret true
+            end
+          end
+        end
+      end
+    end
+  end
+  ret false
+end
+
+// Check optional `-` followed by one or more decimal digits.
+pub fn is_dec_int_tok %0:ro<u8> %1:usize %2:usize -> bool
+  %3:usize = len %0
+  %4:bool = gt %2 0
+  if_cond %4
+    %5:bool = lt %1 %3
+    if_cond %5
+      %6:usize = sub %3 %1
+      %7:bool = le %2 %6
+      if_cond %7
+        %8:usize = add %1 %2
+        %9:bool = le %8 %3
+        if_cond %9
+          var %10:usize = %1
+          %11:u8 = ld %0 %1
+          %12:bool = eq %11 45
+          if_cond %12
+            %13:usize = add %1 1
+            set %10 = %13
+          end
+          %14:bool = lt %10 %8
+          if_cond %14
+            for_range %15 %10 %8
+              %16:u8 = ld %0 %15
+              %17:bool = ge %16 48
+              %18:bool = le %16 57
+              %19:bool = and %17 %18
+              %20:bool = not %19
+              if_cond %20
+                ret false
+              end
+            end
+            ret true
+          end
+        end
+      end
+    end
+  end
+  ret false
+end
+
+// Check whether token is a decimal/scientific floating-point literal.
+pub fn is_float_tok %0:ro<u8> %1:usize %2:usize -> bool
+  %3:usize = len %0
+  %4:bool = gt %2 0
+  if_cond %4
+    %5:bool = le %1 %3
+    if_cond %5
+      %6:usize = sub %3 %1
+      %7:bool = le %2 %6
+      if_cond %7
+        %8:usize = add %1 %2
+        %9:bool = le %8 %3
+        if_cond %9
+          var %10:bool = false
+          var %11:bool = false
+          for_range %12 %1 %8
+            %13:u8 = ld %0 %12
+            %14:bool = ge %13 48
+            %15:bool = le %13 57
+            %16:bool = and %14 %15
+            %17:bool = eq %13 46
+            %18:bool = eq %13 101
+            %19:bool = eq %13 69
+            %20:bool = eq %13 45
+            %21:bool = eq %13 43
+            if_cond %16
+              set %11 = true
+            else_br
+              %22:bool = or %17 %18
+              %23:bool = or %22 %19
+              if_cond %23
+                set %10 = true
+              else_br
+                %24:bool = or %20 %21
+                %25:bool = not %24
+                if_cond %25
+                  ret false
+                end
+              end
+            end
+          end
+          %26:bool = and %10 %11
+          ret %26
+        end
+      end
+    end
+  end
+  ret false
+end

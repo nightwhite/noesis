@@ -20,7 +20,7 @@ Evaluated on an Intel Xeon Platinum 8581C host (`x86_64`, AVX-512, Linux `io_uri
 - **`Noesis-Bench` (10-Task Systems Suite)**: **10/10** tasks faster than Safe Rust (**1.87x** geometric mean, **1.34x** median, **310** inner-loop bounds checks statically eliminated), **100.00%** `MaskEngine` BPE acceptance across `28,257` tokens, and **50/50 (100%)** 1-turn self-healing repair across 5 LLM defect profiles.
 - **Multi-Core HTTP/1.1 + JSON + SwissTable KV + `@Q8` Vector Server**: **2.06x** geometric-mean QPS speedup vs. idiomatic Safe Rust (**107,162 QPS** vs. `37,537 QPS` on mixed full-stack workload; **7.41x** lower P99 latency: **126.2 µs** vs. `935.4 µs`; **+0 KiB** post-warmup VmRSS delta across 24,000 sustained requests; **4.19x** smaller `@Q8` vector index footprint).
 - **Production Polyglot Dogfooding (`noesis::bind`)**: Drop-in `#![forbid(unsafe_code)]` Rust integration delivers **6.55x** geomean P50 / **8.21x** geomean P99 speedup (**31.08x** P99 on the end-to-end pipeline, **83.5%** average CPU time saved); zero-copy PEP 3118 Python integration delivers **282.9x** geomean P50 / **138.9x** geomean P99 speedup (**99.59%** average CPU time saved), gated by RFC 8032 Ed25519-signed `noesis lens v2` compliance certificates.
-- **Cryptographic Stage-1/2/3 Self-Hosting Compiler (`selfhost/noesisc.noe`)**: A `5,627`-line (`164,436` B, `48` functions, `0 unsafe`, `0 trusted`, `551` eliminated bounds checks) pure-`!N2` compiler that compiles itself to **bit-exact identical SHA-256 and BLAKE3** LLVM 18 IR (`Stage-1 == Stage-2 == Stage-3`) and native ELF `.o` machine code (`Stage-2 == Stage-3`) in **2.83 ms** (`2,829 µs`, `58.1 MB/s`) — **15.4x** faster front-end compilation than `rustc --emit=llvm-ir -O`.
+- **Cryptographic Stage-1/2/3 Self-Hosting Compiler (`selfhost/noesisc/`)**: A modular `10`-file (`5,817` raw lines across 10 pure-`!N2` modules, `5,555` linked lines / `145,497` B, `48` functions, `0 unsafe`, `0 trusted`, `551` eliminated bounds checks) pure-`!N2` compiler that compiles itself to **bit-exact identical SHA-256 and BLAKE3** LLVM 18 IR (`Stage-1 == Stage-2 == Stage-3`) and native ELF `.o` machine code (`Stage-2 == Stage-3`) in **2.80 ms** (`2,802 µs`, `51.9 MB/s`) — **16.7x** faster front-end compilation than `rustc --emit=llvm-ir -O`.
 
 ---
 
@@ -154,23 +154,23 @@ Rather than requiring full rewrites, `noesis::bind` packages zero-`unsafe` Noesi
 
 Both dogfood kernels pass `verify_sys_module` (`0 unsafe`, `0 trusted`, `32` eliminated bounds checks) and emit RFC 8032 Ed25519-signed `noesis::sys::lens::v2` JSON & zero-CDN HTML compliance certificates (`SHA256:21ea:828a:a178:4a65`) with verified 1-byte tamper rejection.
 
-### 4.4 Stage-1/2/3 Self-Hosting Compiler Proof (`selfhost/noesisc.noe`)
+### 4.4 Stage-1/2/3 Self-Hosting Compiler Proof (`selfhost/noesisc/`)
 
-To prove `!N2` is a genuinely general-purpose systems language capable of building non-trivial compiler infrastructure without `unsafe`, we wrote the self-hosting compiler `selfhost/noesisc.noe` entirely in pure `!N2` and executed the 4-stage cryptographic bootstrap diamond (`examples/selfhost_bootstrap.rs`):
+To prove `!N2` is a genuinely general-purpose systems language capable of building non-trivial, cleanly modularized compiler infrastructure without `unsafe`, we structured the self-hosting compiler across **10 explicit-import pure-`!N2` modules** under `selfhost/noesisc/` (`emit_buf`, `types`, `lexer`, `operands`, `expr_emit`, `arena_emit`, `let_emit`, `stmt_emit`, `driver`, `main` — every file under `1,200` lines, `5,817` total source lines / `171,487` B on disk), linked via Noesis's native `resolve_modules` pass, and executed the 4-stage cryptographic bootstrap diamond (`examples/selfhost_bootstrap.rs`):
 
 | Bootstrap Property | Verified Host Measurement |
 | :--- | :--- |
-| **Compiler Source (`selfhost/noesisc.noe`)** | `164,436` bytes (`5,627` lines, `48` functions) |
-| **Source SHA-256 / BLAKE3** | `af8d999643d800602d97541f14903ebeb29c8cd3d3d011ae2a215ac69d8d311c` / `b3ca21840d879425...` |
+| **Modular Compiler Source (`selfhost/noesisc/`)** | `10` modules (`5,817` raw lines) -> `145,497` bytes linked (`5,555` lines, `48` functions) |
+| **Linked Source SHA-256 / BLAKE3** | `5e4f53004dc6b431cf06ab5f8cc334d63d20ee31d893ae587e2c16b85566d67f` / `de9b0fe6a74a1f0a...` |
 | **Formal Safety & Bounds Discharge** | `0 unsafe`, `0 trusted`, **`551` bounds checks eliminated** (`277` loads + `274` stores, `6` `arena_allocs`) |
-| **Stage-0 (Rust Host) Verify / Compile** | `89.50 ms` verify, `1,509.25 ms` NIR -> LLVM -> `stage1.so` |
-| **Stage-1 -> Stage-2 -> Stage-3 LLVM IR** | `449,856` bytes (`2.987 ms` / `3.056 ms` / `2.599 ms`) |
-| **Stage-1 == Stage-2 == Stage-3 IR SHA-256** | `6642faf3b8183e3168204dfbc78e198e75ab196b1345e4b3c9061d21894816aa` (**BIT-EXACT**) |
-| **Stage-1 == Stage-2 == Stage-3 IR BLAKE3** | `fb37ab22cac4917f9dd5c918a4cc65acaf7217c78eb9d8c6a149f564317f6472` (**BIT-EXACT**) |
-| **Stage-2 == Stage-3 ELF `.o` (`125,960 B`) SHA-256** | `b1fc1137440857f0d33af5f88a1b5943df860ca483dcd4e2d3fb20d117b00a1f` (**BIT-EXACT**) |
-| **Stage-2 == Stage-3 ELF `.o` BLAKE3** | `9c0ccbba9ce7128afd2251efb4506d794cbb98907d1182883d14fbc82139d7ea` (**BIT-EXACT**) |
-| **Warm Stage-2 Self-Compile Latency** | **`2.83 ms`** (`2,829 µs`, **`58.1 MB/s`**) vs. `43.68 ms` `rustc --emit=llvm-ir -O` (**15.4x faster front-end**) |
-| **Stage-2 User Program (`json_delim_scan`)** | `25 µs` IR compile, native execution `got=14, rust_ref=14` (`EXACT MATCH`) |
+| **Stage-0 (Rust Host) Verify / Compile** | `80.61 ms` verify, `1,502.55 ms` NIR -> LLVM -> `stage1.so` |
+| **Stage-1 -> Stage-2 -> Stage-3 LLVM IR** | `466,646` bytes (`2.621 ms` / `3.071 ms` / `3.152 ms`) |
+| **Stage-1 == Stage-2 == Stage-3 IR SHA-256** | `2bec98163d3b4e43de88f45ee8ede6e272866fcbb08b92d083c46d782fa29c4b` (**BIT-EXACT**) |
+| **Stage-1 == Stage-2 == Stage-3 IR BLAKE3** | `dfc4b8934165d2f49267f09465822c5652ce772c2c529ca5870e7a2e7c57db87` (**BIT-EXACT**) |
+| **Stage-2 == Stage-3 ELF `.o` (`126,368 B`) SHA-256** | `836e7005e1b20ccf76ec9286b3beee921b4764934b60db781a0e59c686b9e5c8` (**BIT-EXACT**) |
+| **Stage-2 == Stage-3 ELF `.o` BLAKE3** | `0833f4ac4e900b005fbb2a10178cf7c00c9d54792d10cc23a0984b5b8c4865cb` (**BIT-EXACT**) |
+| **Warm Stage-2 Self-Compile Latency** | **`2.80 ms`** (`2,802 µs`, **`51.9 MB/s`**) vs. `46.73 ms` `rustc --emit=llvm-ir -O` (**16.7x faster front-end**) |
+| **Stage-2 User Program (`json_delim_scan`)** | `38 µs` IR compile, native execution `got=14, rust_ref=14` (`EXACT MATCH`) |
 
 ---
 
@@ -239,7 +239,7 @@ python3 -m http.server -d site 8080
 > - `Noesis-Bench` (10 tasks): **10/10** faster than Safe Rust (**1.87x** geomean, **310** BCs eliminated).
 > - Multi-core HTTP/1.1 + JSON + SwissTable + `@Q8` Vector server: **107k QPS** vs `37.5k` mixed, **7.41x** lower P99 (`126 µs` vs `935 µs`), **+0 KiB** VmRSS delta over 24k reqs.
 > - Drop-in `noesis::bind` dogfooding: **8.21x** P99 in `#![forbid(unsafe_code)]` Rust, **282.9x** P50 in PEP 3118 zero-copy Python.
-> - Self-hosting (`selfhost/noesisc.noe`, 5,627 lines, 0 `unsafe`, 551 BCs proved): bit-exact `Stage-1 == Stage-2 == Stage-3` SHA-256 IR & ELF `.o` identity in **2.83 ms** (`58.1 MB/s`).
+> - Self-hosting (`selfhost/noesisc/`, 10 modules, 5,555 linked lines, 0 `unsafe`, 551 BCs proved): bit-exact `Stage-1 == Stage-2 == Stage-3` SHA-256 IR & ELF `.o` identity in **2.80 ms** (`51.9 MB/s`).
 >
 > Honest caveats are in Section 5 of `docs/LAUNCH_PAPER.md` (notably: flat SSA is much more token-verbose when implementing data structures from scratch vs calling `std`, and the checked-in `Noesis-Bench` run is offline deterministic mode—no fabricated remote LLM scores). All 4 benchmark suites reproduce in one command each. Happy to answer questions!
 
@@ -250,7 +250,7 @@ python3 -m http.server -d site 8080
    - `Noesis-Bench`: 10/10 faster than Safe Rust (**1.87x** geomean, **310** BCs proved)
    - Multi-core `io_uring` HTTP + JSON + SwissTable + `@Q8` server: **107k QPS**, **7.41x** lower P99, **+0 KiB** RSS leak
    - Drop-in `noesis::bind`: **8.21x** Rust P99 / **282.9x** Python P50
-3. **Self-Hosting Proof**: `selfhost/noesisc.noe` (`5,627` lines, `48` fns, `0 unsafe`, `551` bounds checks statically eliminated) compiles itself in **2.83 ms** (`58.1 MB/s`, `15.4x` faster front-end than `rustc`) with bit-exact Stage-1 == Stage-2 == Stage-3 SHA-256 IR and ELF `.o` output.
+3. **Self-Hosting Proof**: `selfhost/noesisc/` (`10` modules, `5,555` linked lines, `48` fns, `0 unsafe`, `551` bounds checks statically eliminated) compiles itself in **2.80 ms** (`51.9 MB/s`, `16.7x` faster front-end than `rustc`) with bit-exact Stage-1 == Stage-2 == Stage-3 SHA-256 IR and ELF `.o` output.
 4. **Built for Coding Agents**: One single binary ships `noesis skills install --agent all` (Claude Code, Cursor, Codex, Antigravity), built-in `noesis mcp` (7 tools), `MaskEngine` constrained decoding, and `--diag json v2` counterexample witnesses for 1-turn self-healing.
 5. **Try & Reproduce**: Install via `curl -fsSL https://raw.githubusercontent.com/nightwhite/noesis/main/scripts/install.sh | sh`, inspect the zero-CDN interactive benchmark site (`site/`), read `docs/LAUNCH_PAPER.md` (including honest limitations!), and run `cargo run --release --example selfhost_bootstrap`.
 
@@ -263,7 +263,7 @@ python3 -m http.server -d site 8080
 > We're releasing the **Noesis v1.0 Launch Kit** (MIT/Apache-2.0, zero third-party Cargo crates). Noesis asks: *what happens if you design a systems language for LLM authors and formal static proof rather than human visual syntax?*
 >
 > Key verified artifacts in the repo:
-> - **Formal Safety**: `2N × 2N` Octagon/Presburger solver discharging 2D affine, power-of-two bitmask, lagging cursor, and Conservation-of-Span bounds at compile time (`0 unsafe`, `0 runtime bounds checks` across all 10 `Noesis-Bench` tasks, `noesis::core`, and `selfhost/noesisc.noe`).
+> - **Formal Safety**: `2N × 2N` Octagon/Presburger solver discharging 2D affine, power-of-two bitmask, lagging cursor, and Conservation-of-Span bounds at compile time (`0 unsafe`, `0 runtime bounds checks` across all 10 `Noesis-Bench` tasks, `noesis::core`, and `selfhost/noesisc/`).
 > - **Drop-In Interop (`noesis::bind`)**: Keep your existing Rust (`#![forbid(unsafe_code)]`) or Python codebase and compile hot kernels into static libraries or PEP 3118 wheels with RFC 8032 Ed25519-signed `lens v2` compliance certificates (**8.21x** P99 in Rust dogfooding; **282.9x** P50 in Python).
-> - **Cryptographic Self-Hosting**: `selfhost/noesisc.noe` passes a 4-stage `Stage-0 -> Stage-1 -> Stage-2 -> Stage-3` bootstrap with bit-exact SHA-256 & BLAKE3 identity on both LLVM 18 IR (`449,856 B`) and ELF `.o` (`125,960 B`), compiling itself in `2.83 ms`.
+> - **Cryptographic Self-Hosting**: `selfhost/noesisc/` (`10` modular pure-`!N2` files) passes a 4-stage `Stage-0 -> Stage-1 -> Stage-2 -> Stage-3` bootstrap with bit-exact SHA-256 & BLAKE3 identity on both LLVM 18 IR (`466,646 B`) and ELF `.o` (`126,368 B`), compiling itself in `2.80 ms`.
 > - **Honest Trade-Offs & Governance**: Full ablations (including flat-SSA token verbosity on from-scratch data structures and offline vs `--live` LLM benchmark disclosure) live in `docs/LAUNCH_PAPER.md`, and our Edition `2026` stability & FCP governance process is in `docs/RFC_PROCESS.md`.

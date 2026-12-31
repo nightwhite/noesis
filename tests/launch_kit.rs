@@ -2,7 +2,7 @@
 //!
 //! Verifies all deliverables with zero external Cargo dependencies:
 //! 1. Interactive zero-CDN `site/` (`index.html`, `styles.css`, `app.js`, `data/benchmarks.json`)
-//! 2. Exact numerical & cryptographic parity against repo benchmark artifacts and `selfhost/noesisc.noe`
+//! 2. Exact numerical & cryptographic parity against repo benchmark artifacts and `selfhost/noesisc/`
 //! 3. POSIX `sh` installer (`scripts/install.sh`) via `sh -n`, live `--dry-run`, and end-to-end SHA-256 tamper test
 //! 4. GitHub Actions release & Pages workflow (`.github/workflows/release.yml`)
 //! 5. Technical Launch Whitepaper (`docs/LAUNCH_PAPER.md`) & RFC Governance (`docs/RFC_PROCESS.md`)
@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use noesis::mcp::{parse_json, tool_definitions, JsonValue};
 use noesis::nir::blake3_256;
 use noesis::sec_std::crypto::sha256;
-use noesis::selfhost::hex32;
+use noesis::selfhost::{hex32, load_noesisc_from_fs, noesisc_source, NOESISC_MODULES};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -353,32 +353,54 @@ fn test_08_site_benchmarks_json_selfhost_matches_actual_noesisc_source() {
         parse_json(&read_repo_file("site/data/benchmarks.json")).expect("valid site json");
     let sh = site_json.get("selfhost").expect("missing selfhost");
 
-    let src_bytes = fs::read(repo_root().join("selfhost/noesisc.noe"))
-        .expect("failed to read selfhost/noesisc.noe");
-    let src_str = std::str::from_utf8(&src_bytes).expect("selfhost/noesisc.noe is utf8");
-    let actual_lines = src_str.lines().count() as u64;
-    let actual_sha256 = hex32(&sha256(&src_bytes));
-    let actual_blake3 = hex32(&blake3_256(&src_bytes));
+    let selfhost_dir = repo_root().join("selfhost/noesisc");
+    assert_eq!(
+        sh.get("source_path").and_then(JsonValue::as_str),
+        Some("selfhost/noesisc/"),
+        "selfhost.source_path must point to modular selfhost/noesisc/"
+    );
+    assert_eq!(
+        sh.get("source_modules").and_then(JsonValue::as_u64),
+        Some(NOESISC_MODULES.len() as u64),
+        "selfhost.source_modules must match NOESISC_MODULES.len()"
+    );
+    assert_eq!(
+        sh.get("source_functions").and_then(JsonValue::as_u64),
+        Some(48),
+        "selfhost.source_functions must be exact 48"
+    );
+
+    let linked_fs = load_noesisc_from_fs(&selfhost_dir)
+        .expect("failed to resolve modular selfhost/noesisc/ from disk");
+    let linked_embedded = noesisc_source();
+    assert_eq!(
+        linked_fs, linked_embedded,
+        "live selfhost/noesisc/ filesystem resolution must match embedded noesisc_source()"
+    );
+
+    let actual_lines = linked_embedded.lines().count() as u64;
+    let actual_sha256 = hex32(&sha256(linked_embedded.as_bytes()));
+    let actual_blake3 = hex32(&blake3_256(linked_embedded.as_bytes()));
 
     assert_eq!(
         sh.get("source_bytes").and_then(JsonValue::as_u64),
-        Some(src_bytes.len() as u64),
-        "selfhost.source_bytes must match actual selfhost/noesisc.noe size"
+        Some(linked_embedded.len() as u64),
+        "selfhost.source_bytes must match linked selfhost/noesisc/ size"
     );
     assert_eq!(
         sh.get("source_lines").and_then(JsonValue::as_u64),
         Some(actual_lines),
-        "selfhost.source_lines must match actual selfhost/noesisc.noe line count"
+        "selfhost.source_lines must match linked selfhost/noesisc/ line count"
     );
     assert_eq!(
         sh.get("source_sha256").and_then(JsonValue::as_str),
         Some(actual_sha256.as_str()),
-        "selfhost.source_sha256 must match live SHA-256 of selfhost/noesisc.noe"
+        "selfhost.source_sha256 must match live SHA-256 of linked selfhost/noesisc/"
     );
     assert_eq!(
         sh.get("source_blake3").and_then(JsonValue::as_str),
         Some(actual_blake3.as_str()),
-        "selfhost.source_blake3 must match live BLAKE3 of selfhost/noesisc.noe"
+        "selfhost.source_blake3 must match live BLAKE3 of linked selfhost/noesisc/"
     );
     assert_eq!(sh.get("unsafe_blocks").and_then(JsonValue::as_u64), Some(0));
     assert_eq!(
@@ -782,11 +804,12 @@ fn test_16_launch_paper_completeness_and_verified_numbers() {
         "8.21x",
         "282.9x",
         "99.59%",
-        "5,627",
+        "selfhost/noesisc/",
+        "5,555",
         "551",
-        "2.83 ms",
-        "6642faf3b8183e3168204dfbc78e198e75ab196b1345e4b3c9061d21894816aa",
-        "b1fc1137440857f0d33af5f88a1b5943df860ca483dcd4e2d3fb20d117b00a1f",
+        "2.80 ms",
+        "2bec98163d3b4e43de88f45ee8ede6e272866fcbb08b92d083c46d782fa29c4b",
+        "836e7005e1b20ccf76ec9286b3beee921b4764934b60db781a0e59c686b9e5c8",
         "offline-deterministic-simulation",
     ] {
         assert!(

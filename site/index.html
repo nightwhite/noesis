@@ -4,164 +4,218 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Noesis (Νόησις) v1.0 — Post-Human General Systems Programming Language</title>
-  <meta name="description" content="Zero-shot native to every LLM. Provably memory- and bounds-safe without unsafe. Faster than idiomatic Rust. Interactive v1.0 documentation, architecture explorer, and live Noesis-Bench leaderboard." />
+  <meta name="description" content="Zero-shot native to every LLM. Provably memory- and bounds-safe without unsafe. Faster than idiomatic Safe Rust. Interactive v1.0 documentation, architecture explorer, and live Noesis-Bench leaderboard." />
+  <script>
+    (function () {
+      try {
+        if (window.localStorage.getItem("noesis_theme") === "dark") {
+          document.documentElement.setAttribute("data-theme", "dark");
+        }
+      } catch (_e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <header class="topbar">
+  <header class="topbar" id="site-header">
     <div class="container topbar-inner">
       <a class="brand" href="#top" aria-label="Noesis Home">
-        <span class="brand-glyph" aria-hidden="true">Ν</span>
-        <span class="brand-title">Noesis</span>
-        <span class="brand-greek">Νόησις</span>
-        <span class="pill pill-accent" data-i18n="brand.pill">v1.0 Launch Kit</span>
+        <span class="brand-mark" aria-hidden="true">Ν</span>
+        <span class="brand-wordmark">Noesis</span>
+        <span class="brand-greek" aria-hidden="true">Νόησις</span>
+        <span class="brand-version" data-i18n="brand.version">v1.0</span>
       </a>
-      <nav class="nav" aria-label="Primary Navigation">
+
+      <nav class="nav-links" aria-label="Primary Navigation">
+        <a href="#usecases" data-i18n="nav.usecases">What It Solves</a>
+        <a href="#benchmarks" data-i18n="nav.benchmarks">Benchmarks</a>
+        <a href="#compare" data-i18n="nav.compare">!N2 vs Rust</a>
+        <a href="#architecture" data-i18n="nav.architecture">Architecture</a>
+        <a href="#agents" data-i18n="nav.agents">AI Agents</a>
+      </nav>
+
+      <div class="header-controls">
+        <button class="control-btn" id="theme-toggle" type="button" aria-label="Switch color theme" aria-pressed="false">
+          <svg class="icon-svg icon-moon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13.5 9.6A5.75 5.75 0 0 1 6.4 2.5a5.75 5.75 0 1 0 7.1 7.1Z"/>
+          </svg>
+          <svg class="icon-svg icon-sun" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="8" cy="8" r="3"/>
+            <path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.05 1.05M11.55 11.55l1.05 1.05M12.6 3.4l-1.05 1.05M4.45 11.55 3.4 12.6"/>
+          </svg>
+          <span class="theme-label" id="theme-toggle-label">Dark</span>
+        </button>
+        <button class="control-btn control-mono" id="lang-toggle" type="button" aria-label="Switch language">中文 / EN</button>
+        <a class="control-btn control-github" href="https://github.com/nightwhite/noesis" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <button class="control-btn mobile-menu-btn" id="mobile-menu-btn" type="button" aria-label="Open navigation menu" aria-expanded="false" aria-controls="mobile-nav-drawer">
+          <svg class="icon-svg icon-menu" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <path d="M2.5 4.25h11M2.5 8h11M2.5 11.75h11"/>
+          </svg>
+          <svg class="icon-svg icon-close" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <nav class="mobile-nav-drawer" id="mobile-nav-drawer" aria-label="Mobile Navigation" hidden>
+      <div class="container mobile-nav-inner">
         <a href="#usecases" data-i18n="nav.usecases">What It Solves</a>
         <a href="#benchmarks" data-i18n="nav.benchmarks">Benchmarks</a>
         <a href="#compare" data-i18n="nav.compare">!N2 vs Rust</a>
         <a href="#architecture" data-i18n="nav.architecture">Architecture</a>
         <a href="#agents" data-i18n="nav.agents">AI Agents</a>
         <a href="#governance" data-i18n="nav.governance">Governance</a>
-        <button class="lang-toggle" id="lang-toggle" type="button" aria-label="Switch language">中文 / EN</button>
-        <a class="nav-cta" href="https://github.com/nightwhite/noesis" target="_blank" rel="noopener noreferrer">GitHub</a>
-      </nav>
-    </div>
+        <a class="mobile-nav-external" href="https://github.com/nightwhite/noesis" target="_blank" rel="noopener noreferrer">
+          <span>GitHub &mdash; nightwhite/noesis</span>
+          <span aria-hidden="true">&nearr;</span>
+        </a>
+      </div>
+    </nav>
   </header>
 
   <main id="top">
     <!-- HERO SECTION -->
     <section class="hero">
-      <div class="container hero-grid">
-        <div class="hero-copy">
-          <div class="eyebrow">
-            <span class="status-dot" aria-hidden="true"></span>
-            <span data-i18n-html="hero.eyebrow">Edition 2026 &middot; 0 External Cargo Deps &middot; 0 Application <code>unsafe</code> &middot; Stage-1==2==3 Self-Hosted</span>
+      <div class="container">
+        <div class="hero-grid">
+          <div class="hero-copy">
+            <p class="hero-eyebrow" data-i18n-html="hero.eyebrow">
+              Edition 2026 &middot; 0 Cargo Deps &middot; 0 Application <code>unsafe</code> &middot; Stage-1==2==3 Self-Hosted
+            </p>
+            <h1 data-i18n-html="hero.title">
+              The Post-Human Systems Language Built for AI Coding Agents
+            </h1>
+            <p class="hero-lead" data-i18n-html="hero.lead">
+              Designed for Transformer attention, not human retinas. Flat bracket-free SSA (<code>!N2</code>),
+              compile-time Octagon/Presburger bounds proofs, Tier-1 sub-millisecond JIT, Direct LLVM 18 IR,
+              and single-binary <code>noesis skills</code> + <code>noesis mcp</code> &mdash; provably memory-safe and
+              faster than idiomatic Safe Rust.
+            </p>
+            <div class="hero-actions">
+              <a class="btn btn-primary" href="#usecases" data-i18n="hero.cta_usecases">30-Second Guide</a>
+              <a class="btn btn-outline" href="#benchmarks" data-i18n="hero.cta_bench">Live Benchmarks</a>
+              <a class="btn btn-outline" href="#agents" data-i18n="hero.cta_agents">Connect Agent (MCP)</a>
+            </div>
           </div>
-          <h1>
-            <span data-i18n="hero.title_prefix">The Post-Human Systems Language Built for</span>
-            <span class="gradient-text" data-i18n="hero.title_accent">AI Coding Agents</span>
-          </h1>
-          <p class="hero-lead" data-i18n-html="hero.lead">
-            Designed for Transformer attention, not human retinas. Flat bracket-free SSA (<code>!N2</code>),
-            compile-time Octagon/Presburger bounds proofs, Tier-1 sub-millisecond JIT, Direct LLVM 18 IR,
-            and single-binary <code>noesis skills</code> + <code>noesis mcp</code> — provably memory-safe and
-            faster than idiomatic Safe Rust.
-          </p>
-          <div class="hero-actions">
-            <a class="btn btn-primary" href="#usecases" data-i18n="hero.cta_usecases">30-Second Plain-English Guide</a>
-            <a class="btn btn-ghost" href="#benchmarks" data-i18n="hero.cta_bench">Explore Live Benchmarks</a>
-            <a class="btn btn-ghost" href="#agents" data-i18n="hero.cta_agents">Connect Coding Agent (MCP)</a>
-          </div>
+
+          <!-- INTERACTIVE INSTALL PANEL -->
+          <aside class="install-panel" aria-label="Install Noesis">
+            <div class="install-panel-head">
+              <span class="meta-label" data-i18n="install.label">Single-Binary Zero-Dep Toolchain</span>
+              <span class="proof-tag" data-i18n="install.badge">SHA-256 Verified</span>
+            </div>
+
+            <div class="install-tabs" role="tablist" aria-label="Installation Methods">
+              <button class="install-tab is-active" role="tab" aria-selected="true" type="button" data-install-tab="curl">curl | sh</button>
+              <button class="install-tab" role="tab" aria-selected="false" type="button" data-install-tab="pinned" data-i18n="install.tab_pinned">v1.0 Pin</button>
+              <button class="install-tab" role="tab" aria-selected="false" type="button" data-install-tab="cargo">cargo</button>
+              <button class="install-tab" role="tab" aria-selected="false" type="button" data-install-tab="verify" data-i18n="install.tab_verify">SHA-256</button>
+            </div>
+
+            <div class="install-panel-body">
+              <div class="code-block code-block-wrap">
+                <div class="code-block-head">
+                  <span class="code-block-title" id="install-cmd-title">POSIX sh</span>
+                  <button class="copy-btn" type="button" data-copy-target="install-command">Copy</button>
+                </div>
+                <pre class="code-block-body"><code id="install-command">curl -fsSL https://raw.githubusercontent.com/nightwhite/noesis/main/scripts/install.sh | sh</code></pre>
+              </div>
+              <p class="install-note" id="install-note">
+                Auto-detects Linux (x86_64/aarch64), macOS (Apple Silicon/Intel), WSL, and Windows Git Bash; verifies SHA256SUMS.txt before placing noesis in ~/.noesis/bin.
+              </p>
+              <div class="install-targets" id="release-targets-strip" aria-label="Tier-1 Prebuilt Targets"></div>
+            </div>
+          </aside>
         </div>
 
-        <!-- INTERACTIVE INSTALL PANEL -->
-        <aside class="install-card" aria-label="Install Noesis">
-          <div class="install-header">
-            <span class="panel-label" data-i18n="install.label">Single-Binary Zero-Dep Toolchain</span>
-            <span class="badge-mono" data-i18n="install.badge">SHA-256 Verified</span>
-          </div>
-          <div class="tab-bar" role="tablist" aria-label="Installation Methods">
-            <button class="tab-btn is-active" role="tab" aria-selected="true" data-install-tab="curl">curl | sh</button>
-            <button class="tab-btn" role="tab" aria-selected="false" data-install-tab="pinned" data-i18n="install.tab_pinned">Pinned v1.0</button>
-            <button class="tab-btn" role="tab" aria-selected="false" data-install-tab="cargo">cargo install</button>
-            <button class="tab-btn" role="tab" aria-selected="false" data-install-tab="verify" data-i18n="install.tab_verify">Verify SHA-256</button>
-          </div>
-          <div class="code-box">
-            <pre><code id="install-command">curl -fsSL https://raw.githubusercontent.com/nightwhite/noesis/main/scripts/install.sh | sh</code></pre>
-            <button class="copy-btn" type="button" data-copy-target="install-command">Copy</button>
-          </div>
-          <p class="install-note" id="install-note">
-            Auto-detects Linux (x86_64/aarch64), macOS (Apple Silicon/Intel), WSL, and Windows Git Bash; verifies SHA256SUMS.txt before placing <code>noesis</code> in <code>~/.noesis/bin</code>.
-          </p>
-          <div class="install-targets" id="release-targets-strip" aria-label="Tier-1 Prebuilt Targets"></div>
-        </aside>
-      </div>
-
-      <!-- HEADLINE METRICS STRIP -->
-      <div class="container">
-        <div class="kpi-strip" id="headline-kpis">
-          <article class="kpi-card">
+        <!-- HEADLINE METRICS LEDGER -->
+        <div class="kpi-ledger" id="headline-kpis" aria-label="Verified Headline Metrics">
+          <article class="kpi-cell">
+            <div class="kpi-index">01</div>
             <div class="kpi-value" id="kpi-bench-speedup">1.87x</div>
             <div class="kpi-label" data-i18n="kpi.bench_label">Noesis-Bench Geomean</div>
-            <div class="kpi-sub" data-i18n="kpi.bench_sub">10/10 tasks faster than Safe Rust &middot; 310 BCs eliminated</div>
+            <div class="kpi-sub" id="kpi-bench-sub" data-i18n="kpi.bench_sub">10/10 tasks faster than Safe Rust &middot; 310 BCs eliminated</div>
           </article>
-          <article class="kpi-card">
+          <article class="kpi-cell">
+            <div class="kpi-index">02</div>
             <div class="kpi-value" id="kpi-server-qps">107,162</div>
             <div class="kpi-label" data-i18n="kpi.server_label">Mixed Server QPS</div>
-            <div class="kpi-sub" data-i18n="kpi.server_sub">7.41x lower P99 (126.2 vs 935.4 &mu;s) &middot; +0 KiB RSS leak</div>
+            <div class="kpi-sub" id="kpi-server-sub" data-i18n="kpi.server_sub">7.41x lower P99 (126.2 vs 935.4 &mu;s) &middot; +0 KiB RSS leak</div>
           </article>
-          <article class="kpi-card">
+          <article class="kpi-cell">
+            <div class="kpi-index">03</div>
             <div class="kpi-value" id="kpi-dogfood-speedup">8.21x / 282.9x</div>
             <div class="kpi-label" data-i18n="kpi.dogfood_label">Hybrid Dogfooding</div>
-            <div class="kpi-sub" data-i18n="kpi.dogfood_sub">Rust+Noesis P99 / Python+Noesis P50 &middot; Ed25519 lens v2</div>
+            <div class="kpi-sub" id="kpi-dogfood-sub" data-i18n="kpi.dogfood_sub">Rust+Noesis P99 / Python+Noesis P50 &middot; Ed25519 lens v2</div>
           </article>
-          <article class="kpi-card">
+          <article class="kpi-cell">
+            <div class="kpi-index">04</div>
             <div class="kpi-value" id="kpi-selfhost-ms">2.83 ms</div>
             <div class="kpi-label" data-i18n="kpi.selfhost_label">Self-Hosting Compiler</div>
-            <div class="kpi-sub" data-i18n="kpi.selfhost_sub">Stage-1==2==3 SHA-256 identity &middot; 551 BCs proved &middot; 15.4x vs rustc</div>
+            <div class="kpi-sub" id="kpi-selfhost-sub" data-i18n="kpi.selfhost_sub">Stage-1==2==3 SHA-256 identity &middot; 551 BCs proved &middot; 15.4x vs rustc</div>
           </article>
         </div>
       </div>
     </section>
 
     <!-- 30-SECOND PLAIN-LANGUAGE REAL-WORLD OVERVIEW -->
-    <section class="section section-alt" id="usecases">
+    <section class="section section-subtle" id="usecases">
       <div class="container">
         <div class="section-head">
           <div>
-            <span class="section-kicker" data-i18n="usecases.kicker">30-Second Plain-English Summary &middot; Zero Compiler Jargon</span>
+            <span class="section-kicker" data-i18n="usecases.kicker">01 &mdash; 30-Second Plain-English Summary</span>
             <h2 data-i18n="usecases.title">What Real-World Systems Does Noesis Accelerate?</h2>
           </div>
-          <span class="muted-note" data-i18n="usecases.hint">Click any card to jump directly to its verified benchmark proof</span>
+          <p class="section-hint" data-i18n="usecases.hint">Select any workload to jump directly to its host-measured proof</p>
         </div>
 
-        <div class="reassure-banner">
-          <div class="reassure-badge" data-i18n="usecases.reassure_tag">Can't read !N2 code?</div>
+        <div class="reassure-callout">
+          <div class="reassure-title" data-i18n="usecases.reassure_tag">Can't read !N2? That's the point.</div>
           <p data-i18n-html="usecases.reassure_body">
-            <strong>That's the whole point.</strong> Humans don't write or read <code>!N2</code> by hand — your AI coding agent (Claude Code, Cursor, Codex, Antigravity) writes and proves it via <code>noesis skills</code> + <code>noesis mcp</code>, while <code>noesis lens --v2 --sign</code> generates a human-readable safety &amp; audit report sealed with Ed25519.
+            Humans never hand-write or audit raw <code>!N2</code> &mdash; your AI coding agent (Claude Code, Cursor, Codex, Antigravity) writes and proves it via <code>noesis skills</code> + <code>noesis mcp</code>, while <code>noesis lens --v2 --sign</code> generates a human-readable safety &amp; audit report sealed with Ed25519.
           </p>
         </div>
 
-        <div class="usecase-grid" id="usecase-grid">
-          <button class="usecase-card" type="button" data-jump-suite="noesis_bench" data-jump-domain="AI / Vector Search">
+        <div class="usecase-ledger" id="usecase-grid">
+          <button class="usecase-cell" type="button" data-jump-suite="noesis_bench" data-jump-domain="AI / Vector Search">
             <div class="usecase-top">
-              <span class="usecase-tag" data-i18n="uc1.tag">AI Infrastructure &amp; RAG</span>
-              <span class="speedup-badge">9.14x vs Rust</span>
+              <span class="meta-label" data-i18n="uc1.tag">AI Infrastructure &amp; RAG</span>
+              <span class="metric-pill">9.14x vs Rust</span>
             </div>
             <h3 data-i18n="uc1.title">Vector Search &amp; Real-Time Scoring</h3>
             <p data-i18n="uc1.desc">Accelerates RAG vector reranking (like Milvus/Qdrant) and real-time trading/ad filtering (9.80x) while shrinking vector index RAM by 4.19x.</p>
-            <span class="usecase-link" data-i18n="uc.link">Inspect verified numbers &rarr;</span>
+            <span class="usecase-action" data-i18n="uc.link">Inspect verified numbers &rarr;</span>
           </button>
 
-          <button class="usecase-card" type="button" data-jump-suite="server_showcase">
+          <button class="usecase-cell" type="button" data-jump-suite="server_showcase">
             <div class="usecase-top">
-              <span class="usecase-tag" data-i18n="uc2.tag">High-Concurrency Backends</span>
-              <span class="speedup-badge">107k QPS &middot; 7.41x P99</span>
+              <span class="meta-label" data-i18n="uc2.tag">High-Concurrency Backends</span>
+              <span class="metric-pill">107k QPS &middot; 7.41x P99</span>
             </div>
             <h3 data-i18n="uc2.title">API Gateways, JSON &amp; In-Memory KV</h3>
             <p data-i18n="uc2.desc">Parses JSON 3.41x faster than Safe Rust, hits 107,162 mixed QPS with 7.41x lower P99 tail latency, and proves +0 KiB RSS leak under sustained load.</p>
-            <span class="usecase-link" data-i18n="uc.link">Inspect verified numbers &rarr;</span>
+            <span class="usecase-action" data-i18n="uc.link">Inspect verified numbers &rarr;</span>
           </button>
 
-          <button class="usecase-card" type="button" data-jump-suite="dogfood">
+          <button class="usecase-cell" type="button" data-jump-suite="dogfood">
             <div class="usecase-top">
-              <span class="usecase-tag" data-i18n="uc3.tag">Zero-Rewrite Drop-In</span>
-              <span class="speedup-badge">282.9x Python &middot; 8.21x Rust</span>
+              <span class="meta-label" data-i18n="uc3.tag">Zero-Rewrite Drop-In</span>
+              <span class="metric-pill">282.9x Py &middot; 8.21x Rust</span>
             </div>
             <h3 data-i18n="uc3.title">Turbocharge Existing Python &amp; Rust Apps</h3>
-            <p data-i18n="uc3.desc">No need to rewrite your stack. Let AI write just the hot kernels in Noesis and ship them as native Python wheels or Safe Rust crates — cutting CPU by up to 99.6%.</p>
-            <span class="usecase-link" data-i18n="uc.link">Inspect verified numbers &rarr;</span>
+            <p data-i18n="uc3.desc">No need to rewrite your stack. Let AI write just the hot kernels in Noesis and ship them as native Python wheels or Safe Rust crates &mdash; cutting CPU by up to 99.6%.</p>
+            <span class="usecase-action" data-i18n="uc.link">Inspect verified numbers &rarr;</span>
           </button>
 
-          <button class="usecase-card" type="button" data-jump-suite="selfhost">
+          <button class="usecase-cell" type="button" data-jump-suite="selfhost">
             <div class="usecase-top">
-              <span class="usecase-tag" data-i18n="uc4.tag">Production-Grade Language</span>
-              <span class="speedup-badge">2.83 ms &middot; 15.4x vs rustc</span>
+              <span class="meta-label" data-i18n="uc4.tag">Production-Grade Language</span>
+              <span class="metric-pill" id="uc4-badge">2.83 ms &middot; 15.4x rustc</span>
             </div>
             <h3 data-i18n="uc4.title">Database Cores &amp; True Self-Hosting</h3>
-            <p data-i18n="uc4.desc">Beats Rust std HashMap, sort, and binary search with 0 unsafe blocks. The compiler compiles itself across 3 stages with bit-exact SHA-256 identity in 2.83 ms.</p>
-            <span class="usecase-link" data-i18n="uc.link">Inspect verified numbers &rarr;</span>
+            <p id="uc4-desc" data-i18n="uc4.desc">Beats Rust std HashMap, sort, and binary search with 0 unsafe blocks. The compiler compiles itself across 3 stages with bit-exact SHA-256 identity in 2.83 ms.</p>
+            <span class="usecase-action" data-i18n="uc.link">Inspect verified numbers &rarr;</span>
           </button>
         </div>
       </div>
@@ -172,30 +226,30 @@
       <div class="container">
         <div class="section-head">
           <div>
-            <span class="section-kicker" data-i18n="bench.kicker">100% Real Host-Measured Telemetry</span>
+            <span class="section-kicker" data-i18n="bench.kicker">02 &mdash; 100% Real Host-Measured Telemetry</span>
             <h2 data-i18n="bench.title">Interactive Multi-Suite Benchmark Explorer</h2>
           </div>
-          <div class="host-pill" id="host-meta-pill">
+          <div class="host-spec" id="host-meta-pill">
             Intel Xeon Platinum 8581C &middot; Linux x86_64 &middot; Clang 18.1.3 vs rustc 1.100.0
           </div>
         </div>
 
         <div class="suite-tabs" role="tablist" aria-label="Benchmark Suites">
-          <button class="suite-tab is-active" role="tab" aria-selected="true" data-suite="noesis_bench">
+          <button class="suite-tab is-active" role="tab" aria-selected="true" type="button" data-suite="noesis_bench">
             <span class="suite-title" data-i18n="suite.bench_title">Noesis-Bench (10 Tasks)</span>
-            <span class="suite-meta" data-i18n="suite.bench_meta">1.87x geomean &middot; 310 BCs proved</span>
+            <span class="suite-meta" id="suite-meta-bench" data-i18n="suite.bench_meta">1.87x geomean &middot; 310 BCs proved</span>
           </button>
-          <button class="suite-tab" role="tab" aria-selected="false" data-suite="server_showcase">
+          <button class="suite-tab" role="tab" aria-selected="false" type="button" data-suite="server_showcase">
             <span class="suite-title" data-i18n="suite.server_title">Multi-Core Server Showcase</span>
-            <span class="suite-meta" data-i18n="suite.server_meta">107k QPS &middot; 7.41x P99 &middot; +0 KiB RSS</span>
+            <span class="suite-meta" id="suite-meta-server" data-i18n="suite.server_meta">107k QPS &middot; 7.41x P99 &middot; +0 KiB RSS</span>
           </button>
-          <button class="suite-tab" role="tab" aria-selected="false" data-suite="dogfood">
+          <button class="suite-tab" role="tab" aria-selected="false" type="button" data-suite="dogfood">
             <span class="suite-title" data-i18n="suite.dogfood_title">Hybrid Rust &amp; Python Dogfood</span>
-            <span class="suite-meta" data-i18n="suite.dogfood_meta">8.21x Rust P99 &middot; 282.9x Python P50</span>
+            <span class="suite-meta" id="suite-meta-dogfood" data-i18n="suite.dogfood_meta">8.21x Rust P99 &middot; 282.9x Python P50</span>
           </button>
-          <button class="suite-tab" role="tab" aria-selected="false" data-suite="selfhost">
+          <button class="suite-tab" role="tab" aria-selected="false" type="button" data-suite="selfhost">
             <span class="suite-title" data-i18n="suite.selfhost_title">Stage-1/2/3 Self-Hosting</span>
-            <span class="suite-meta" data-i18n="suite.selfhost_meta">2.83 ms &middot; SHA-256 fixed point</span>
+            <span class="suite-meta" id="suite-meta-selfhost" data-i18n="suite.selfhost_meta">2.83 ms &middot; SHA-256 fixed point</span>
           </button>
         </div>
 
@@ -206,35 +260,34 @@
     </section>
 
     <!-- INTERACTIVE !N2 VS SAFE RUST VIEWER -->
-    <section class="section section-alt" id="compare">
+    <section class="section section-subtle" id="compare">
       <div class="container">
         <div class="section-head">
           <div>
-            <span class="section-kicker" data-i18n="compare.kicker">Zero Unsafe &middot; Zero Runtime Bounds Checks</span>
+            <span class="section-kicker" data-i18n="compare.kicker">03 &mdash; Zero Unsafe &middot; Zero Runtime Bounds Checks</span>
             <h2 data-i18n-html="compare.title">Side-by-Side <code>!N2</code> vs. Idiomatic Safe Rust</h2>
           </div>
-          <label class="toggle-wrap">
+          <label class="toggle-control">
             <input type="checkbox" id="toggle-proof-highlights" checked />
-            <span class="toggle-track" aria-hidden="true"></span>
             <span class="toggle-label" data-i18n="compare.toggle">Highlight Octagon Proofs &amp; Rust Bottlenecks</span>
           </label>
         </div>
 
         <div class="kernel-selector" id="kernel-selector" role="tablist" aria-label="Systems Kernels"></div>
 
-        <div class="compare-banner" id="compare-banner"></div>
+        <div class="compare-summary" id="compare-banner"></div>
 
         <div class="compare-grid">
           <div class="code-pane">
-            <div class="pane-header pane-noesis">
-              <span data-i18n-html="compare.noesis_pane">Noesis <code>!N2</code> (0 <code>unsafe</code>, 0 runtime bounds checks)</span>
-              <span class="pane-badge" id="noesis-proof-badge">Proved Static</span>
+            <div class="pane-header">
+              <span class="pane-title" data-i18n-html="compare.noesis_pane">Noesis <code>!N2</code> (0 <code>unsafe</code>, 0 runtime bounds checks)</span>
+              <span class="pane-badge pane-badge-proof" id="noesis-proof-badge">Proved Static</span>
             </div>
             <div class="code-lines" id="noesis-code-pane"></div>
           </div>
           <div class="code-pane">
-            <div class="pane-header pane-rust">
-              <span data-i18n-html="compare.rust_pane">Idiomatic Safe Rust (<code>rustc -O3 -C target-cpu=native</code>)</span>
+            <div class="pane-header">
+              <span class="pane-title" data-i18n-html="compare.rust_pane">Idiomatic Safe Rust (<code>rustc -O3 -C target-cpu=native</code>)</span>
               <span class="pane-badge pane-badge-warn" data-i18n="compare.rust_badge">Runtime Checks / AoS</span>
             </div>
             <div class="code-lines" id="rust-code-pane"></div>
@@ -248,80 +301,90 @@
       <div class="container">
         <div class="section-head">
           <div>
-            <span class="section-kicker" data-i18n="arch.kicker">Zero External Cargo Dependencies</span>
+            <span class="section-kicker" data-i18n="arch.kicker">04 &mdash; Zero External Cargo Dependencies</span>
             <h2 data-i18n="arch.title">Interactive Compiler &amp; Verification Pipeline</h2>
           </div>
-          <span class="muted-note" data-i18n="arch.hint">Click any stage to inspect modules, error codes, and CLI commands</span>
+          <p class="section-hint" data-i18n="arch.hint">Select any stage to inspect modules, error codes, and CLI commands</p>
         </div>
 
-        <div class="arch-pipeline" id="arch-pipeline" role="tablist" aria-label="Compiler Stages"></div>
-        <div class="arch-inspector" id="arch-inspector" aria-live="polite"></div>
+        <div class="arch-sheet">
+          <div class="arch-pipeline" id="arch-pipeline" role="tablist" aria-label="Compiler Stages"></div>
+          <div class="arch-inspector" id="arch-inspector" aria-live="polite"></div>
+        </div>
       </div>
     </section>
 
     <!-- INTERACTIVE AI AGENT SETUP GENERATOR -->
-    <section class="section section-alt" id="agents">
+    <section class="section section-subtle" id="agents">
       <div class="container">
         <div class="section-head">
           <div>
-            <span class="section-kicker" data-i18n="agents.kicker">Built-In Single-Binary Distribution</span>
+            <span class="section-kicker" data-i18n="agents.kicker">05 &mdash; Built-In Single-Binary Distribution</span>
             <h2 data-i18n-html="agents.title">1-Command AI Coding Agent Setup (<code>noesis skills</code> + <code>noesis mcp</code>)</h2>
           </div>
-          <span class="badge-mono" data-i18n="agents.badge">MCP 2024-11-05 &middot; 7 Native Tools</span>
+          <span class="mono-tag" data-i18n="agents.badge">MCP 2024-11-05 &middot; 7 Native Tools</span>
         </div>
 
-        <div class="agent-grid">
-          <div class="agent-controls">
-            <div class="control-group">
-              <div class="control-label" data-i18n="agents.step1">1. Select Coding Agent Ecosystem</div>
-              <div class="agent-pills" id="agent-ecosystem-tabs" role="tablist" aria-label="AI Agent Ecosystem"></div>
+        <div class="agent-workbench">
+          <div class="agent-pane agent-pane-controls">
+            <div class="control-block">
+              <div class="meta-label" data-i18n="agents.step1">1. Select Coding Agent Ecosystem</div>
+              <div class="pill-group" id="agent-ecosystem-tabs" role="tablist" aria-label="AI Agent Ecosystem"></div>
             </div>
-            <div class="control-group">
-              <div class="control-label" data-i18n="agents.step2">2. Skill Delivery Mode</div>
-              <div class="seg-control" role="group" aria-label="Skill Delivery Mode">
+
+            <div class="control-block">
+              <div class="meta-label" data-i18n="agents.step2">2. Skill Delivery Mode</div>
+              <div class="seg-group" role="group" aria-label="Skill Delivery Mode">
                 <button class="seg-btn is-active" type="button" data-skill-mode="install" data-i18n="agents.mode_install">Install into Repo</button>
                 <button class="seg-btn" type="button" data-skill-mode="stdout-md" data-i18n="agents.mode_md">Print SKILL.md</button>
                 <button class="seg-btn" type="button" data-skill-mode="stdout-compact" data-i18n="agents.mode_compact">Compact Card (&lt;550 tok)</button>
                 <button class="seg-btn" type="button" data-skill-mode="stdout-json" data-i18n="agents.mode_json">JSON Descriptor</button>
               </div>
             </div>
-            <div class="mcp-tool-list">
-              <div class="control-label" data-i18n-html="agents.tools_label">7 Built-In MCP Tools Exposed by <code>noesis mcp</code></div>
-              <div id="mcp-tools-grid" class="mcp-tools-grid"></div>
+
+            <div class="control-block control-block-last">
+              <div class="meta-label" data-i18n-html="agents.tools_label">7 Built-In MCP Tools Exposed by <code>noesis mcp</code></div>
+              <div id="mcp-tools-grid" class="mcp-tools-list"></div>
             </div>
           </div>
 
-          <div class="agent-output">
-            <div class="output-block">
-              <div class="output-head">
-                <span class="panel-label" data-i18n="agents.stepA">Step A &mdash; Install or Emit Agent Skill</span>
-                <span class="muted-mono" id="agent-skill-path">.claude/skills/noesis/SKILL.md</span>
+          <div class="agent-pane agent-pane-output">
+            <div class="output-step">
+              <div class="output-step-head">
+                <span class="meta-label" data-i18n="agents.stepA">Step A &mdash; Install or Emit Agent Skill</span>
               </div>
-              <div class="code-box">
-                <pre><code id="agent-skill-cmd">noesis skills install --agent claude</code></pre>
-                <button class="copy-btn" type="button" data-copy-target="agent-skill-cmd">Copy</button>
-              </div>
-            </div>
-
-            <div class="output-block">
-              <div class="output-head">
-                <span class="panel-label" data-i18n="agents.stepB">Step B &mdash; Register Built-In MCP Server</span>
-                <span class="muted-mono" id="agent-config-file">.mcp.json</span>
-              </div>
-              <div class="code-box">
-                <pre><code id="agent-mcp-snippet"></code></pre>
-                <button class="copy-btn" type="button" data-copy-target="agent-mcp-snippet">Copy</button>
+              <div class="code-block code-block-wrap">
+                <div class="code-block-head">
+                  <span class="code-block-title" id="agent-skill-path">.claude/skills/noesis/SKILL.md</span>
+                  <button class="copy-btn" type="button" data-copy-target="agent-skill-cmd">Copy</button>
+                </div>
+                <pre class="code-block-body"><code id="agent-skill-cmd">noesis skills install --agent claude</code></pre>
               </div>
             </div>
 
-            <div class="output-block">
-              <div class="output-head">
-                <span class="panel-label" data-i18n="agents.stepC">Step C &mdash; Closed-Loop Self-Healing Check</span>
-                <span class="muted-mono" data-i18n="agents.stepC_sub">1-turn witness + JSON patch</span>
+            <div class="output-step">
+              <div class="output-step-head">
+                <span class="meta-label" data-i18n="agents.stepB">Step B &mdash; Register Built-In MCP Server</span>
               </div>
-              <div class="code-box">
-                <pre><code id="agent-loop-cmd">noesis check kernel.noe --diag json &amp;&amp; noesis run --jit kernel.noe --fn main</code></pre>
-                <button class="copy-btn" type="button" data-copy-target="agent-loop-cmd">Copy</button>
+              <div class="code-block">
+                <div class="code-block-head">
+                  <span class="code-block-title" id="agent-config-file">.mcp.json</span>
+                  <button class="copy-btn" type="button" data-copy-target="agent-mcp-snippet">Copy</button>
+                </div>
+                <pre class="code-block-body"><code id="agent-mcp-snippet"></code></pre>
+              </div>
+            </div>
+
+            <div class="output-step">
+              <div class="output-step-head">
+                <span class="meta-label" data-i18n="agents.stepC">Step C &mdash; Closed-Loop Self-Healing Check</span>
+              </div>
+              <div class="code-block code-block-wrap">
+                <div class="code-block-head">
+                  <span class="code-block-title" data-i18n="agents.stepC_sub">1-turn witness + JSON patch</span>
+                  <button class="copy-btn" type="button" data-copy-target="agent-loop-cmd">Copy</button>
+                </div>
+                <pre class="code-block-body"><code id="agent-loop-cmd">noesis check kernel.noe --diag json &amp;&amp; noesis run --jit kernel.noe --fn main</code></pre>
               </div>
             </div>
           </div>
@@ -334,40 +397,56 @@
       <div class="container">
         <div class="section-head">
           <div>
-            <span class="section-kicker" data-i18n="gov.kicker">Open-Source Stewardship &amp; Reproducibility</span>
+            <span class="section-kicker" data-i18n="gov.kicker">06 &mdash; Open-Source Stewardship &amp; Reproducibility</span>
             <h2 data-i18n="gov.title">v1.0 Documentation, RFC Governance &amp; Artifact Suite</h2>
           </div>
         </div>
 
-        <div class="doc-cards">
-          <article class="doc-card">
+        <div class="doc-ledger">
+          <article class="doc-cell">
+            <span class="kpi-index">DOC 01</span>
             <h3 data-i18n="gov.paper_title">Technical Launch Whitepaper</h3>
             <p data-i18n="gov.paper_desc">
               Full systems paper covering the post-human design thesis, Octagon/Presburger solver,
               unified NIR, E-Graph superoptimizer, empirical benchmarks, honest ablations, and reproducibility scripts.
             </p>
-            <div class="doc-meta"><code>docs/LAUNCH_PAPER.md</code></div>
+            <div class="doc-foot">
+              <a class="doc-link" href="https://github.com/nightwhite/noesis/blob/main/docs/LAUNCH_PAPER.md" target="_blank" rel="noopener noreferrer">
+                <code>docs/LAUNCH_PAPER.md</code> <span aria-hidden="true">&nearr;</span>
+              </a>
+            </div>
           </article>
-          <article class="doc-card">
+
+          <article class="doc-cell">
+            <span class="kpi-index">DOC 02</span>
             <h3 data-i18n="gov.rfc_title">RFC Governance &amp; Edition 2026</h3>
             <p data-i18n-html="gov.rfc_desc">
               Team charters, 6-stage RFC lifecycle, 10-day Final Comment Period (FCP),
               SemVer <code>1.x</code> / <code>.noeb</code> v2 ABI freeze commitment, security disclosure SLA, and <code>RFC-0000</code> template.
             </p>
-            <div class="doc-meta"><code>docs/RFC_PROCESS.md</code></div>
+            <div class="doc-foot">
+              <a class="doc-link" href="https://github.com/nightwhite/noesis/blob/main/docs/RFC_PROCESS.md" target="_blank" rel="noopener noreferrer">
+                <code>docs/RFC_PROCESS.md</code> <span aria-hidden="true">&nearr;</span>
+              </a>
+            </div>
           </article>
-          <article class="doc-card">
+
+          <article class="doc-cell doc-cell-repro">
+            <span class="kpi-index">DOC 03</span>
             <h3 data-i18n="gov.repro_title">Reproduce Every Number Locally</h3>
             <p data-i18n-html="gov.repro_desc">
               Zero fabricated telemetry. Every chart on this page mirrors verified host runs checked directly into
               <code>bench/leaderboard/</code> and <code>examples/selfhost_bootstrap.rs</code>.
             </p>
-            <div class="code-box code-box-compact">
-              <pre><code id="repro-cmd">RUSTFLAGS="-C target-cpu=native" cargo run --release --example noesis_bench
+            <div class="code-block">
+              <div class="code-block-head">
+                <span class="code-block-title">shell</span>
+                <button class="copy-btn" type="button" data-copy-target="repro-cmd">Copy</button>
+              </div>
+              <pre class="code-block-body"><code id="repro-cmd">RUSTFLAGS="-C target-cpu=native" cargo run --release --example noesis_bench
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example server_showcase
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example dogfood_bench
 RUSTFLAGS="-C target-cpu=native" cargo run --release --example selfhost_bootstrap</code></pre>
-              <button class="copy-btn" type="button" data-copy-target="repro-cmd">Copy</button>
             </div>
           </article>
         </div>
@@ -377,7 +456,7 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release --example selfhost_bootstra
 
   <footer class="footer">
     <div class="container footer-inner">
-      <div data-i18n-html="footer.copy">
+      <div class="footer-copy" data-i18n-html="footer.copy">
         <strong>Noesis (Νόησις)</strong> &mdash; Dual-licensed MIT / Apache-2.0 &middot; Zero external Cargo dependencies &middot; Zero external site CDNs.
       </div>
       <div class="footer-links">

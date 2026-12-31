@@ -1,0 +1,256 @@
+!N2
+
+// =============================================================================
+// `selfhost/noesisc/types.noe` — Layer 2: Scalar Type Layout & LLVM IR Type/ABI
+// =============================================================================
+// Pure `!N2` (0 `unsafe`, 0 `trusted`, 100% statically proven bounds).
+// Scalar alignment/bit-width tables, LLVM 18 SSA/memory type emitters, System V
+// C-ABI extension attributes, zero constants, default returns, and module framing.
+// =============================================================================
+
+use emit_buf emit_byte
+use emit_buf emit_pack
+
+// Byte size / natural alignment for scalar type tag.
+pub fn scalar_align %0:u8 -> usize
+  %1:bool = eq %0 1
+  %2:bool = eq %0 5
+  %3:bool = eq %0 12
+  %4:bool = or %1 %2
+  %5:bool = or %4 %3
+  if_cond %5
+    ret 1
+  end
+  %6:bool = eq %0 2
+  %7:bool = eq %0 6
+  %8:bool = or %6 %7
+  if_cond %8
+    ret 2
+  end
+  %9:bool = eq %0 3
+  %10:bool = eq %0 7
+  %11:bool = eq %0 10
+  %12:bool = or %9 %10
+  %13:bool = or %12 %11
+  if_cond %13
+    ret 4
+  end
+  ret 8
+end
+
+// Bit width for scalar type tag.
+pub fn scalar_bits %0:u8 -> usize
+  %1:bool = eq %0 12
+  if_cond %1
+    ret 1
+  end
+  %2:usize = call scalar_align %0
+  %3:usize = shl %2 3
+  ret %3
+end
+
+// Emit LLVM 18 SSA type name for scalar/void type tag.
+pub fn emit_llvm_ty %0:mut<u8> %1:mut<usize> %2:u8 -> void
+  %3:bool = eq %2 1
+  %4:bool = eq %2 5
+  %5:bool = or %3 %4
+  if_cond %5
+    call emit_pack %0 %1 0x3869 2 // "i8"
+    ret
+  end
+  %6:bool = eq %2 2
+  %7:bool = eq %2 6
+  %8:bool = or %6 %7
+  if_cond %8
+    call emit_pack %0 %1 0x363169 3 // "i16"
+    ret
+  end
+  %9:bool = eq %2 3
+  %10:bool = eq %2 7
+  %11:bool = or %9 %10
+  if_cond %11
+    call emit_pack %0 %1 0x323369 3 // "i32"
+    ret
+  end
+  %12:bool = eq %2 10
+  if_cond %12
+    call emit_pack %0 %1 0x74616F6C66 5 // "float"
+    ret
+  end
+  %13:bool = eq %2 11
+  if_cond %13
+    call emit_pack %0 %1 0x656C62756F64 6 // "double"
+    ret
+  end
+  %14:bool = eq %2 12
+  if_cond %14
+    call emit_pack %0 %1 0x3169 2 // "i1"
+    ret
+  end
+  %15:bool = eq %2 13
+  if_cond %15
+    call emit_pack %0 %1 0x64696F76 4 // "void"
+    ret
+  end
+  call emit_pack %0 %1 0x343669 3 // "i64"
+  ret
+end
+
+// Emit LLVM 18 in-memory type name (bool -> i8).
+pub fn emit_mem_ty %0:mut<u8> %1:mut<usize> %2:u8 -> void
+  %3:bool = eq %2 12
+  if_cond %3
+    call emit_pack %0 %1 0x3869 2 // "i8"
+  else_br
+    call emit_llvm_ty %0 %1 %2
+  end
+  ret
+end
+
+// Emit System V C-ABI `zeroext ` / `signext ` attribute when required.
+pub fn emit_ext_attr %0:mut<u8> %1:mut<usize> %2:u8 -> void
+  %3:bool = eq %2 5
+  %4:bool = eq %2 6
+  %5:bool = eq %2 12
+  %6:bool = or %3 %4
+  %7:bool = or %6 %5
+  if_cond %7
+    call emit_pack %0 %1 0x207478656F72657A 8 // "zeroext "
+    ret
+  end
+  %8:bool = eq %2 1
+  %9:bool = eq %2 2
+  %10:bool = or %8 %9
+  if_cond %10
+    call emit_pack %0 %1 0x207478656E676973 8 // "signext "
+  end
+  ret
+end
+
+// Emit canonical zero constant for scalar type tag.
+pub fn emit_zero_const %0:mut<u8> %1:mut<usize> %2:u8 -> void
+  %3:bool = eq %2 10
+  %4:bool = eq %2 11
+  %5:bool = or %3 %4
+  if_cond %5
+    call emit_pack %0 %1 0x302E30 3 // "0.0"
+    ret
+  end
+  %6:bool = eq %2 12
+  if_cond %6
+    call emit_pack %0 %1 0x65736C6166 5 // "false"
+    ret
+  end
+  call emit_byte %0 %1 48 // "0"
+  ret
+end
+
+// Emit default zero/void return instruction for guard/OOM/fallthrough exits.
+pub fn emit_default_ret %0:mut<u8> %1:mut<usize> %2:u8 -> void
+  %3:bool = eq %2 13
+  if_cond %3
+    call emit_pack %0 %1 0x6F76207465722020 8 // "  ret vo"
+    call emit_pack %0 %1 0xA6469 3 // "id\n"
+  else_br
+    call emit_pack %0 %1 0x207465722020 6 // "  ret "
+    call emit_llvm_ty %0 %1 %2
+    call emit_byte %0 %1 32 // " "
+    call emit_zero_const %0 %1 %2
+    call emit_byte %0 %1 10 // "\n"
+  end
+  ret
+end
+
+// Emit LLVM 18 module header, x86_64-pc-linux-gnu datalayout/triple, and intrinsic declarations.
+pub fn emit_header %0:mut<u8> %1:mut<usize> -> void
+  call emit_pack %0 %1 0x472D4F545541203B 8 // "; AUTO-G"
+  call emit_pack %0 %1 0x4445544152454E45 8 // "ENERATED"
+  call emit_pack %0 %1 0x53454F4E20594220 8 // " BY NOES"
+  call emit_pack %0 %1 0x4C45532820435349 8 // "ISC (SEL"
+  call emit_pack %0 %1 0x444554534F482D46 8 // "F-HOSTED"
+  call emit_pack %0 %1 0x203E2D20324E2120 8 // " !N2 -> "
+  call emit_pack %0 %1 0x203831204D564C4C 8 // "LLVM 18 "
+  call emit_pack %0 %1 0x49504D4F43205249 8 // "IR COMPI"
+  call emit_pack %0 %1 0x7261740A2952454C 8 // "LER)\ntar"
+  call emit_pack %0 %1 0x6174616420746567 8 // "get data"
+  call emit_pack %0 %1 0x3D2074756F79616C 8 // "layout ="
+  call emit_pack %0 %1 0x2D653A6D2D652220 8 // " "e-m:e-"
+  call emit_pack %0 %1 0x3A32333A30373270 8 // "p270:32:"
+  call emit_pack %0 %1 0x3A313732702D3233 8 // "32-p271:"
+  call emit_pack %0 %1 0x32702D32333A3233 8 // "32:32-p2"
+  call emit_pack %0 %1 0x34363A34363A3237 8 // "72:64:64"
+  call emit_pack %0 %1 0x2D34363A3436692D 8 // "-i64:64-"
+  call emit_pack %0 %1 0x3832313A38323169 8 // "i128:128"
+  call emit_pack %0 %1 0x3832313A3038662D 8 // "-f80:128"
+  call emit_pack %0 %1 0x333A36313A386E2D 8 // "-n8:16:3"
+  call emit_pack %0 %1 0x3231532D34363A32 8 // "2:64-S12"
+  call emit_pack %0 %1 0x65677261740A2238 8 // "8"\ntarge"
+  call emit_pack %0 %1 0x656C706972742074 8 // "t triple"
+  call emit_pack %0 %1 0x5F36387822203D20 8 // " = "x86_"
+  call emit_pack %0 %1 0x696C2D63702D3436 8 // "64-pc-li"
+  call emit_pack %0 %1 0x22756E672D78756E 8 // "nux-gnu""
+  call emit_pack %0 %1 0x72616C6365640A0A 8 // "\n\ndeclar"
+  call emit_pack %0 %1 0x2C343669207B2065 8 // "e { i64,"
+  call emit_pack %0 %1 0x6C40207D20316920 8 // " i1 } @l"
+  call emit_pack %0 %1 0x646461752E6D766C 8 // "lvm.uadd"
+  call emit_pack %0 %1 0x766F2E687469772E 8 // ".with.ov"
+  call emit_pack %0 %1 0x692E776F6C667265 8 // "erflow.i"
+  call emit_pack %0 %1 0x202C343669283436 8 // "64(i64, "
+  call emit_pack %0 %1 0x6365640A29343669 8 // "i64)\ndec"
+  call emit_pack %0 %1 0x69207B206572616C 8 // "lare { i"
+  call emit_pack %0 %1 0x7D203169202C3436 8 // "64, i1 }"
+  call emit_pack %0 %1 0x752E6D766C6C4020 8 // " @llvm.u"
+  call emit_pack %0 %1 0x687469772E6C756D 8 // "mul.with"
+  call emit_pack %0 %1 0x6F6C667265766F2E 8 // ".overflo"
+  call emit_pack %0 %1 0x3669283436692E77 8 // "w.i64(i6"
+  call emit_pack %0 %1 0xA29343669202C34 8 // "4, i64)\n"
+  call emit_pack %0 %1 0x206572616C636564 8 // "declare "
+  call emit_pack %0 %1 0x6C6C402064696F76 8 // "void @ll"
+  call emit_pack %0 %1 0x6D757373612E6D76 8 // "vm.assum"
+  call emit_pack %0 %1 0x756F6E2031692865 8 // "e(i1 nou"
+  call emit_pack %0 %1 0x65640A296665646E 8 // "ndef)\nde"
+  call emit_pack %0 %1 0x3669206572616C63 8 // "clare i6"
+  call emit_pack %0 %1 0x2E6D766C6C402034 8 // "4 @llvm."
+  call emit_pack %0 %1 0x36692E706F707463 8 // "ctpop.i6"
+  call emit_pack %0 %1 0x640A293436692834 8 // "4(i64)\nd"
+  call emit_pack %0 %1 0x69206572616C6365 8 // "eclare i"
+  call emit_pack %0 %1 0x6D766C6C40203233 8 // "32 @llvm"
+  call emit_pack %0 %1 0x692E706F7074632E 8 // ".ctpop.i"
+  call emit_pack %0 %1 0xA29323369283233 8 // "32(i32)\n"
+  call emit_pack %0 %1 0x206572616C636564 8 // "declare "
+  call emit_pack %0 %1 0x6C402074616F6C66 8 // "float @l"
+  call emit_pack %0 %1 0x2E616D662E6D766C 8 // "lvm.fma."
+  call emit_pack %0 %1 0x616F6C6628323366 8 // "f32(floa"
+  call emit_pack %0 %1 0x74616F6C66202C74 8 // "t, float"
+  call emit_pack %0 %1 0x2974616F6C66202C 8 // ", float)"
+  call emit_pack %0 %1 0x6572616C6365640A 8 // "\ndeclare"
+  call emit_pack %0 %1 0x20656C62756F6420 8 // " double "
+  call emit_pack %0 %1 0x6D662E6D766C6C40 8 // "@llvm.fm"
+  call emit_pack %0 %1 0x6F64283436662E61 8 // "a.f64(do"
+  call emit_pack %0 %1 0x6F64202C656C6275 8 // "uble, do"
+  call emit_pack %0 %1 0x6F64202C656C6275 8 // "uble, do"
+  call emit_pack %0 %1 0x65640A29656C6275 8 // "uble)\nde"
+  call emit_pack %0 %1 0x6C66206572616C63 8 // "clare fl"
+  call emit_pack %0 %1 0x766C6C402074616F 8 // "oat @llv"
+  call emit_pack %0 %1 0x662E736261662E6D 8 // "m.fabs.f"
+  call emit_pack %0 %1 0x74616F6C66283233 8 // "32(float"
+  call emit_pack %0 %1 0x72616C6365640A29 8 // ")\ndeclar"
+  call emit_pack %0 %1 0x656C62756F642065 8 // "e double"
+  call emit_pack %0 %1 0x662E6D766C6C4020 8 // " @llvm.f"
+  call emit_pack %0 %1 0x283436662E736261 8 // "abs.f64("
+  call emit_pack %0 %1 0xA29656C62756F64 8 // "double)\n"
+  call emit_byte %0 %1 10 // "\n"
+  ret
+end
+
+// Emit LLVM 18 attribute group `#0`.
+pub fn emit_footer %0:mut<u8> %1:mut<usize> -> void
+  call emit_pack %0 %1 0x7475626972747461 8 // "attribut"
+  call emit_pack %0 %1 0x203D203023207365 8 // "es #0 = "
+  call emit_pack %0 %1 0x69776E756F6E207B 8 // "{ nounwi"
+  call emit_pack %0 %1 0x742D6F6E2220646E 8 // "nd "no-t"
+  call emit_pack %0 %1 0x2D676E6970706172 8 // "rapping-"
+  call emit_pack %0 %1 0x74223D226874616D 8 // "math"="t"
+  call emit_pack %0 %1 0xA7D2022657572 7 // "rue" }\n"
+  ret
+end

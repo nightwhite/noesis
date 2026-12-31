@@ -1,0 +1,75 @@
+!N2
+
+// =============================================================================
+// `noesisc::main` — Self-Hosting `!N2` -> LLVM 18 IR Compiler Root Entrypoint
+// =============================================================================
+// Root module of modular `noesisc` (pure `!N2`, 0 `unsafe`, 0 `trusted`).
+// Because `main` is the root module, `noesisc_compile` remains unmangled and
+// exports the exact C-ABI symbol `noesis_noesisc_compile`.
+// =============================================================================
+
+use types emit_header
+use types emit_footer
+use lexer next_line_tokens
+use driver scan_all_fn_sigs
+use driver compile_function
+
+// Self-Hosting Noesis `!N2` -> LLVM 18 IR Compiler Entrypoint.
+// Inputs:  %0 = UTF-8 `!N2` source bytes, %1 = output `.ll` buffer, %2 = linear scratch arena (>= 32 KB).
+// Returns: >= 0 exact byte length of emitted LLVM 18 IR, or negative error code:
+//          -1 missing `!N2` header, -2 syntax/lex error, -3 register/type error, -4 output overflow, -5 unclosed block.
+pub fn noesisc_compile %0:ro<u8> %1:mut<u8> %2:arena -> i64
+  arena_alloc %3:mut<usize> %2 32 // compiler state & call arg slots
+  arena_alloc %4:mut<usize> %2 64 // line token offsets [0..32] & lengths [32..64]
+  arena_alloc %5:mut<usize> %2 512 // function name (off, len) table (256 fns)
+  arena_alloc %6:mut<u8> %2 8192 // function signature table (256 x 32B)
+  arena_alloc %7:mut<u8> %2 8192 // per-function register table (2048 x 4B)
+  arena_alloc %8:mut<usize> %2 512 // structured control-flow block stack (64 x 8)
+  for_range %9 0 32
+    st %3 %9 0
+  end
+  call scan_all_fn_sigs %0 %3 %4 %5 %6
+  %10:usize = ld %3 6
+  %11:bool = ne %10 0
+  if_cond %11
+    %12:i64 = cast i64 %10
+    %13:i64 = neg %12
+    ret %13
+  end
+  call emit_header %1 %3
+  st %3 9 0
+  %14:usize = call next_line_tokens %0 %3 %4
+  var %15:usize = 0
+  while_lt %15 1
+    %16:usize = call next_line_tokens %0 %3 %4
+    %17:usize = ld %3 6
+    %18:bool = ne %17 0
+    if_cond %18
+      %19:i64 = cast i64 %17
+      %20:i64 = neg %19
+      ret %20
+    end
+    %21:bool = eq %16 0
+    if_cond %21
+      set %15 = 1
+      break_loop
+    end
+    call compile_function %0 %1 %3 %4 %5 %6 %7 %8
+    %22:usize = ld %3 6
+    %23:bool = ne %22 0
+    if_cond %23
+      %24:i64 = cast i64 %22
+      %25:i64 = neg %24
+      ret %25
+    end
+  end
+  call emit_footer %1 %3
+  %26:usize = ld %3 1
+  %27:bool = ne %26 0
+  if_cond %27
+    ret -4
+  end
+  %28:usize = ld %3 0
+  %29:i64 = cast i64 %28
+  ret %29
+end

@@ -1,0 +1,489 @@
+!N2
+
+// =============================================================================
+// `noesisc::arena_emit` — Linear Arena Bump-Allocation LLVM 18 IR Emitter
+// =============================================================================
+// Emits overflow-checked, scalar-aligned linear bump allocations from `arena`
+// parameters (zero heap mallocs, 100% statically proven bounds).
+// =============================================================================
+
+use emit_buf emit_byte
+use emit_buf emit_pack
+use emit_buf emit_u64
+use emit_buf emit_val
+use emit_buf fresh_tmp
+use emit_buf fresh_lbl
+use types scalar_align
+use types emit_default_ret
+use lexer pack_tok_lo
+use lexer pack_tok_hi
+use lexer parse_reg_tok
+use lexer parse_reg_ty_tok
+use operands load_operand
+
+// Emit overflow-checked aligned linear bump allocation from an `arena` parameter.
+pub fn emit_arena_alloc_stmt %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:ro<usize> %4:mut<u8> -> void
+  %5:usize = len %2
+  %6:usize = len %3
+  %7:usize = len %4
+  guard <= 32 %5
+  guard <= 64 %6
+  guard <= 8192 %7
+  %8:usize = ld %2 10
+  %9:usize = ld %2 7
+  %10:u8 = cast u8 %9
+  var %11:u64 = 64
+  var %12:usize = 1
+  %13:bool = eq %8 4
+  %14:bool = eq %8 5
+  %15:bool = or %13 %14
+  %16:bool = not %15
+  if_cond %16
+    st %2 6 2
+    ret
+  end
+  if_cond %14
+    %17:usize = ld %3 1
+    %18:usize = ld %3 33
+    %19:u64 = call pack_tok_lo %0 %17 %18
+    %20:u64 = call pack_tok_hi %0 %17 %18
+    %21:bool = eq %18 9
+    %22:bool = eq %19 0x3631286E67696C61 // == "align(16)"
+    %23:bool = and %21 %22
+    %24:bool = eq %20 0x29
+    %25:bool = and %23 %24
+    %26:bool = eq %18 9
+    %27:bool = eq %19 0x3233286E67696C61 // == "align(32)"
+    %28:bool = and %26 %27
+    %29:bool = eq %20 0x29
+    %30:bool = and %28 %29
+    %31:bool = eq %18 9
+    %32:bool = eq %19 0x3436286E67696C61 // == "align(64)"
+    %33:bool = and %31 %32
+    %34:bool = eq %20 0x29
+    %35:bool = and %33 %34
+    if_cond %25
+      set %11 = 16
+    else_br
+      if_cond %30
+        set %11 = 32
+      else_br
+        if_cond %35
+          set %11 = 64
+        else_br
+          st %2 6 2
+          ret
+        end
+      end
+    end
+    set %12 = 2
+  end
+  %36:usize = add %12 1
+  %37:usize = add %12 2
+  %38:bool = lt %37 32
+  %39:bool = not %38
+  if_cond %39
+    st %2 6 2
+    ret
+  end
+  %40:usize = add %12 32
+  %41:usize = add %36 32
+  %42:usize = add %37 32
+  %43:usize = ld %3 %12
+  %44:usize = ld %3 %40
+  %45:usize = ld %3 %36
+  %46:usize = ld %3 %41
+  %47:usize = ld %3 %37
+  %48:usize = ld %3 %42
+  %49:u8 = call parse_reg_ty_tok %0 %43 %44 %2
+  %50:bool = ge %49 33
+  %51:bool = le %49 44
+  %52:bool = and %50 %51
+  %53:bool = not %52
+  if_cond %53
+    st %2 6 3
+    ret
+  end
+  %54:usize = ld %2 11
+  %55:u8 = sub %49 32
+  %56:usize = call scalar_align %55
+  %57:u64 = cast u64 %56
+  %58:i64 = call parse_reg_tok %0 %45 %46
+  %59:bool = lt %58 0
+  if_cond %59
+    st %2 6 3
+    ret
+  end
+  %60:usize = cast usize %58
+  %61:bool = ge %60 2048
+  if_cond %61
+    st %2 6 3
+    ret
+  end
+  %62:bool = ge %54 2048
+  if_cond %62
+    st %2 6 3
+    ret
+  end
+  %63:usize = mul %60 4
+  %64:usize = add %63 2
+  %65:u8 = ld %4 %63
+  %66:u8 = ld %4 %64
+  %67:bool = eq %65 7
+  %68:bool = ne %66 0
+  %69:bool = and %67 %68
+  %70:bool = not %69
+  if_cond %70
+    st %2 6 3
+    ret
+  end
+  %71:usize = mul %54 4
+  %72:usize = add %71 2
+  %73:u8 = ld %4 %72
+  %74:bool = ne %73 0
+  if_cond %74
+    st %2 6 3
+    ret
+  end
+  %75:usize = call load_operand %0 %1 %2 %47 %48 9 %4
+  %76:bool = eq %75 0
+  if_cond %76
+    ret
+  end
+  %77:u64 = sub %11 1
+  %78:u64 = cast u64 %60
+  %79:u64 = cast u64 %54
+  %80:usize = call fresh_lbl %2
+  %81:usize = call fresh_lbl %2
+  %82:u64 = cast u64 %80
+  %83:u64 = cast u64 %81
+  %84:usize = call fresh_tmp %2
+  %85:usize = call fresh_tmp %2
+  %86:usize = call fresh_tmp %2
+  %87:usize = call fresh_tmp %2
+  %88:usize = call fresh_tmp %2
+  %89:usize = call fresh_tmp %2
+  %90:usize = call fresh_tmp %2
+  %91:usize = call fresh_tmp %2
+  %92:usize = call fresh_tmp %2
+  %93:usize = call fresh_tmp %2
+  %94:usize = call fresh_tmp %2
+  %95:usize = call fresh_tmp %2
+  %96:usize = call fresh_tmp %2
+  %97:usize = call fresh_tmp %2
+  %98:usize = call fresh_tmp %2
+  %99:usize = call fresh_tmp %2
+  %100:usize = call fresh_tmp %2
+  %101:usize = call fresh_tmp %2
+  %102:usize = call fresh_tmp %2
+  %103:usize = call fresh_tmp %2
+  %104:usize = call fresh_tmp %2
+  %105:usize = call fresh_tmp %2
+  %106:usize = call fresh_tmp %2
+  %107:u64 = cast u64 %84
+  %108:u64 = cast u64 %85
+  %109:u64 = cast u64 %86
+  %110:u64 = cast u64 %87
+  %111:u64 = cast u64 %88
+  %112:u64 = cast u64 %89
+  %113:u64 = cast u64 %90
+  %114:u64 = cast u64 %91
+  %115:u64 = cast u64 %92
+  %116:u64 = cast u64 %93
+  %117:u64 = cast u64 %94
+  %118:u64 = cast u64 %95
+  %119:u64 = cast u64 %96
+  %120:u64 = cast u64 %97
+  %121:u64 = cast u64 %98
+  %122:u64 = cast u64 %99
+  %123:u64 = cast u64 %100
+  %124:u64 = cast u64 %101
+  %125:u64 = cast u64 %102
+  %126:u64 = cast u64 %103
+  %127:u64 = cast u64 %104
+  %128:u64 = cast u64 %105
+  %129:u64 = cast u64 %106
+  call emit_pack %1 %2 0x2020 2 // "  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %107
+  call emit_pack %1 %2 0x2064616F6C203D20 8 // " = load "
+  call emit_pack %1 %2 0x727470202C343669 8 // "i64, ptr"
+  call emit_pack %1 %2 0x5F6F612520 5 // " %ao_"
+  call emit_u64 %1 %2 %78
+  call emit_pack %1 %2 0x206E67696C61202C 8 // ", align "
+  call emit_pack %1 %2 0x20200A38 4 // "8\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %108
+  call emit_pack %1 %2 0x6F74727470203D20 8 // " = ptrto"
+  call emit_pack %1 %2 0x2072747020746E69 8 // "int ptr "
+  call emit_pack %1 %2 0x7025 2 // "%p"
+  call emit_u64 %1 %2 %78
+  call emit_pack %1 %2 0x206F74207274705F 8 // "_ptr to "
+  call emit_pack %1 %2 0x20200A343669 6 // "i64\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %109
+  call emit_pack %1 %2 0x6920646461203D20 8 // " = add i"
+  call emit_pack %1 %2 0x203436 3 // "64 "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %108
+  call emit_pack %1 %2 0x202C 2 // ", "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %107
+  call emit_pack %1 %2 0x20200A 3 // "\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %110
+  call emit_pack %1 %2 0x6920646E61203D20 8 // " = and i"
+  call emit_pack %1 %2 0x203436 3 // "64 "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %109
+  call emit_pack %1 %2 0x202C 2 // ", "
+  call emit_u64 %1 %2 %77
+  call emit_pack %1 %2 0x20200A 3 // "\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %111
+  call emit_pack %1 %2 0x6920627573203D20 8 // " = sub i"
+  call emit_pack %1 %2 0x203436 3 // "64 "
+  call emit_u64 %1 %2 %11
+  call emit_pack %1 %2 0x202C 2 // ", "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %110
+  call emit_pack %1 %2 0x20200A 3 // "\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %112
+  call emit_pack %1 %2 0x6920646E61203D20 8 // " = and i"
+  call emit_pack %1 %2 0x203436 3 // "64 "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %111
+  call emit_pack %1 %2 0x202C 2 // ", "
+  call emit_u64 %1 %2 %77
+  call emit_pack %1 %2 0x20200A 3 // "\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %113
+  call emit_pack %1 %2 0x20706D6369203D20 8 // " = icmp "
+  call emit_pack %1 %2 0x20343669207165 7 // "eq i64 "
+  call emit_val %1 %2 %75
+  call emit_pack %1 %2 0x20200A30202C 6 // ", 0\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %114
+  call emit_pack %1 %2 0x63656C6573203D20 8 // " = selec"
+  call emit_pack %1 %2 0x2031692074 5 // "t i1 "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %113
+  call emit_pack %1 %2 0x2C3020343669202C 8 // ", i64 0,"
+  call emit_pack %1 %2 0x2034366920 5 // " i64 "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %112
+  call emit_pack %1 %2 0x20200A 3 // "\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %115
+  call emit_pack %1 %2 0x206C6C6163203D20 8 // " = call "
+  call emit_pack %1 %2 0x69202C343669207B 8 // "{ i64, i"
+  call emit_pack %1 %2 0x766C6C40207D2031 8 // "1 } @llv"
+  call emit_pack %1 %2 0x772E646461752E6D 8 // "m.uadd.w"
+  call emit_pack %1 %2 0x7265766F2E687469 8 // "ith.over"
+  call emit_pack %1 %2 0x3436692E776F6C66 8 // "flow.i64"
+  call emit_pack %1 %2 0x2034366928 5 // "(i64 "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %107
+  call emit_pack %1 %2 0x20343669202C 6 // ", i64 "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %114
+  call emit_pack %1 %2 0x20200A29 4 // ")\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %116
+  call emit_pack %1 %2 0x6172747865203D20 8 // " = extra"
+  call emit_pack %1 %2 0x2065756C61767463 8 // "ctvalue "
+  call emit_pack %1 %2 0x69202C343669207B 8 // "{ i64, i"
+  call emit_pack %1 %2 0x207D2031 4 // "1 } "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %115
+  call emit_pack %1 %2 0x20200A30202C 6 // ", 0\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %117
+  call emit_pack %1 %2 0x6172747865203D20 8 // " = extra"
+  call emit_pack %1 %2 0x2065756C61767463 8 // "ctvalue "
+  call emit_pack %1 %2 0x69202C343669207B 8 // "{ i64, i"
+  call emit_pack %1 %2 0x207D2031 4 // "1 } "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %115
+  call emit_pack %1 %2 0x20200A31202C 6 // ", 1\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %118
+  call emit_pack %1 %2 0x206C6C6163203D20 8 // " = call "
+  call emit_pack %1 %2 0x69202C343669207B 8 // "{ i64, i"
+  call emit_pack %1 %2 0x766C6C40207D2031 8 // "1 } @llv"
+  call emit_pack %1 %2 0x772E6C756D752E6D 8 // "m.umul.w"
+  call emit_pack %1 %2 0x7265766F2E687469 8 // "ith.over"
+  call emit_pack %1 %2 0x3436692E776F6C66 8 // "flow.i64"
+  call emit_pack %1 %2 0x2034366928 5 // "(i64 "
+  call emit_val %1 %2 %75
+  call emit_pack %1 %2 0x20343669202C 6 // ", i64 "
+  call emit_u64 %1 %2 %57
+  call emit_pack %1 %2 0x20200A29 4 // ")\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %119
+  call emit_pack %1 %2 0x6172747865203D20 8 // " = extra"
+  call emit_pack %1 %2 0x2065756C61767463 8 // "ctvalue "
+  call emit_pack %1 %2 0x69202C343669207B 8 // "{ i64, i"
+  call emit_pack %1 %2 0x207D2031 4 // "1 } "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %118
+  call emit_pack %1 %2 0x20200A30202C 6 // ", 0\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %120
+  call emit_pack %1 %2 0x6172747865203D20 8 // " = extra"
+  call emit_pack %1 %2 0x2065756C61767463 8 // "ctvalue "
+  call emit_pack %1 %2 0x69202C343669207B 8 // "{ i64, i"
+  call emit_pack %1 %2 0x207D2031 4 // "1 } "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %118
+  call emit_pack %1 %2 0x20200A31202C 6 // ", 1\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %121
+  call emit_pack %1 %2 0x206C6C6163203D20 8 // " = call "
+  call emit_pack %1 %2 0x69202C343669207B 8 // "{ i64, i"
+  call emit_pack %1 %2 0x766C6C40207D2031 8 // "1 } @llv"
+  call emit_pack %1 %2 0x772E646461752E6D 8 // "m.uadd.w"
+  call emit_pack %1 %2 0x7265766F2E687469 8 // "ith.over"
+  call emit_pack %1 %2 0x3436692E776F6C66 8 // "flow.i64"
+  call emit_pack %1 %2 0x2034366928 5 // "(i64 "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %116
+  call emit_pack %1 %2 0x20343669202C 6 // ", i64 "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %119
+  call emit_pack %1 %2 0x20200A29 4 // ")\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %122
+  call emit_pack %1 %2 0x6172747865203D20 8 // " = extra"
+  call emit_pack %1 %2 0x2065756C61767463 8 // "ctvalue "
+  call emit_pack %1 %2 0x69202C343669207B 8 // "{ i64, i"
+  call emit_pack %1 %2 0x207D2031 4 // "1 } "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %121
+  call emit_pack %1 %2 0x20200A30202C 6 // ", 0\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %123
+  call emit_pack %1 %2 0x6172747865203D20 8 // " = extra"
+  call emit_pack %1 %2 0x2065756C61767463 8 // "ctvalue "
+  call emit_pack %1 %2 0x69202C343669207B 8 // "{ i64, i"
+  call emit_pack %1 %2 0x207D2031 4 // "1 } "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %121
+  call emit_pack %1 %2 0x20200A31202C 6 // ", 1\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %124
+  call emit_pack %1 %2 0x20706D6369203D20 8 // " = icmp "
+  call emit_pack %1 %2 0x2034366920746775 8 // "ugt i64 "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %122
+  call emit_pack %1 %2 0x7025202C 4 // ", %p"
+  call emit_u64 %1 %2 %78
+  call emit_pack %1 %2 0x20200A6E656C5F 7 // "_len\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %125
+  call emit_pack %1 %2 0x316920726F203D20 8 // " = or i1"
+  call emit_byte %1 %2 32 // " "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %117
+  call emit_pack %1 %2 0x202C 2 // ", "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %120
+  call emit_pack %1 %2 0x20200A 3 // "\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %126
+  call emit_pack %1 %2 0x316920726F203D20 8 // " = or i1"
+  call emit_byte %1 %2 32 // " "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %123
+  call emit_pack %1 %2 0x202C 2 // ", "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %124
+  call emit_pack %1 %2 0x20200A 3 // "\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %127
+  call emit_pack %1 %2 0x316920726F203D20 8 // " = or i1"
+  call emit_byte %1 %2 32 // " "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %125
+  call emit_pack %1 %2 0x202C 2 // ", "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %126
+  call emit_pack %1 %2 0x316920726220200A 8 // "\n  br i1"
+  call emit_byte %1 %2 32 // " "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %127
+  call emit_pack %1 %2 0x206C6562616C202C 8 // ", label "
+  call emit_pack %1 %2 0x4C25 2 // "%L"
+  call emit_u64 %1 %2 %82
+  call emit_pack %1 %2 0x206C6562616C202C 8 // ", label "
+  call emit_pack %1 %2 0x4C25 2 // "%L"
+  call emit_u64 %1 %2 %83
+  call emit_pack %1 %2 0x4C0A 2 // "\nL"
+  call emit_u64 %1 %2 %82
+  call emit_pack %1 %2 0xA3A 2 // ":\n"
+  call emit_default_ret %1 %2 %10
+  call emit_byte %1 %2 76 // "L"
+  call emit_u64 %1 %2 %83
+  call emit_pack %1 %2 0x20200A3A 4 // ":\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %128
+  call emit_pack %1 %2 0x6C65746567203D20 8 // " = getel"
+  call emit_pack %1 %2 0x727470746E656D65 8 // "ementptr"
+  call emit_pack %1 %2 0x646E756F626E6920 8 // " inbound"
+  call emit_pack %1 %2 0x7470202C38692073 8 // "s i8, pt"
+  call emit_pack %1 %2 0x70252072 4 // "r %p"
+  call emit_u64 %1 %2 %78
+  call emit_pack %1 %2 0x3669202C7274705F 8 // "_ptr, i6"
+  call emit_pack %1 %2 0x2034 2 // "4 "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %116
+  call emit_pack %1 %2 0x20200A 3 // "\n  "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %129
+  call emit_pack %1 %2 0x63656C6573203D20 8 // " = selec"
+  call emit_pack %1 %2 0x2031692074 5 // "t i1 "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %113
+  call emit_pack %1 %2 0x756E20727470202C 8 // ", ptr nu"
+  call emit_pack %1 %2 0x20727470202C6C6C 8 // "ll, ptr "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %128
+  call emit_pack %1 %2 0x206C6C616320200A 8 // "\n  call "
+  call emit_pack %1 %2 0x6C6C402064696F76 8 // "void @ll"
+  call emit_pack %1 %2 0x6D757373612E6D76 8 // "vm.assum"
+  call emit_pack %1 %2 0x7572742031692865 8 // "e(i1 tru"
+  call emit_pack %1 %2 0x6C6122205B202965 8 // "e) [ "al"
+  call emit_pack %1 %2 0x72747028226E6769 8 // "ign"(ptr"
+  call emit_byte %1 %2 32 // " "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %129
+  call emit_pack %1 %2 0x20343669202C 6 // ", i64 "
+  call emit_u64 %1 %2 %11
+  call emit_pack %1 %2 0x747320200A5D2029 8 // ") ]\n  st"
+  call emit_pack %1 %2 0x207274702065726F 8 // "ore ptr "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %129
+  call emit_pack %1 %2 0x732520727470202C 8 // ", ptr %s"
+  call emit_pack %1 %2 0x5F70 2 // "p_"
+  call emit_u64 %1 %2 %79
+  call emit_pack %1 %2 0x206E67696C61202C 8 // ", align "
+  call emit_pack %1 %2 0x726F747320200A38 8 // "8\n  stor"
+  call emit_pack %1 %2 0x203436692065 6 // "e i64 "
+  call emit_val %1 %2 %75
+  call emit_pack %1 %2 0x732520727470202C 8 // ", ptr %s"
+  call emit_pack %1 %2 0x5F6C 2 // "l_"
+  call emit_u64 %1 %2 %79
+  call emit_pack %1 %2 0x206E67696C61202C 8 // ", align "
+  call emit_pack %1 %2 0x726F747320200A38 8 // "8\n  stor"
+  call emit_pack %1 %2 0x203436692065 6 // "e i64 "
+  call emit_pack %1 %2 0x7425 2 // "%t"
+  call emit_u64 %1 %2 %122
+  call emit_pack %1 %2 0x612520727470202C 8 // ", ptr %a"
+  call emit_pack %1 %2 0x5F6F 2 // "o_"
+  call emit_u64 %1 %2 %78
+  call emit_pack %1 %2 0x206E67696C61202C 8 // ", align "
+  call emit_pack %1 %2 0xA38 2 // "8\n"
+  st %4 %72 1
+  ret
+end
