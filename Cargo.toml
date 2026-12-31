@@ -16,3 +16,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "noesis"
 path = "src/main.rs"
+
+[profile.dev]
+debug = "line-tables-only"

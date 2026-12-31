@@ -619,6 +619,51 @@ pub struct BuildCacheResult {
     pub output_path: Option<PathBuf>,
 }
 
+/// Resolves the default on-disk cache root directory for Noesis CLI & compiler artifacts:
+/// 1. `NOESIS_CACHE_DIR` (if set and non-empty)
+/// 2. `$XDG_CACHE_HOME/noesis` (if set and non-empty)
+/// 3. `$HOME/.cache/noesis` (if set and non-empty)
+/// 4. `%LOCALAPPDATA%\noesis` (if `LOCALAPPDATA` is set and non-empty)
+/// 5. `<temp_dir>/noesis-cache` fallback
+pub fn default_cache_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("NOESIS_CACHE_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("noesis");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(".cache").join("noesis");
+        }
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("noesis");
+        }
+    }
+    std::env::temp_dir().join("noesis-cache")
+}
+
+/// Returns `true` when persistent disk caching is explicitly disabled via `NOESIS_NO_CACHE`.
+pub fn cache_disabled_by_env() -> bool {
+    match std::env::var("NOESIS_NO_CACHE") {
+        Ok(val) => matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => false,
+    }
+}
+
 /// Content-addressed local disk artifact cache with optional remote CAS tier.
 pub struct ContentCache {
     root_dir: PathBuf,
@@ -796,7 +841,7 @@ impl ContentCache {
         match self.get(&key) {
             Ok(Some(artifact)) => {
                 if let Some(dest) = out_path {
-                    materialize_artifact(dest, &artifact.artifact_bytes)?;
+                    materialize_artifact(dest, &artifact.artifact_bytes, artifact.crate_type)?;
                 }
                 return Ok(BuildCacheResult {
                     artifact,
@@ -830,7 +875,11 @@ impl ContentCache {
                         self.stats.hits += 1;
                         self.stats.remote_hits += 1;
                         if let Some(dest) = out_path {
-                            materialize_artifact(dest, &artifact.artifact_bytes)?;
+                            materialize_artifact(
+                                dest,
+                                &artifact.artifact_bytes,
+                                artifact.crate_type,
+                            )?;
                         }
                         return Ok(BuildCacheResult {
                             artifact,
@@ -891,7 +940,7 @@ impl ContentCache {
         }
 
         if let Some(dest) = out_path {
-            materialize_artifact(dest, &artifact.artifact_bytes)?;
+            materialize_artifact(dest, &artifact.artifact_bytes, artifact.crate_type)?;
         }
 
         Ok(BuildCacheResult {
@@ -951,7 +1000,11 @@ impl ContentCache {
     }
 }
 
-fn materialize_artifact(dest: &Path, bytes: &[u8]) -> Result<(), CacheError> {
+fn materialize_artifact(
+    dest: &Path,
+    bytes: &[u8],
+    crate_type: CrateType,
+) -> Result<(), CacheError> {
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -967,7 +1020,21 @@ fn materialize_artifact(dest: &Path, bytes: &[u8]) -> Result<(), CacheError> {
             "failed to write output artifact `{}`: {e}",
             dest.display()
         ))
-    })
+    })?;
+    #[cfg(unix)]
+    if crate_type == CrateType::Bin {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(dest, perms).map_err(|e| {
+            CacheError::Io(format!(
+                "failed to set executable permissions on `{}`: {e}",
+                dest.display()
+            ))
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = crate_type;
+    Ok(())
 }
 
 struct ParsedMeta {

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io::{self, Read};
@@ -5,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use noesis::bind::{generate_binding_package_from_file, BindOptions, BindTarget};
+use noesis::incremental::{ParsedAst, QueryDb};
 use noesis::jit::{JitArg, JitModule};
+use noesis::lockpkg::{cache_disabled_by_env, default_cache_dir, ContentCache};
 use noesis::mcp::{
     apply_tune_overrides, install_skills, parse_dataset_json, parse_json, parse_tune_strategy,
     render_skills, run_stdio_server, JsonValue, SkillAgent, SkillFormat,
@@ -15,6 +18,7 @@ use noesis::nir::NirType;
 use noesis::release_matrix::{run_tier1_matrix, MatrixConfig};
 use noesis::sec_std::csprng;
 use noesis::sys::ast::ScalarType;
+use noesis::sys::frontend::modules::ModuleLoader;
 use noesis::sys::lens::v2::{
     decompile_source_to_pseudocode, generate_audit_certificate_from_bytes, render_certificate_html,
     render_certificate_json_pretty, render_signed_certificate_html, render_signed_certificate_json,
@@ -68,7 +72,8 @@ fn print_usage() {
          \x20 noesis build  <module.noe|module.noeb> -o <output>           Compile natively via LLVM IR, zero-LLVM native, or C11\n\
          \x20               [--backend llvm|native|c] [--target x86_64|aarch64|wasm32|no_std]\n\
          \x20               [--crate-type bin|cdylib|staticlib|obj|asm|llvm-ir] [--prefix noesis]\n\
-         \x20               [--emit-ll f.ll] [--emit-c f.c] [--emit-h f.h] [--emit-rs f_ffi.rs] [--no-opt]\n\
+         \x20               [--emit-ll f.ll] [--emit-c f.c] [--emit-h f.h] [--emit-rs f_ffi.rs]\n\
+         \x20               [--no-opt] [--no-cache] [--cache-dir <dir>]\n\
          \x20 noesis matrix <module.noe> [--json]                          Cross-compile & verify all 8 Tier-1 targets + LTO/PGO\n\
          \x20 noesis bind   <module.noe|module.noeb> --lang rust|python|node|c|wasm -o <out_dir>\n\
          \x20               [--name <pkg>] [--version <v>] [--prefix <sym_prefix>]\n\
@@ -545,10 +550,102 @@ fn infer_crate_type(out_path: Option<&str>, has_main: bool) -> CrateType {
     }
 }
 
+fn extract_n2_use_targets(src: &str) -> Vec<String> {
+    let mut deps = Vec::new();
+    let mut seen = BTreeSet::new();
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        let rest = if let Some(r) = trimmed.strip_prefix("pub use ") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("use ") {
+            r
+        } else {
+            continue;
+        };
+        if let Some(mod_path) = rest.split_whitespace().next() {
+            if !mod_path.is_empty() && seen.insert(mod_path.to_string()) {
+                deps.push(mod_path.to_string());
+            }
+        }
+    }
+    deps
+}
+
+fn register_n2_modules_in_query_db(
+    db: &mut QueryDb,
+    root_mod: &str,
+    root_src: &str,
+    in_path: &str,
+) -> Result<(), String> {
+    db.set_module_source(root_mod, root_src.to_string());
+    if !is_sys_dialect(root_src) {
+        return Ok(());
+    }
+    let mut queue = extract_n2_use_targets(root_src);
+    if queue.is_empty() {
+        return Ok(());
+    }
+    let in_p = Path::new(in_path);
+    let root_dir = in_p
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let loader = noesis::sys::frontend::modules::FsModuleLoader::new(root_dir);
+    let mut visited = BTreeSet::new();
+    visited.insert(root_mod.to_string());
+
+    while let Some(dep_mod) = queue.pop() {
+        if !visited.insert(dep_mod.clone()) {
+            continue;
+        }
+        let raw_dep_src = loader.load_module(&dep_mod).map_err(|e| e.to_string())?;
+        let dep_src = if noesis::sys::frontend::n3::is_n3_source(&raw_dep_src) {
+            noesis::sys::frontend::n3::lower_n3_to_n2(&raw_dep_src).map_err(|e| e.to_string())?
+        } else {
+            raw_dep_src
+        };
+        for transitive in extract_n2_use_targets(&dep_src) {
+            if !visited.contains(&transitive) {
+                queue.push(transitive);
+            }
+        }
+        db.set_module_source(dep_mod, dep_src);
+    }
+    Ok(())
+}
+
+fn write_compiled_output(dest: &Path, bytes: &[u8], crate_type: CrateType) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create output dir `{}`: {e}", parent.display()))?;
+        }
+    }
+    fs::write(dest, bytes)
+        .map_err(|e| format!("failed to write output `{}`: {e}", dest.display()))?;
+    #[cfg(unix)]
+    if crate_type == CrateType::Bin {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(dest, perms).map_err(|e| {
+            format!(
+                "failed to set executable permissions on `{}`: {e}",
+                dest.display()
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = crate_type;
+    Ok(())
+}
+
 fn cmd_build(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err(
-            "usage: noesis build <module.noe|module.noeb> [-o <output>] [--backend llvm|native|c] [--target x86_64|aarch64|wasm32|no_std] [--crate-type bin|cdylib|staticlib|obj|asm|llvm-ir] [--prefix p] [--emit-ll f.ll] [--emit-c f.c] [--emit-h f.h] [--emit-rs f.rs] [--no-opt]"
+            "usage: noesis build <module.noe|module.noeb> [-o <output>] [--backend llvm|native|c] [--target x86_64|aarch64|wasm32|no_std] [--crate-type bin|cdylib|staticlib|obj|asm|llvm-ir] [--prefix p] [--emit-ll f.ll] [--emit-c f.c] [--emit-h f.h] [--emit-rs f.rs] [--no-opt] [--no-cache] [--cache-dir <dir>]"
                 .to_string(),
         );
     }
@@ -563,6 +660,8 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut emit_h: Option<&str> = None;
     let mut emit_rs: Option<&str> = None;
     let mut run_nir_opt = true;
+    let mut use_cache = !cache_disabled_by_env();
+    let mut cache_dir: Option<&str> = None;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -627,6 +726,20 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             "--no-opt" => {
                 run_nir_opt = false;
             }
+            "--no-cache" => {
+                use_cache = false;
+            }
+            "--cache-dir" => {
+                i += 1;
+                cache_dir = Some(args.get(i).ok_or("missing path after --cache-dir")?);
+            }
+            arg if arg.starts_with("--cache-dir=") => {
+                let val = &arg["--cache-dir=".len()..];
+                if val.is_empty() {
+                    return Err("missing path after --cache-dir=".to_string());
+                }
+                cache_dir = Some(val);
+            }
             other => return Err(format!("unrecognized flag `{other}`")),
         }
         i += 1;
@@ -648,7 +761,9 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     });
 
     if backend == BuildBackend::Native {
-        use noesis::native_multi::{compile_zero_llvm_target, NativeOutputKind, NativeTarget};
+        use noesis::native_multi::{
+            compile_zero_llvm_target_with_cache, NativeOutputKind, NativeTarget,
+        };
 
         if is_noeb_v2 || raw.starts_with(b"NOE\x01") {
             return Err(
@@ -707,15 +822,31 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             None => Path::new(in_path).with_extension(native_target.default_extension(kind)),
         };
 
-        let report = compile_zero_llvm_target(&resolved_src, native_target, kind, &out_file)
-            .map_err(|e| remap_err_if_n3(e, line_map.as_deref()))?;
+        let report = compile_zero_llvm_target_with_cache(
+            &resolved_src,
+            native_target,
+            kind,
+            &out_file,
+            cache_dir.map(Path::new),
+            use_cache,
+        )
+        .map_err(|e| remap_err_if_n3(e, line_map.as_deref()))?;
+        let cache_label = if !use_cache {
+            "off"
+        } else if report.artifact_cache_hit {
+            "artifact-hit"
+        } else if report.stage2_cache_hit {
+            "stage2-hit"
+        } else {
+            "cold-populated"
+        };
         let neon_note = if report.neon_insts > 0 {
             format!(", {} NEON SIMD insts", report.neon_insts)
         } else {
             String::new()
         };
         println!(
-            "compiled `{in_path}` -> `{}` ({} B {} in {} us, target={}, backend: zero-llvm native{neon_note}, 0 clang/llvm/ld invocations)",
+            "compiled `{in_path}` -> `{}` ({} B {} in {} us, target={}, backend: zero-llvm native{neon_note}, cache={cache_label}, 0 clang/llvm/ld invocations)",
             out_file.display(),
             report.total_bytes,
             native_target.format_label(kind),
@@ -785,51 +916,137 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    // Tier-2 Direct `NIR -> LLVM 18 IR` multi-target backend (zero C intermediary).
-    let (nir, eliminated_bcs, maybe_sys_mod) = if is_noeb_v2 {
-        (
-            decode_noeb_v2(&raw).map_err(|e| e.to_string())?,
-            0usize,
-            None,
-        )
-    } else if raw.starts_with(b"NOE\x01") {
-        let m = decode_binary(&raw).map_err(|e| e.to_string())?;
-        (lower_n1_module(&m)?, 0usize, None)
-    } else {
+    // Tier-2 Direct `NIR -> LLVM 18 IR` multi-target backend (zero C intermediary),
+    // backed by Salsa-style `QueryDb` + persistent BLAKE3 `ContentCache`.
+    let resolved_cache_root = cache_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(default_cache_dir);
+    let artifacts_cache_dir = resolved_cache_root.join("artifacts");
+
+    if !is_noeb_v2 && !raw.starts_with(b"NOE\x01") {
         let src =
             String::from_utf8(raw).map_err(|e| format!("invalid UTF-8 in `{in_path}`: {e}"))?;
         let (prepared, line_map, _) = prepare_sys_source(&src, Some(in_path))?;
-        if is_sys_dialect(&prepared) {
-            let sys_mod = parse_sys_noe(&prepared)
-                .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
-            let cert = verify_sys_module(&sys_mod)
-                .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
-            let bcs = cert.total_eliminated_bounds_checks();
-            let nir = lower_n2_module(&sys_mod)?;
-            (nir, bcs, Some(sys_mod))
+        let root_mod = Path::new(in_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main");
+
+        let (mut db, disk_cache_active) = if use_cache {
+            match QueryDb::with_disk_cache(&artifacts_cache_dir) {
+                Ok(db) => (db, true),
+                Err(_) => (QueryDb::new(), false),
+            }
         } else {
-            let m = parse_noe(&src).map_err(|e| e.to_string())?;
-            (lower_n1_module(&m)?, 0usize, None)
+            (QueryDb::new(), false)
+        };
+        register_n2_modules_in_query_db(&mut db, root_mod, &prepared, in_path)?;
+
+        let nir = db
+            .lower_nir(root_mod)
+            .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
+        let verified = db
+            .verify_module(root_mod)
+            .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
+        let eliminated_bcs = verified.eliminated_bounds_checks;
+
+        if emit_c.is_some() || emit_h.is_some() || emit_rs.is_some() {
+            let parsed = db
+                .parse_module(root_mod)
+                .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
+            let sys_mod = match &parsed {
+                ParsedAst::SysN2(m) => m,
+                ParsedAst::ReflexN1(_) => {
+                    return Err(
+                        "`--emit-c`/`--emit-h`/`--emit-rs` require a `!N2` `.noe` source input"
+                            .to_string(),
+                    );
+                }
+            };
+            let artifacts = emit_native_sources(sys_mod, prefix)?;
+            if let Some(c_path) = emit_c {
+                fs::write(c_path, &artifacts.c_source)
+                    .map_err(|e| format!("failed to write `{c_path}`: {e}"))?;
+            }
+            if let Some(h_path) = emit_h {
+                fs::write(h_path, &artifacts.c_header)
+                    .map_err(|e| format!("failed to write `{h_path}`: {e}"))?;
+            }
+            if let Some(rs_path) = emit_rs {
+                fs::write(rs_path, &artifacts.rust_ffi)
+                    .map_err(|e| format!("failed to write `{rs_path}`: {e}"))?;
+            }
         }
+
+        let has_main = nir.functions.iter().any(|f| f.name == "main");
+        let crate_type =
+            crate_type_override.unwrap_or_else(|| infer_crate_type(out_path, has_main));
+        let target = match target_override {
+            Some(triple) => TargetSpec::for_triple(triple),
+            None => TargetSpec::host(),
+        };
+        let options = LlvmBuildOptions {
+            target: target.clone(),
+            crate_type,
+            symbol_prefix: prefix.to_string(),
+            run_nir_opt,
+            emit_main_entrypoint: crate_type == CrateType::Bin,
+            ..LlvmBuildOptions::default()
+        };
+
+        if let Some(dest) = out_path {
+            db.set_build_options(options);
+            let artifact = db
+                .compile_obj(root_mod)
+                .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
+            write_compiled_output(Path::new(dest), &artifact.object_bytes, artifact.crate_type)?;
+            if let Some(ll_path) = emit_ll {
+                fs::write(ll_path, &artifact.llvm_ir)
+                    .map_err(|e| format!("failed to write `{ll_path}`: {e}"))?;
+            }
+            let cache_label = if !disk_cache_active {
+                "off"
+            } else if artifact.from_disk_cache {
+                "hit"
+            } else {
+                "miss"
+            };
+            println!(
+                "compiled `{in_path}` -> `{dest}` ({} B {}, target={}, backend=llvm, cache={cache_label}, {} bounds checks statically eliminated)",
+                artifact.object_bytes.len(),
+                artifact.crate_type,
+                artifact.target,
+                eliminated_bcs
+            );
+        } else {
+            let emitted = emit_llvm_ir_detailed(&nir, &options).map_err(|e| e.to_string())?;
+            if let Some(ll_path) = emit_ll {
+                fs::write(ll_path, &emitted.llvm_ir)
+                    .map_err(|e| format!("failed to write `{ll_path}`: {e}"))?;
+            }
+            println!(
+                "verified & emitted LLVM 18 IR for `{in_path}` ({} B .ll, target={}, {} bounds checks statically eliminated)",
+                emitted.llvm_ir.len(),
+                target.triple,
+                eliminated_bcs
+            );
+        }
+        return Ok(());
+    }
+
+    // Binary `.noeb` v2 / `NOE\x01` capsule input path
+    let nir = if is_noeb_v2 {
+        decode_noeb_v2(&raw).map_err(|e| e.to_string())?
+    } else {
+        let m = decode_binary(&raw).map_err(|e| e.to_string())?;
+        lower_n1_module(&m)?
     };
 
     if emit_c.is_some() || emit_h.is_some() || emit_rs.is_some() {
-        let sys_mod = maybe_sys_mod.as_ref().ok_or_else(|| {
-            "`--emit-c`/`--emit-h`/`--emit-rs` require a `!N2` `.noe` source input".to_string()
-        })?;
-        let artifacts = emit_native_sources(sys_mod, prefix)?;
-        if let Some(c_path) = emit_c {
-            fs::write(c_path, &artifacts.c_source)
-                .map_err(|e| format!("failed to write `{c_path}`: {e}"))?;
-        }
-        if let Some(h_path) = emit_h {
-            fs::write(h_path, &artifacts.c_header)
-                .map_err(|e| format!("failed to write `{h_path}`: {e}"))?;
-        }
-        if let Some(rs_path) = emit_rs {
-            fs::write(rs_path, &artifacts.rust_ffi)
-                .map_err(|e| format!("failed to write `{rs_path}`: {e}"))?;
-        }
+        return Err(
+            "`--emit-c`/`--emit-h`/`--emit-rs` require a `!N2` `.noe` source input".to_string(),
+        );
     }
 
     let has_main = nir.functions.iter().any(|f| f.name == "main");
@@ -848,17 +1065,36 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     };
 
     if let Some(dest) = out_path {
+        if use_cache {
+            if let Ok(mut cache) = ContentCache::new(&artifacts_cache_dir) {
+                let res = cache
+                    .compile_nir_cached(&nir, &options, Some(Path::new(dest)))
+                    .map_err(|e| e.to_string())?;
+                if let Some(ll_path) = emit_ll {
+                    fs::write(ll_path, &res.artifact.llvm_ir)
+                        .map_err(|e| format!("failed to write `{ll_path}`: {e}"))?;
+                }
+                let cache_label = if res.hit { "hit" } else { "miss" };
+                println!(
+                    "compiled `{in_path}` -> `{dest}` ({} B {}, target={}, backend=llvm, cache={cache_label}, 0 bounds checks statically eliminated)",
+                    res.artifact.artifact_bytes.len(),
+                    res.artifact.crate_type,
+                    res.artifact.target
+                );
+                return Ok(());
+            }
+        }
+
         let built = compile_nir_llvm(&nir, &options, Path::new(dest)).map_err(|e| e.to_string())?;
         if let Some(ll_path) = emit_ll {
             fs::write(ll_path, &built.llvm_ir)
                 .map_err(|e| format!("failed to write `{ll_path}`: {e}"))?;
         }
         println!(
-            "compiled `{in_path}` -> `{dest}` ({} B {}, target={}, backend=llvm, {} bounds checks statically eliminated)",
+            "compiled `{in_path}` -> `{dest}` ({} B {}, target={}, backend=llvm, cache=off, 0 bounds checks statically eliminated)",
             built.output_bytes,
             built.crate_type,
-            built.target.triple,
-            eliminated_bcs
+            built.target.triple
         );
     } else {
         let emitted = emit_llvm_ir_detailed(&nir, &options).map_err(|e| e.to_string())?;
@@ -867,10 +1103,9 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                 .map_err(|e| format!("failed to write `{ll_path}`: {e}"))?;
         }
         println!(
-            "verified & emitted LLVM 18 IR for `{in_path}` ({} B .ll, target={}, {} bounds checks statically eliminated)",
+            "verified & emitted LLVM 18 IR for `{in_path}` ({} B .ll, target={}, 0 bounds checks statically eliminated)",
             emitted.llvm_ir.len(),
-            target.triple,
-            eliminated_bcs
+            target.triple
         );
     }
     Ok(())

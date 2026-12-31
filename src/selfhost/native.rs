@@ -21,7 +21,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use crate::incremental::normalize_source_for_early_cutoff;
 use crate::jit::JitModule;
+use crate::lockpkg::{cache_disabled_by_env, default_cache_dir};
+use crate::native_multi::{NativeOutputKind, NativeTarget};
 use crate::nir::{blake3_256, lower_n2_module};
 use crate::sec_std::crypto::sha256;
 use crate::selfhost::{hex32, verify_noesisc_source, SelfHostError};
@@ -197,6 +200,7 @@ pub struct LoadedNativeCompiler {
     handle: *mut c_void,
     so_path: PathBuf,
     compile_fn: NativeCompileFn,
+    remove_on_drop: bool,
 }
 
 // SAFETY: `LoadedNativeCompiler` holds an immutable `dlopen` handle and a pure reentrant
@@ -206,6 +210,58 @@ unsafe impl Send for LoadedNativeCompiler {}
 unsafe impl Sync for LoadedNativeCompiler {}
 
 impl LoadedNativeCompiler {
+    /// Loads an existing ELF64 `.so` at `so_path` via `dlopen`.
+    /// When `remove_on_drop` is `false`, the `.so` file is preserved on disk (used for the
+    /// persistent Stage-2 native compiler cache).
+    fn open_path(
+        stage: &'static str,
+        so_path: PathBuf,
+        remove_on_drop: bool,
+    ) -> Result<Self, SelfHostError> {
+        let c_path = CString::new(
+            so_path
+                .to_str()
+                .ok_or_else(|| SelfHostError::DlOpen("non-UTF-8 library path".to_string()))?,
+        )
+        .map_err(|e| {
+            if remove_on_drop {
+                let _ = fs::remove_file(&so_path);
+            }
+            SelfHostError::DlOpen(e.to_string())
+        })?;
+        let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW) };
+        if handle.is_null() {
+            if remove_on_drop {
+                let _ = fs::remove_file(&so_path);
+            }
+            return Err(SelfHostError::DlOpen(format!(
+                "dlopen failed for `{stage}` (`{}`)",
+                so_path.display()
+            )));
+        }
+        let sym_name = CString::new("noesis_noesisc_native_compile").unwrap();
+        let sym = unsafe { dlsym(handle, sym_name.as_ptr()) };
+        if sym.is_null() {
+            unsafe {
+                dlclose(handle);
+            }
+            if remove_on_drop {
+                let _ = fs::remove_file(&so_path);
+            }
+            return Err(SelfHostError::MissingSymbol(
+                "noesis_noesisc_native_compile".to_string(),
+            ));
+        }
+        let compile_fn: NativeCompileFn = unsafe { std::mem::transmute(sym) };
+        Ok(Self {
+            stage,
+            handle,
+            so_path,
+            compile_fn,
+            remove_on_drop,
+        })
+    }
+
     /// Writes `elf_so_bytes` to a unique temporary `.so` path and loads the native compiler
     /// entrypoint `noesis_noesisc_native_compile` via `dlopen`.
     pub fn open_bytes(stage: &'static str, elf_so_bytes: &[u8]) -> Result<Self, SelfHostError> {
@@ -222,41 +278,7 @@ impl LoadedNativeCompiler {
                 so_path.display()
             ))
         })?;
-        let c_path = CString::new(
-            so_path
-                .to_str()
-                .ok_or_else(|| SelfHostError::DlOpen("non-UTF-8 library path".to_string()))?,
-        )
-        .map_err(|e| {
-            let _ = fs::remove_file(&so_path);
-            SelfHostError::DlOpen(e.to_string())
-        })?;
-        let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW) };
-        if handle.is_null() {
-            let _ = fs::remove_file(&so_path);
-            return Err(SelfHostError::DlOpen(format!(
-                "dlopen failed for `{stage}` (`{}`)",
-                so_path.display()
-            )));
-        }
-        let sym_name = CString::new("noesis_noesisc_native_compile").unwrap();
-        let sym = unsafe { dlsym(handle, sym_name.as_ptr()) };
-        if sym.is_null() {
-            unsafe {
-                dlclose(handle);
-            }
-            let _ = fs::remove_file(&so_path);
-            return Err(SelfHostError::MissingSymbol(
-                "noesis_noesisc_native_compile".to_string(),
-            ));
-        }
-        let compile_fn: NativeCompileFn = unsafe { std::mem::transmute(sym) };
-        Ok(Self {
-            stage,
-            handle,
-            so_path,
-            compile_fn,
-        })
+        Self::open_path(stage, so_path, true)
     }
 
     /// Stage label (`"stage2"` or `"stage3"`).
@@ -353,7 +375,9 @@ impl Drop for LoadedNativeCompiler {
                 dlclose(self.handle);
             }
         }
-        let _ = fs::remove_file(&self.so_path);
+        if self.remove_on_drop {
+            let _ = fs::remove_file(&self.so_path);
+        }
     }
 }
 
@@ -538,27 +562,207 @@ pub fn run_zero_llvm_bootstrap(
     Ok((report, stage2))
 }
 
-fn shared_stage2_compiler() -> Result<&'static LoadedNativeCompiler, SelfHostError> {
+/// Telemetry and output summary returned by [`compile_n2_zero_llvm_so_with_cache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeCompileReport {
+    /// Byte length of the emitted ELF64 `.so`.
+    pub so_bytes: usize,
+    /// Compilation (or cache materialization) latency in microseconds.
+    pub compile_us: u64,
+    /// `true` when the Stage-2 pure-`!N2` native compiler was loaded from persistent disk cache
+    /// (or reused from the process-wide static cache), skipping Stage-0 verify + JIT bootstrap.
+    pub stage2_cache_hit: bool,
+    /// `true` when the verified output `.so` was served directly from the content-addressed
+    /// native artifact cache (BLAKE3 early-cutoff on comment/whitespace edits).
+    pub artifact_cache_hit: bool,
+}
+
+fn host_avx512f_detected() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+pub(crate) fn stage2_cache_key() -> String {
+    let mut total = 128usize;
+    for &(name, src) in NOESISC_NATIVE_MODULES {
+        total += name.len() + src.len() + 2;
+    }
+    let mut buf = Vec::with_capacity(total);
+    buf.extend_from_slice(b"noesis-native-stage2-v3\0");
+    buf.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(std::env::consts::ARCH.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(std::env::consts::OS.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(if host_avx512f_detected() {
+        b"avx512f=1\0"
+    } else {
+        b"avx512f=0\0"
+    });
+    for &(name, src) in NOESISC_NATIVE_MODULES {
+        buf.extend_from_slice(name.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(src.as_bytes());
+        buf.push(0);
+    }
+    hex32(&blake3_256(&buf))
+}
+
+pub(crate) fn native_artifact_cache_key(
+    compiler_key: &str,
+    target: NativeTarget,
+    kind: NativeOutputKind,
+    embed_name: &str,
+    canonical_src: &str,
+) -> String {
+    let kind_label = match kind {
+        NativeOutputKind::SharedLib => "cdylib",
+        NativeOutputKind::Executable => "bin",
+    };
+    let mut buf = Vec::with_capacity(192 + embed_name.len() + canonical_src.len());
+    buf.extend_from_slice(b"noesis-native-artifact-v2\0");
+    buf.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(std::env::consts::ARCH.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(std::env::consts::OS.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(target.name().as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(kind_label.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(embed_name.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(compiler_key.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(canonical_src.as_bytes());
+    hex32(&blake3_256(&buf))
+}
+
+fn read_cached_elf_verified(dir: &Path, stem: &str) -> Option<(PathBuf, Vec<u8>)> {
+    let so_path = dir.join(format!("{stem}.so"));
+    let b3_path = dir.join(format!("{stem}.b3"));
+    let expected_b3 = fs::read_to_string(&b3_path).ok()?;
+    let so_bytes = fs::read(&so_path).ok()?;
+    if so_bytes.len() < 4 || &so_bytes[..4] != b"\x7fELF" {
+        return None;
+    }
+    let actual_b3 = hex32(&blake3_256(&so_bytes));
+    if actual_b3 != expected_b3.trim() {
+        return None;
+    }
+    Some((so_path, so_bytes))
+}
+
+fn write_cached_elf_atomic(dir: &Path, stem: &str, elf_bytes: &[u8]) -> Option<PathBuf> {
+    fs::create_dir_all(dir).ok()?;
+    let so_path = dir.join(format!("{stem}.so"));
+    let b3_path = dir.join(format!("{stem}.b3"));
+    let digest = hex32(&blake3_256(elf_bytes));
+
+    // Skip writing if an already-valid, digest-matching `.so`/`.b3` pair exists on disk
+    // (avoids redundant churn or clobbering under concurrent builds).
+    if let Ok(existing_b3) = fs::read_to_string(&b3_path) {
+        if existing_b3.trim() == digest {
+            if let Ok(existing_so) = fs::read(&so_path) {
+                if existing_so.len() >= 4
+                    && &existing_so[..4] == b"\x7fELF"
+                    && hex32(&blake3_256(&existing_so)) == digest
+                {
+                    return Some(so_path);
+                }
+            }
+        }
+    }
+
+    let seq = NATIVE_ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_so = dir.join(format!("{stem}.so.tmp.{pid}.{seq}"));
+    let tmp_b3 = dir.join(format!("{stem}.b3.tmp.{pid}.{seq}"));
+
+    // Stage both temp files before renaming either so partial writes never leave mismatched pairs.
+    if fs::write(&tmp_so, elf_bytes).is_err() {
+        let _ = fs::remove_file(&tmp_so);
+        return None;
+    }
+    if fs::write(&tmp_b3, digest.as_bytes()).is_err() {
+        let _ = fs::remove_file(&tmp_so);
+        let _ = fs::remove_file(&tmp_b3);
+        return None;
+    }
+    if fs::rename(&tmp_so, &so_path).is_err() {
+        let _ = fs::remove_file(&tmp_so);
+        let _ = fs::remove_file(&tmp_b3);
+        return None;
+    }
+    if fs::rename(&tmp_b3, &b3_path).is_err() {
+        let _ = fs::remove_file(&tmp_b3);
+        return None;
+    }
+    Some(so_path)
+}
+
+fn load_or_bootstrap_stage2(
+    cache_root: Option<&Path>,
+) -> Result<(LoadedNativeCompiler, bool), SelfHostError> {
+    let key = stage2_cache_key();
+    let stem = format!("stage2_{key}");
+
+    if let Some(root) = cache_root {
+        let stage2_dir = root.join("native_stage2");
+        if let Some((so_path, _)) = read_cached_elf_verified(&stage2_dir, &stem) {
+            if let Ok(compiler) = LoadedNativeCompiler::open_path("stage2", so_path, false) {
+                return Ok((compiler, true));
+            }
+        }
+        let compiler_src = noesisc_native_source();
+        let out = bootstrap_stage2_via_jit(compiler_src)?;
+        let _ = write_cached_elf_atomic(&stage2_dir, &stem, &out.stage2_so);
+        Ok((out.stage2, false))
+    } else {
+        let compiler_src = noesisc_native_source();
+        let out = bootstrap_stage2_via_jit(compiler_src)?;
+        Ok((out.stage2, false))
+    }
+}
+
+fn shared_stage2_compiler_default() -> Result<(&'static LoadedNativeCompiler, bool), SelfHostError>
+{
     static STAGE2: OnceLock<Result<LoadedNativeCompiler, SelfHostError>> = OnceLock::new();
+    let mut initialized_here = false;
+    let mut first_init_disk_hit = false;
     let res = STAGE2.get_or_init(|| {
-        let src = noesisc_native_source();
-        let out = bootstrap_stage2_via_jit(src)?;
-        Ok(out.stage2)
+        initialized_here = true;
+        let root = default_cache_dir();
+        match load_or_bootstrap_stage2(Some(&root)) {
+            Ok((compiler, hit)) => {
+                first_init_disk_hit = hit;
+                Ok(compiler)
+            }
+            Err(e) => Err(e),
+        }
     });
     match res {
-        Ok(compiler) => Ok(compiler),
+        Ok(compiler) => {
+            let hit = if initialized_here {
+                first_init_disk_hit
+            } else {
+                true
+            };
+            Ok((compiler, hit))
+        }
         Err(e) => Err(e.clone()),
     }
 }
 
-/// Formally verifies `!N2` source `src` via [`verify_noesisc_source`], compiles it directly
-/// into a native x86_64 ELF64 `.so` using a lazily bootstrapped process-wide Stage-2
-/// pure-`!N2` compiler (**ZERO `clang`, ZERO `llvm`, ZERO `gcc`, ZERO `ld`**), writes the
-/// emitted `.so` to `out_path`, and returns `(so_bytes, compile_us)`.
-pub fn compile_n2_zero_llvm_so(src: &str, out_path: &Path) -> Result<(usize, u64), SelfHostError> {
-    verify_noesisc_source(src)?;
-    let compiler = shared_stage2_compiler()?;
-    let (so_bytes, compile_us) = compiler.compile_to_elf_so(src)?;
+fn write_output_so(out_path: &Path, so_bytes: &[u8]) -> Result<(), SelfHostError> {
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -569,11 +773,95 @@ pub fn compile_n2_zero_llvm_so(src: &str, out_path: &Path) -> Result<(usize, u64
             })?;
         }
     }
-    fs::write(out_path, &so_bytes).map_err(|e| {
+    fs::write(out_path, so_bytes).map_err(|e| {
         SelfHostError::Io(format!(
             "failed to write zero-LLVM ELF64 .so to `{}`: {e}",
             out_path.display()
         ))
-    })?;
-    Ok((so_bytes.len(), compile_us))
+    })
+}
+
+/// Formally verifies `!N2` source `src` via [`verify_noesisc_source`], compiles it directly
+/// into a native x86_64 ELF64 `.so` using the pure-`!N2` Stage-2 compiler (**ZERO `clang`,
+/// ZERO `llvm`, ZERO `gcc`, ZERO `ld`**), writes the emitted `.so` to `out_path`, and returns
+/// a [`NativeCompileReport`].
+///
+/// When `use_cache` is `true`, both the bootstrapped Stage-2 native compiler (`stage2.so`)
+/// and verified compiled `.so` artifacts are persisted under `cache_dir` (defaulting to
+/// [`default_cache_dir`]) with BLAKE3-256 integrity verification and early-cutoff normalization.
+pub fn compile_n2_zero_llvm_so_with_cache(
+    src: &str,
+    out_path: &Path,
+    cache_dir: Option<&Path>,
+    use_cache: bool,
+) -> Result<NativeCompileReport, SelfHostError> {
+    if use_cache {
+        let resolved_root = cache_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_cache_dir);
+        let stage2_key = stage2_cache_key();
+        let canon_src = normalize_source_for_early_cutoff(src);
+        let art_key = native_artifact_cache_key(
+            &stage2_key,
+            NativeTarget::LinuxX64,
+            NativeOutputKind::SharedLib,
+            "",
+            &canon_src,
+        );
+        let art_dir = resolved_root.join("native_artifacts");
+
+        let t0 = Instant::now();
+        if let Some((_, cached_so)) = read_cached_elf_verified(&art_dir, &art_key) {
+            write_output_so(out_path, &cached_so)?;
+            return Ok(NativeCompileReport {
+                so_bytes: cached_so.len(),
+                compile_us: t0.elapsed().as_micros() as u64,
+                stage2_cache_hit: true,
+                artifact_cache_hit: true,
+            });
+        }
+
+        verify_noesisc_source(src)?;
+
+        let use_process_static =
+            cache_dir.is_none() && std::env::var_os("NOESIS_CACHE_DIR").is_none();
+        let (so_bytes, compile_us, stage2_cache_hit) = if use_process_static {
+            let (compiler, hit) = shared_stage2_compiler_default()?;
+            let (bytes, us) = compiler.compile_to_elf_so(src)?;
+            (bytes, us, hit)
+        } else {
+            let (compiler, hit) = load_or_bootstrap_stage2(Some(&resolved_root))?;
+            let (bytes, us) = compiler.compile_to_elf_so(src)?;
+            (bytes, us, hit)
+        };
+
+        let _ = write_cached_elf_atomic(&art_dir, &art_key, &so_bytes);
+        write_output_so(out_path, &so_bytes)?;
+        return Ok(NativeCompileReport {
+            so_bytes: so_bytes.len(),
+            compile_us,
+            stage2_cache_hit,
+            artifact_cache_hit: false,
+        });
+    }
+
+    verify_noesisc_source(src)?;
+    let (compiler, _) = load_or_bootstrap_stage2(None)?;
+    let (so_bytes, compile_us) = compiler.compile_to_elf_so(src)?;
+    write_output_so(out_path, &so_bytes)?;
+    Ok(NativeCompileReport {
+        so_bytes: so_bytes.len(),
+        compile_us,
+        stage2_cache_hit: false,
+        artifact_cache_hit: false,
+    })
+}
+
+/// Formally verifies `!N2` source `src` via [`verify_noesisc_source`], compiles it directly
+/// into a native x86_64 ELF64 `.so` using a persistently cached Stage-2 pure-`!N2` compiler
+/// (**ZERO `clang`, ZERO `llvm`, ZERO `gcc`, ZERO `ld`**), writes the emitted `.so` to
+/// `out_path`, and returns `(so_bytes, compile_us)`.
+pub fn compile_n2_zero_llvm_so(src: &str, out_path: &Path) -> Result<(usize, u64), SelfHostError> {
+    let report = compile_n2_zero_llvm_so_with_cache(src, out_path, None, !cache_disabled_by_env())?;
+    Ok((report.so_bytes, report.compile_us))
 }

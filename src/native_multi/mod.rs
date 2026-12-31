@@ -16,18 +16,25 @@ pub mod pe_emit;
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use crate::incremental::normalize_source_for_early_cutoff;
 use crate::jit::lower::compile_nir_to_raw_x86_64;
+use crate::lockpkg::{cache_disabled_by_env, default_cache_dir};
 use crate::native_multi::aarch64::{compile_n2_aarch64, CompiledSymbol};
 use crate::native_multi::elf64_emit::{emit_elf64_shared_lib, EM_AARCH64, EM_X86_64};
 use crate::native_multi::macho_emit::{emit_macho64_dylib, CPU_TYPE_ARM64, CPU_TYPE_X86_64};
 use crate::native_multi::pe_emit::{
     emit_pe32plus, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
 };
-use crate::nir::lower_n2_module;
+use crate::nir::{blake3_256, lower_n2_module};
+use crate::selfhost::hex32;
+use crate::selfhost::native::native_artifact_cache_key;
 use crate::sys::frontend::n3::{is_n3_source, lower_n3_to_n2};
 use crate::sys::{parse_sys_noe, verify_sys_module};
+
+static MULTI_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Supported Zero-LLVM direct native targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +109,8 @@ pub enum NativeOutputKind {
     Executable,
 }
 
-/// Telemetry & layout summary produced by [`compile_zero_llvm_target`].
+/// Telemetry & layout summary produced by [`compile_zero_llvm_target`] and
+/// [`compile_zero_llvm_target_with_cache`].
 #[derive(Debug, Clone)]
 pub struct NativeBuildReport {
     pub target: NativeTarget,
@@ -113,6 +121,12 @@ pub struct NativeBuildReport {
     pub neon_insts: usize,
     pub compile_us: u64,
     pub exported_symbols: Vec<(String, usize)>,
+    /// `true` when the Stage-2 pure-`!N2` native compiler was loaded from persistent disk cache
+    /// (or process-wide static cache), skipping Stage-0 JIT bootstrap.
+    pub stage2_cache_hit: bool,
+    /// `true` when the verified native binary was served directly from the content-addressed
+    /// disk artifact cache (BLAKE3 early-cutoff on comment/whitespace edits).
+    pub artifact_cache_hit: bool,
 }
 
 impl NativeBuildReport {
@@ -126,13 +140,193 @@ impl NativeBuildReport {
     }
 }
 
+struct CachedMultiMeta {
+    text_file_offset: usize,
+    text_size: usize,
+    neon_insts: usize,
+    exported_symbols: Vec<(String, usize)>,
+}
+
+fn has_valid_target_magic(target: NativeTarget, bytes: &[u8]) -> bool {
+    match target {
+        NativeTarget::LinuxX64 | NativeTarget::LinuxAarch64 => {
+            bytes.len() >= 4 && &bytes[..4] == b"\x7fELF"
+        }
+        NativeTarget::MacOsArm64 | NativeTarget::MacOsX64 => {
+            bytes.len() >= 4 && bytes[..4] == [0xcf, 0xfa, 0xed, 0xfe]
+        }
+        NativeTarget::WindowsX64 | NativeTarget::WindowsArm64 => {
+            bytes.len() >= 2 && &bytes[..2] == b"MZ"
+        }
+    }
+}
+
+fn multi_entry_digest(bin_bytes: &[u8], meta_bytes: &[u8]) -> String {
+    let mut buf = Vec::with_capacity(bin_bytes.len() + 1 + meta_bytes.len());
+    buf.extend_from_slice(bin_bytes);
+    buf.push(0);
+    buf.extend_from_slice(meta_bytes);
+    hex32(&blake3_256(&buf))
+}
+
+fn serialize_multi_meta(meta: &CachedMultiMeta) -> String {
+    let mut out = format!(
+        "text_file_offset={}\ntext_size={}\nneon_insts={}\n",
+        meta.text_file_offset, meta.text_size, meta.neon_insts
+    );
+    for (name, off) in &meta.exported_symbols {
+        out.push_str(&format!("sym={off}:{name}\n"));
+    }
+    out
+}
+
+fn parse_multi_meta(text: &str) -> Option<CachedMultiMeta> {
+    let mut text_file_offset = None;
+    let mut text_size = None;
+    let mut neon_insts = None;
+    let mut exported_symbols = Vec::new();
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("text_file_offset=") {
+            text_file_offset = v.parse().ok();
+        } else if let Some(v) = line.strip_prefix("text_size=") {
+            text_size = v.parse().ok();
+        } else if let Some(v) = line.strip_prefix("neon_insts=") {
+            neon_insts = v.parse().ok();
+        } else if let Some(v) = line.strip_prefix("sym=") {
+            let (off_str, name) = v.split_once(':')?;
+            let off: usize = off_str.parse().ok()?;
+            exported_symbols.push((name.to_string(), off));
+        } else if !line.is_empty() {
+            return None;
+        }
+    }
+    Some(CachedMultiMeta {
+        text_file_offset: text_file_offset?,
+        text_size: text_size?,
+        neon_insts: neon_insts?,
+        exported_symbols,
+    })
+}
+
+fn read_cached_multi_verified(
+    dir: &Path,
+    stem: &str,
+    target: NativeTarget,
+) -> Option<(Vec<u8>, CachedMultiMeta)> {
+    let bin_path = dir.join(format!("{stem}.bin"));
+    let meta_path = dir.join(format!("{stem}.meta"));
+    let b3_path = dir.join(format!("{stem}.b3"));
+    let expected_b3 = fs::read_to_string(&b3_path).ok()?;
+    let bin_bytes = fs::read(&bin_path).ok()?;
+    if !has_valid_target_magic(target, &bin_bytes) {
+        return None;
+    }
+    let meta_bytes = fs::read(&meta_path).ok()?;
+    if multi_entry_digest(&bin_bytes, &meta_bytes) != expected_b3.trim() {
+        return None;
+    }
+    let meta_str = std::str::from_utf8(&meta_bytes).ok()?;
+    let meta = parse_multi_meta(meta_str)?;
+    Some((bin_bytes, meta))
+}
+
+fn write_cached_multi_atomic(
+    dir: &Path,
+    stem: &str,
+    target: NativeTarget,
+    bin_bytes: &[u8],
+    meta: &CachedMultiMeta,
+) {
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let meta_text = serialize_multi_meta(meta);
+    let meta_bytes = meta_text.as_bytes();
+    let digest = multi_entry_digest(bin_bytes, meta_bytes);
+
+    let bin_path = dir.join(format!("{stem}.bin"));
+    let meta_path = dir.join(format!("{stem}.meta"));
+    let b3_path = dir.join(format!("{stem}.b3"));
+
+    // Skip writing if an already-valid, digest-matching entry is present on disk.
+    if let Ok(existing_b3) = fs::read_to_string(&b3_path) {
+        if existing_b3.trim() == digest {
+            if let (Ok(existing_bin), Ok(existing_meta)) =
+                (fs::read(&bin_path), fs::read(&meta_path))
+            {
+                if has_valid_target_magic(target, &existing_bin)
+                    && multi_entry_digest(&existing_bin, &existing_meta) == digest
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    let seq = MULTI_CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_bin = dir.join(format!("{stem}.bin.tmp.{pid}.{seq}"));
+    let tmp_meta = dir.join(format!("{stem}.meta.tmp.{pid}.{seq}"));
+    let tmp_b3 = dir.join(format!("{stem}.b3.tmp.{pid}.{seq}"));
+
+    if fs::write(&tmp_bin, bin_bytes).is_err()
+        || fs::write(&tmp_meta, meta_bytes).is_err()
+        || fs::write(&tmp_b3, digest.as_bytes()).is_err()
+    {
+        let _ = fs::remove_file(&tmp_bin);
+        let _ = fs::remove_file(&tmp_meta);
+        let _ = fs::remove_file(&tmp_b3);
+        return;
+    }
+    if fs::rename(&tmp_bin, &bin_path).is_err() {
+        let _ = fs::remove_file(&tmp_bin);
+        let _ = fs::remove_file(&tmp_meta);
+        let _ = fs::remove_file(&tmp_b3);
+        return;
+    }
+    if fs::rename(&tmp_meta, &meta_path).is_err() {
+        let _ = fs::remove_file(&tmp_meta);
+        let _ = fs::remove_file(&tmp_b3);
+        return;
+    }
+    if fs::rename(&tmp_b3, &b3_path).is_err() {
+        let _ = fs::remove_file(&tmp_b3);
+    }
+}
+
+fn write_output_bytes(out_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create `{}`: {e}", parent.display()))?;
+        }
+    }
+    fs::write(out_path, bytes).map_err(|e| format!("write `{}`: {e}", out_path.display()))
+}
+
 /// Compiles `!N3` or `!N2` source directly into a native OS binary (`ELF64`, `Mach-O 64`,
 /// or `PE32+`) on ANY host without LLVM, Clang, or external linkers, writing to `out_path`.
+///
+/// Uses the default persistent cache directory unless `NOESIS_NO_CACHE` is set.
 pub fn compile_zero_llvm_target(
     src: &str,
     target: NativeTarget,
     kind: NativeOutputKind,
     out_path: &Path,
+) -> Result<NativeBuildReport, String> {
+    compile_zero_llvm_target_with_cache(src, target, kind, out_path, None, !cache_disabled_by_env())
+}
+
+/// Compiles `!N3` or `!N2` source directly into a native OS binary (`ELF64`, `Mach-O 64`,
+/// or `PE32+`) on ANY host without LLVM, Clang, or external linkers, writing to `out_path`,
+/// with explicit persistent cache control (`cache_dir`, `use_cache`).
+pub fn compile_zero_llvm_target_with_cache(
+    src: &str,
+    target: NativeTarget,
+    kind: NativeOutputKind,
+    out_path: &Path,
+    cache_dir: Option<&Path>,
+    use_cache: bool,
 ) -> Result<NativeBuildReport, String> {
     let t0 = Instant::now();
     let n2_src = if is_n3_source(src) {
@@ -146,18 +340,21 @@ pub fn compile_zero_llvm_target(
     if target == NativeTarget::LinuxX64 && kind == NativeOutputKind::SharedLib {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            let (so_bytes, compile_us) =
-                crate::selfhost::native::compile_n2_zero_llvm_so(&n2_src, out_path)
-                    .map_err(|e| e.to_string())?;
+            let report = crate::selfhost::native::compile_n2_zero_llvm_so_with_cache(
+                &n2_src, out_path, cache_dir, use_cache,
+            )
+            .map_err(|e| e.to_string())?;
             return Ok(NativeBuildReport {
                 target,
                 kind,
-                total_bytes: so_bytes,
+                total_bytes: report.so_bytes,
                 text_file_offset: 0,
                 text_size: 0,
                 neon_insts: 0,
-                compile_us,
+                compile_us: report.compile_us,
                 exported_symbols: Vec::new(),
+                stage2_cache_hit: report.stage2_cache_hit,
+                artifact_cache_hit: report.artifact_cache_hit,
             });
         }
     }
@@ -166,6 +363,43 @@ pub fn compile_zero_llvm_target(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("noesis_module");
+
+    // Mach-O (`@rpath/<file_name>`) and PE32+ (export table DLL name) embed `file_name` in headers.
+    let embed_name = match target {
+        NativeTarget::LinuxX64 | NativeTarget::LinuxAarch64 => "",
+        NativeTarget::MacOsArm64
+        | NativeTarget::MacOsX64
+        | NativeTarget::WindowsX64
+        | NativeTarget::WindowsArm64 => file_name,
+    };
+
+    let cache_lookup = if use_cache {
+        let resolved_root = cache_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_cache_dir);
+        let art_dir = resolved_root.join("native_artifacts");
+        let canon_src = normalize_source_for_early_cutoff(&n2_src);
+        let art_key =
+            native_artifact_cache_key("native-multi-v1", target, kind, embed_name, &canon_src);
+        if let Some((cached_bytes, meta)) = read_cached_multi_verified(&art_dir, &art_key, target) {
+            write_output_bytes(out_path, &cached_bytes)?;
+            return Ok(NativeBuildReport {
+                target,
+                kind,
+                total_bytes: cached_bytes.len(),
+                text_file_offset: meta.text_file_offset,
+                text_size: meta.text_size,
+                neon_insts: meta.neon_insts,
+                compile_us: t0.elapsed().as_micros() as u64,
+                exported_symbols: meta.exported_symbols,
+                stage2_cache_hit: false,
+                artifact_cache_hit: true,
+            });
+        }
+        Some((art_dir, art_key))
+    } else {
+        None
+    };
 
     let (emitted, neon_insts) = match target {
         NativeTarget::LinuxAarch64 => {
@@ -249,14 +483,17 @@ pub fn compile_zero_llvm_target(
         }
     };
 
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create `{}`: {e}", parent.display()))?;
-        }
+    if let Some((art_dir, art_key)) = cache_lookup {
+        let meta = CachedMultiMeta {
+            text_file_offset: emitted.text_file_offset,
+            text_size: emitted.text_size,
+            neon_insts,
+            exported_symbols: emitted.exported_symbols.clone(),
+        };
+        write_cached_multi_atomic(&art_dir, &art_key, target, &emitted.bytes, &meta);
     }
-    fs::write(out_path, &emitted.bytes)
-        .map_err(|e| format!("write `{}`: {e}", out_path.display()))?;
+
+    write_output_bytes(out_path, &emitted.bytes)?;
 
     Ok(NativeBuildReport {
         target,
@@ -267,5 +504,7 @@ pub fn compile_zero_llvm_target(
         neon_insts,
         compile_us: t0.elapsed().as_micros() as u64,
         exported_symbols: emitted.exported_symbols,
+        stage2_cache_hit: false,
+        artifact_cache_hit: false,
     })
 }

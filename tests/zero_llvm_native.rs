@@ -528,3 +528,369 @@ fn cli_build_backend_native_succeeds_with_empty_path_and_loads_via_dlopen() {
 
     let _ = fs::remove_file(&out_so);
 }
+
+#[test]
+fn cli_build_persistent_cache_accelerates_native_and_llvm_with_empty_path_on_warm_hit() {
+    let bin = env!("CARGO_BIN_EXE_noesis");
+    let pid = std::process::id();
+    let work_dir = std::env::temp_dir().join(format!("noesis_cli_cache_test_{pid}"));
+    let cache_dir = work_dir.join("cache");
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let src_path = work_dir.join("kernel.noe");
+    let out_native = work_dir.join("kernel_native.so");
+    let out_llvm = work_dir.join("kernel_llvm.so");
+    let src_v1 = r#"!N2
+fn add_const %0:u64 -> u64
+  %1:u64 = add %0 41
+  ret %1
+end
+"#;
+    fs::write(&src_path, src_v1).unwrap();
+
+    // 1. Native backend cold run populates persistent stage2.so + native artifact cache.
+    let n1 = Command::new(bin)
+        .env("PATH", "")
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "-o",
+            out_native.to_str().unwrap(),
+            "--backend",
+            "native",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("native cold build failed");
+    assert!(
+        n1.status.success(),
+        "native cold build failed: {}",
+        String::from_utf8_lossy(&n1.stderr)
+    );
+    let n1_out = String::from_utf8_lossy(&n1.stdout);
+    assert!(
+        n1_out.contains("cache=cold-populated"),
+        "expected cold-populated, got: {n1_out}"
+    );
+
+    // 2. Real semantic edit misses artifact cache but HITS persistent stage2.so cache!
+    let src_v2 = r#"!N2
+fn add_const %0:u64 -> u64
+  %1:u64 = add %0 42
+  ret %1
+end
+"#;
+    fs::write(&src_path, src_v2).unwrap();
+    let n2 = Command::new(bin)
+        .env("PATH", "")
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "-o",
+            out_native.to_str().unwrap(),
+            "--backend",
+            "native",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("native stage2-hit build failed");
+    assert!(
+        n2.status.success(),
+        "native stage2-hit build failed: {}",
+        String::from_utf8_lossy(&n2.stderr)
+    );
+    let n2_out = String::from_utf8_lossy(&n2.stdout);
+    assert!(
+        n2_out.contains("cache=stage2-hit"),
+        "expected stage2-hit, got: {n2_out}"
+    );
+
+    // 3. Comment-only edit HITS native artifact cache via early-cutoff!
+    let src_v2_comment = format!("// comment-only edit\n\n{src_v2}\n// footer\n");
+    fs::write(&src_path, &src_v2_comment).unwrap();
+    let n3 = Command::new(bin)
+        .env("PATH", "")
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "-o",
+            out_native.to_str().unwrap(),
+            "--backend",
+            "native",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("native artifact-hit build failed");
+    assert!(
+        n3.status.success(),
+        "native artifact-hit build failed: {}",
+        String::from_utf8_lossy(&n3.stderr)
+    );
+    let n3_out = String::from_utf8_lossy(&n3.stdout);
+    assert!(
+        n3_out.contains("cache=artifact-hit"),
+        "expected artifact-hit, got: {n3_out}"
+    );
+
+    // Verify native .so executes correctly with updated constant (10 + 42 == 52).
+    let c_path = CString::new(out_native.to_str().unwrap()).unwrap();
+    unsafe {
+        let handle = dlopen(c_path.as_ptr(), RTLD_NOW);
+        assert!(!handle.is_null(), "dlopen failed on cached native .so");
+        let sym_name = CString::new("noesis_add_const").unwrap();
+        let sym = dlsym(handle, sym_name.as_ptr());
+        assert!(!sym.is_null(), "missing `noesis_add_const` symbol");
+        let f: unsafe extern "C" fn(u64) -> u64 = std::mem::transmute(sym);
+        assert_eq!(f(10), 52);
+        dlclose(handle);
+    }
+
+    // 4 & 5. LLVM backend cold/warm disk cache (skip cleanly if clang is absent on host).
+    if noesis::nir::detect_llvm_clang().is_ok() {
+        let l1 = Command::new(bin)
+            .args([
+                "build",
+                src_path.to_str().unwrap(),
+                "-o",
+                out_llvm.to_str().unwrap(),
+                "--backend",
+                "llvm",
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("llvm cold build failed");
+        assert!(
+            l1.status.success(),
+            "llvm cold build failed: {}",
+            String::from_utf8_lossy(&l1.stderr)
+        );
+        let l1_out = String::from_utf8_lossy(&l1.stdout);
+        assert!(
+            l1_out.contains("cache=miss"),
+            "expected llvm cache=miss, got: {l1_out}"
+        );
+
+        // LLVM comment-only edit hits disk cache even with EMPTY PATH (0 clang invocations!).
+        fs::write(&src_path, format!("// another comment edit\n{src_v2}")).unwrap();
+        let _ = fs::remove_file(&out_llvm);
+        let l2 = Command::new(bin)
+            .env("PATH", "")
+            .args([
+                "build",
+                src_path.to_str().unwrap(),
+                "-o",
+                out_llvm.to_str().unwrap(),
+                "--backend",
+                "llvm",
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("llvm warm build failed");
+        assert!(
+            l2.status.success(),
+            "llvm warm cache hit should not require clang on PATH! stderr: {}",
+            String::from_utf8_lossy(&l2.stderr)
+        );
+        let l2_out = String::from_utf8_lossy(&l2.stdout);
+        assert!(
+            l2_out.contains("cache=hit"),
+            "expected llvm cache=hit, got: {l2_out}"
+        );
+        assert!(out_llvm.is_file(), "cached llvm .so was not materialized");
+    }
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn cli_build_native_cache_isolates_targets_and_output_kinds() {
+    use noesis::native_multi::pe_emit::parse_pe_exports;
+    use noesis::release_matrix::inspect::{inspect_object, BinaryFormat, TargetArch};
+
+    let bin = env!("CARGO_BIN_EXE_noesis");
+    let pid = std::process::id();
+    let work_dir = std::env::temp_dir().join(format!("noesis_cli_multi_cache_test_{pid}"));
+    let cache_dir = work_dir.join("cache");
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let src_path = work_dir.join("kernel.noe");
+    let src = r#"!N2
+fn add_seven %0:u64 -> u64
+  %1:u64 = add %0 7
+  ret %1
+end
+"#;
+    fs::write(&src_path, src).unwrap();
+
+    let out_x64 = work_dir.join("k_x64.so");
+    let out_arm64 = work_dir.join("k_arm64.so");
+    let out_win_dll = work_dir.join("k_win.dll");
+    let out_win_exe = work_dir.join("k_win.exe");
+
+    // Compile same source for 4 distinct (target, kind) pairs into the SAME --cache-dir.
+    for (target, out_file) in [
+        ("x86_64", &out_x64),
+        ("aarch64", &out_arm64),
+        ("x86_64-windows", &out_win_dll),
+        ("x86_64-windows", &out_win_exe),
+    ] {
+        let cold = Command::new(bin)
+            .env("PATH", "")
+            .args([
+                "build",
+                src_path.to_str().unwrap(),
+                "--backend",
+                "native",
+                "--target",
+                target,
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "-o",
+                out_file.to_str().unwrap(),
+            ])
+            .output()
+            .expect("cold multi-target build");
+        assert!(
+            cold.status.success(),
+            "cold build failed for {target}/{}: {}",
+            out_file.display(),
+            String::from_utf8_lossy(&cold.stderr)
+        );
+        let cold_out = String::from_utf8_lossy(&cold.stdout);
+        assert!(
+            cold_out.contains("cache=cold-populated"),
+            "expected cold-populated for {target}/{}, got: {cold_out}",
+            out_file.display()
+        );
+    }
+
+    // Verify zero cache collisions across targets and SharedLib vs Executable.
+    let x64_insp = inspect_object(&fs::read(&out_x64).unwrap()).unwrap();
+    assert_eq!(x64_insp.format, BinaryFormat::Elf64);
+    assert_eq!(x64_insp.arch, TargetArch::X86_64);
+
+    let arm64_insp = inspect_object(&fs::read(&out_arm64).unwrap()).unwrap();
+    assert_eq!(arm64_insp.format, BinaryFormat::Elf64);
+    assert_eq!(arm64_insp.arch, TargetArch::Aarch64);
+
+    let dll_info = parse_pe_exports(&fs::read(&out_win_dll).unwrap()).unwrap();
+    assert!(dll_info.is_dll);
+    let exe_info = parse_pe_exports(&fs::read(&out_win_exe).unwrap()).unwrap();
+    assert!(!exe_info.is_dll);
+
+    // Warm rebuild for aarch64 hits artifact cache; --no-cache reports cache=off.
+    let warm_arm = Command::new(bin)
+        .env("PATH", "")
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "--backend",
+            "native",
+            "--target",
+            "aarch64",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "-o",
+            out_arm64.to_str().unwrap(),
+        ])
+        .output()
+        .expect("warm aarch64 build");
+    assert!(warm_arm.status.success());
+    let warm_arm_out = String::from_utf8_lossy(&warm_arm.stdout);
+    assert!(
+        warm_arm_out.contains("cache=artifact-hit"),
+        "expected artifact-hit for warm aarch64, got: {warm_arm_out}"
+    );
+
+    let no_cache = Command::new(bin)
+        .env("PATH", "")
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "--backend",
+            "native",
+            "--target",
+            "aarch64",
+            "--no-cache",
+            "-o",
+            out_arm64.to_str().unwrap(),
+        ])
+        .output()
+        .expect("no-cache aarch64 build");
+    assert!(no_cache.status.success());
+    let no_cache_out = String::from_utf8_lossy(&no_cache.stdout);
+    assert!(
+        no_cache_out.contains("cache=off"),
+        "expected cache=off with --no-cache, got: {no_cache_out}"
+    );
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn cli_build_llvm_query_db_supports_n3_submodules() {
+    if noesis::nir::detect_llvm_clang().is_err() {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_noesis");
+    let pid = std::process::id();
+    let work_dir = std::env::temp_dir().join(format!("noesis_cli_n3_submod_test_{pid}"));
+    let cache_dir = work_dir.join("cache");
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir).unwrap();
+
+    // Transitive !N3 submodule imported by a !N2 root module.
+    fs::write(
+        work_dir.join("math_n3.noe"),
+        r#"!N3
+pub fn triple(x: u64) -> u64 {
+    ret x * 3
+}
+"#,
+    )
+    .unwrap();
+    let root_path = work_dir.join("root_n2.noe");
+    fs::write(
+        &root_path,
+        r#"!N2
+use math_n3 triple
+
+fn call_triple %0:u64 -> u64
+  %1:u64 = call triple %0
+  ret %1
+end
+"#,
+    )
+    .unwrap();
+
+    let out_so = work_dir.join("root_n2.so");
+    let build = Command::new(bin)
+        .args([
+            "build",
+            root_path.to_str().unwrap(),
+            "-o",
+            out_so.to_str().unwrap(),
+            "--backend",
+            "llvm",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("llvm build with !N3 submodule");
+    assert!(
+        build.status.success(),
+        "llvm build with !N3 submodule failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(out_so.is_file());
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
