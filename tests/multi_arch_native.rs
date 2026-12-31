@@ -283,8 +283,11 @@ fn f32_dot(a: ro<f32>, b: ro<f32>, n: usize) -> f32 {
         .iter()
         .any(|(n, _)| n == "noesis_f32_dot"));
     let f_pe_arm = run_file_cmd(&pe_arm_dll);
+    let f_pe_arm_lc = f_pe_arm.to_ascii_lowercase();
     assert!(
-        f_pe_arm.contains("PE32+") && f_pe_arm.contains("DLL") && f_pe_arm.contains("Aarch64"),
+        f_pe_arm.contains("PE32+")
+            && f_pe_arm.contains("DLL")
+            && (f_pe_arm_lc.contains("aarch64") || f_pe_arm_lc.contains("arm64")),
         "unexpected file(1) for PE32+ arm64 DLL: {f_pe_arm}"
     );
 
@@ -331,36 +334,41 @@ fn f32_dot(a: ro<f32>, b: ro<f32>, n: usize) -> f32 {
     .unwrap();
 
     let bin = env!("CARGO_BIN_EXE_noesis");
-    let cases = [
+    let cases: [(&str, &str, &str, &[&str]); 6] = [
         (
             "x86_64",
             "out_linux_x64.so",
             "ELF 64-bit LSB shared object",
-            "x86-64",
+            &["x86-64"],
         ),
         (
             "aarch64",
             "out_linux_arm64.so",
             "ELF 64-bit LSB shared object",
-            "ARM aarch64",
+            &["aarch64", "arm64"],
         ),
         (
             "aarch64-macos",
             "out_macos_arm64.dylib",
             "Mach-O 64-bit",
-            "arm64",
+            &["arm64", "aarch64"],
         ),
         (
             "x86_64-macos",
             "out_macos_x64.dylib",
             "Mach-O 64-bit",
-            "x86_64",
+            &["x86_64"],
         ),
-        ("x86_64-windows", "out_win_x64.dll", "PE32+", "x86-64"),
-        ("aarch64-windows", "out_win_arm64.dll", "PE32+", "Aarch64"),
+        ("x86_64-windows", "out_win_x64.dll", "PE32+", &["x86-64"]),
+        (
+            "aarch64-windows",
+            "out_win_arm64.dll",
+            "PE32+",
+            &["aarch64", "arm64"],
+        ),
     ];
 
-    for (target, fname, expect_fmt, expect_arch) in cases {
+    for (target, fname, expect_fmt, expect_arches) in cases {
         let out_file = tmp.join(fname);
         // Empty PATH proves ZERO clang, ZERO llvm, ZERO ld, ZERO link.exe invocations!
         let run = Command::new(bin)
@@ -388,9 +396,11 @@ fn f32_dot(a: ro<f32>, b: ro<f32>, n: usize) -> f32 {
             .output()
             .expect("run /usr/bin/file");
         let desc_txt = String::from_utf8_lossy(&desc.stdout).trim().to_string();
+        let desc_lc = desc_txt.to_ascii_lowercase();
+        let arch_ok = expect_arches.iter().any(|a| desc_lc.contains(a));
         assert!(
-            desc_txt.contains(expect_fmt) && desc_txt.contains(expect_arch),
-            "target `{target}` produced unexpected binary `{desc_txt}` (expected `{expect_fmt}` + `{expect_arch}`)"
+            desc_txt.contains(expect_fmt) && arch_ok,
+            "target `{target}` produced unexpected binary `{desc_txt}` (expected `{expect_fmt}` + one of `{expect_arches:?}`)"
         );
     }
 
