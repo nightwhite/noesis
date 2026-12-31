@@ -377,6 +377,65 @@ impl JitModule {
         self.memory.entry_ptr(self.functions[idx].code_offset)
     }
 
+    /// Alias for [`Self::lookup_ptr`]: retrieves the raw executable System V AMD64 C-ABI
+    /// function pointer for `name`, if present.
+    pub fn fn_ptr(&self, name: &str) -> Option<*const u8> {
+        self.lookup_ptr(name)
+    }
+
+    /// Safely invokes a Stage-0 compiler C-ABI entrypoint with signature
+    /// `fn(ro<u8>, mut<u8>, arena) -> i64` directly via its native function pointer
+    /// `(src_ptr, src_len, out_ptr, out_len, arena_ptr, arena_len) -> i64`.
+    ///
+    /// Verifies exact NIR parameter and return types before calling so no ABI mismatch
+    /// can occur.
+    pub fn call_compiler_entry(
+        &self,
+        fn_name: &str,
+        src: &[u8],
+        out: &mut [u8],
+        arena: &mut [u8],
+    ) -> Result<i64, JitError> {
+        let &idx = self
+            .fn_index
+            .get(fn_name)
+            .ok_or_else(|| JitError::FunctionNotFound(fn_name.to_string()))?;
+        let meta = &self.functions[idx];
+        let expected_params = [
+            NirType::RoSlice(ScalarType::U8),
+            NirType::MutSlice(ScalarType::U8),
+            NirType::Arena,
+        ];
+        if meta.params.as_slice() != expected_params
+            || meta.ret_type != NirType::Scalar(ScalarType::I64)
+        {
+            return Err(JitError::AbiMismatch(format!(
+                "function `{fn_name}` does not match compiler entry ABI `(ro<u8>, mut<u8>, arena) -> i64`"
+            )));
+        }
+        let raw_ptr = self
+            .memory
+            .entry_ptr(meta.code_offset)
+            .ok_or_else(|| JitError::FunctionNotFound(fn_name.to_string()))?;
+        type CompilerEntryFn =
+            unsafe extern "C" fn(*const u8, usize, *mut u8, usize, *mut u8, usize) -> i64;
+        // SAFETY: `raw_ptr` points to W^X-finalized System V AMD64 machine code owned by
+        // `self.memory`, and we verified exact `(ro<u8>, mut<u8>, arena) -> i64` C-ABI parity
+        // (`RDI=src_ptr, RSI=src_len, RDX=out_ptr, RCX=out_len, R8=arena_ptr, R9=arena_len`).
+        let ret = unsafe {
+            let f: CompilerEntryFn = std::mem::transmute(raw_ptr);
+            f(
+                src.as_ptr(),
+                src.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                arena.as_mut_ptr(),
+                arena.len(),
+            )
+        };
+        Ok(ret)
+    }
+
     /// Compilation latency in microseconds.
     pub fn compile_time_us(&self) -> u64 {
         self.compile_time_us

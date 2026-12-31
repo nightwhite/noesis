@@ -1,0 +1,2832 @@
+!N2
+
+// =============================================================================
+// `selfhost/native_x64/codegen.noe` — Full System V AMD64 Native x86_64
+// Code Generator for `!N2` Functions (Zero-LLVM, Self-Hosting)
+// =============================================================================
+// Pure `!N2` (0 `unsafe`, 0 `trusted`, 100% statically proven bounds).
+// Uses `opt_regalloc` (top-5 callee-saved GPR pinning + constant folding +
+// power-of-2 strength reduction + AVX-512 hot-loop pattern classification) and
+// dispatches matched `reduce_add` kernels directly to `simd_emit`.
+//
+// `st: mut<usize>` codegen fields (in addition to `buf`/`lexer`/`opt_regalloc`):
+//   st[23] = epilogue_lbl
+//   st[24] = default_ret_lbl (guard / mul_checked / arena_alloc OOM exit)
+//   st[25] = blk_depth (structured block stack depth in `blk_stk`, 0..63)
+//
+// `blk_stk: mut<usize>` (len >= 512 = 64 levels x 8 words):
+//   [0] = kind (1=if_cond, 2=for_range/par_for, 3=while_lt, 4=scalar reduce_*)
+//   [1] = lbl_a (else_lbl / head_lbl)
+//   [2] = lbl_b (end_lbl / exit_lbl)
+//   [3] = aux   (has_else / step_lbl / head_lbl / reduce_op 0..3)
+//   [4] = reg_a (iv_reg for for_range / dst_reg for reduce_*)
+//   [5] = reg_b (iv_reg for reduce_*)
+// =============================================================================
+
+use buf buf_pos
+use buf put_u8
+use buf fresh_lbl
+use buf lbl_bind
+use buf reloc_add
+use buf reloc_apply_local
+
+use x64_enc emit_rex
+use x64_enc emit_modrm_reg
+use x64_enc x64_push
+use x64_enc x64_pop
+use x64_enc x64_ret
+use x64_enc x64_jmp_rel32
+use x64_enc x64_jcc_rel32
+use x64_enc x64_call_rel32
+use x64_enc x64_mov_rr
+use x64_enc x64_mov32_rr
+use x64_enc x64_mov_ri32
+use x64_enc x64_mov_ri64
+use x64_enc x64_lea_disp
+use x64_enc x64_load64
+use x64_enc x64_store64
+use x64_enc x64_load_idx
+use x64_enc x64_store_idx
+use x64_enc x64_alu64_rr
+use x64_enc x64_alu64_ri32
+use x64_enc x64_imul64_rr
+use x64_enc x64_cqo
+use x64_enc x64_idiv64
+use x64_enc x64_div64
+use x64_enc x64_neg64
+use x64_enc x64_not64
+use x64_enc x64_shift64_cl
+use x64_enc x64_shift64_imm
+use x64_enc x64_setcc
+use x64_enc x64_cmovcc
+use x64_enc x64_test64_rr
+use x64_enc x64_popcnt64
+use x64_enc x64_movzx_r8
+use x64_enc x64_movzx_r16
+use x64_enc x64_movsx_r8
+use x64_enc x64_movsx_r16
+use x64_enc x64_movsxd
+use x64_enc x64_movq_xmm_gpr
+use x64_enc x64_movq_gpr_xmm
+use x64_enc x64_movd_xmm_gpr
+use x64_enc x64_movd_gpr_xmm
+use x64_enc x64_movss_load
+use x64_enc x64_movss_store
+use x64_enc x64_movsd_load
+use x64_enc x64_movsd_store
+use x64_enc x64_movss_load_idx
+use x64_enc x64_movss_store_idx
+use x64_enc x64_movsd_load_idx
+use x64_enc x64_movsd_store_idx
+use x64_enc x64_sse_binop
+use x64_enc x64_ucomis
+use x64_enc x64_cvtsi2fp
+use x64_enc x64_cvtfp2si
+use x64_enc x64_cvtss2sd
+use x64_enc x64_cvtsd2ss
+use x64_enc x64_sqrts
+use x64_enc x64_xorps_rr
+
+use lexer next_line_tokens
+use lexer pack_tok_lo
+use lexer pack_tok_hi
+use lexer parse_reg_tok
+use lexer parse_reg_ty_tok
+use lexer parse_i64_lit
+use lexer parse_f32_lit_bits
+use lexer find_fn
+
+use opt_regalloc is_pow2_shift
+use opt_regalloc analyze_function
+use opt_regalloc classify_reduce_loop
+
+use simd_emit emit_reduce_simd
+
+// =============================================================================
+// 1. Metadata, Stack Frame, Register & Operand Helpers
+// =============================================================================
+
+// Compute `[rbp + disp]` byte offset for vreg's primary 8-byte stack slot.
+fn cg_slot_disp %0:ro<u8> %1:ro<usize> %2:usize -> i32
+  %3:usize = len %0
+  %4:usize = len %1
+  guard <= 16384 %3
+  guard <= 32 %4
+  %5:usize = ld %1 18 // saved_count
+  var %6:usize = 0
+  %7:bool = lt %2 2048
+  if_cond %7
+    %8:usize = mul %2 8
+    %9:usize = add %8 4
+    %10:usize = add %8 5
+    %11:u8 = ld %0 %9
+    %12:u8 = ld %0 %10
+    %13:usize = cast usize %11
+    %14:usize = cast usize %12
+    %15:usize = shl %14 8
+    %16:usize = or %13 %15
+    set %6 = %16
+  end
+  %17:usize = add %5 1
+  %18:usize = add %17 %6
+  %19:usize = mul %18 8
+  %20:i64 = cast i64 %19
+  %21:i64 = neg %20
+  %22:i32 = cast i32 %21
+  ret %22
+end
+
+// Return vreg type tag (`reg_meta[vreg*8]`, or 0 if out of range).
+fn cg_vreg_ty %0:ro<u8> %1:usize -> u8
+  %2:usize = len %0
+  guard <= 16384 %2
+  %3:bool = lt %1 2048
+  if_cond %3
+    %4:usize = mul %1 8
+    %5:u8 = ld %0 %4
+    ret %5
+  end
+  ret 0
+end
+
+// Return byte size (1, 2, 4, or 8) for scalar type tag `1..12`.
+fn cg_scalar_bytes %0:u8 -> u8
+  %1:bool = eq %0 1
+  %2:bool = eq %0 5
+  %3:bool = eq %0 12
+  %4:bool = or %1 %2
+  %5:bool = or %4 %3
+  if_cond %5
+    ret 1
+  end
+  %6:bool = eq %0 2
+  %7:bool = eq %0 6
+  %8:bool = or %6 %7
+  if_cond %8
+    ret 2
+  end
+  %9:bool = eq %0 3
+  %10:bool = eq %0 7
+  %11:bool = eq %0 10
+  %12:bool = or %9 %10
+  %13:bool = or %12 %11
+  if_cond %13
+    ret 4
+  end
+  ret 8
+end
+
+// Map System V AMD64 GP argument index `0..5` -> x86_64 register encoding.
+fn cg_abi_gp_reg %0:usize -> u8
+  %1:bool = eq %0 0
+  if_cond %1
+    ret 7 // RDI
+  end
+  %2:bool = eq %0 1
+  if_cond %2
+    ret 6 // RSI
+  end
+  %3:bool = eq %0 2
+  if_cond %3
+    ret 2 // RDX
+  end
+  %4:bool = eq %0 3
+  if_cond %4
+    ret 1 // RCX
+  end
+  %5:bool = eq %0 4
+  if_cond %5
+    ret 8 // R8
+  end
+  ret 9 // R9
+end
+
+// Emit `jmp lbl_id` with kind=0 local relocation.
+fn cg_jmp_lbl %0:mut<u8> %1:mut<usize> %2:mut<usize> %3:usize -> void
+  %4:usize = call x64_jmp_rel32 %0 %1
+  call reloc_add %2 %1 %4 %3 0
+  ret
+end
+
+// Emit `jcc lbl_id` with kind=0 local relocation.
+fn cg_jcc_lbl %0:mut<u8> %1:mut<usize> %2:mut<usize> %3:u8 %4:usize -> void
+  %5:usize = call x64_jcc_rel32 %0 %1 %3
+  call reloc_add %2 %1 %5 %4 0
+  ret
+end
+
+// Canonicalize 64-bit GPR to exact sign/zero extension for `!N2` scalar type tag.
+fn cg_canon_gp %0:mut<u8> %1:mut<usize> %2:u8 %3:u8 -> void
+  %4:bool = eq %3 1 // i8
+  if_cond %4
+    call x64_movsx_r8 %0 %1 %2 %2
+    ret
+  end
+  %5:bool = eq %3 2 // i16
+  if_cond %5
+    call x64_movsx_r16 %0 %1 %2 %2
+    ret
+  end
+  %6:bool = eq %3 3 // i32
+  if_cond %6
+    call x64_movsxd %0 %1 %2 %2
+    ret
+  end
+  %7:bool = eq %3 5 // u8
+  if_cond %7
+    call x64_movzx_r8 %0 %1 %2 %2
+    ret
+  end
+  %8:bool = eq %3 6 // u16
+  if_cond %8
+    call x64_movzx_r16 %0 %1 %2 %2
+    ret
+  end
+  %9:bool = eq %3 7 // u32
+  if_cond %9
+    call x64_mov32_rr %0 %1 %2 %2
+    ret
+  end
+  %10:bool = eq %3 12 // bool
+  if_cond %10
+    call x64_alu64_ri32 %0 %1 4 %2 1
+    ret
+  end
+  ret
+end
+
+// Try to resolve an operand token (constant-folded vreg or int/bool literal) into `st[12]`.
+fn cg_try_const %0:ro<u8> %1:usize %2:usize %3:ro<u8> %4:ro<usize> %5:mut<usize> -> bool
+  %6:usize = len %3
+  %7:usize = len %4
+  %8:usize = len %5
+  guard <= 16384 %6
+  guard <= 2048 %7
+  guard <= 32 %8
+  %9:i64 = call parse_reg_tok %0 %1 %2
+  %10:bool = ge %9 0
+  if_cond %10
+    %11:usize = cast usize %9
+    %12:bool = lt %11 2048
+    if_cond %12
+      %13:usize = mul %11 8
+      %14:usize = add %13 1
+      %15:u8 = ld %3 %14
+      %16:u8 = and %15 4 // is_const_i64
+      %17:bool = ne %16 0
+      if_cond %17
+        %18:usize = ld %4 %11
+        st %5 12 %18
+        ret true
+      end
+    end
+    ret false
+  end
+  %19:bool = call parse_i64_lit %0 %1 %2 %5
+  ret %19
+end
+
+// Load a GP vreg (constant-folded, pinned callee-saved GPR, or stack slot) into `dst_gpr`.
+fn cg_load_gp_vreg %0:mut<u8> %1:mut<usize> %2:ro<u8> %3:ro<usize> %4:u8 %5:usize -> void
+  %6:usize = len %2
+  %7:usize = len %3
+  guard <= 16384 %6
+  guard <= 2048 %7
+  %8:bool = lt %5 2048
+  if_cond %8
+    %9:usize = mul %5 8
+    %10:usize = add %9 1
+    %11:usize = add %9 2
+    %12:u8 = ld %2 %10
+    %13:u8 = and %12 4 // is_const_i64
+    %14:bool = ne %13 0
+    if_cond %14
+      %15:usize = ld %3 %5
+      %16:u64 = cast u64 %15
+      call x64_mov_ri64 %0 %1 %4 %16
+      ret
+    end
+    %17:u8 = and %12 16 // is_pinned_gpr
+    %18:bool = ne %17 0
+    if_cond %18
+      %19:u8 = ld %2 %11
+      call x64_mov_rr %0 %1 %4 %19
+      ret
+    end
+  end
+  %20:i32 = call cg_slot_disp %2 %1 %5
+  call x64_load64 %0 %1 %4 5 %20
+  ret
+end
+
+// Store `src_gpr` into a GP vreg (pinned callee-saved GPR or stack slot).
+fn cg_store_gp_vreg %0:mut<u8> %1:mut<usize> %2:ro<u8> %3:usize %4:u8 -> void
+  %5:usize = len %2
+  guard <= 16384 %5
+  %6:bool = lt %3 2048
+  if_cond %6
+    %7:usize = mul %3 8
+    %8:usize = add %7 1
+    %9:usize = add %7 2
+    %10:u8 = ld %2 %8
+    %11:u8 = and %10 16 // is_pinned_gpr
+    %12:bool = ne %11 0
+    if_cond %12
+      %13:u8 = ld %2 %9
+      call x64_mov_rr %0 %1 %13 %4
+      ret
+    end
+  end
+  %14:i32 = call cg_slot_disp %2 %1 %3
+  call x64_store64 %0 %1 5 %14 %4
+  ret
+end
+
+// Load a GP operand token (`%r` or integer/bool literal) into `dst_gpr`.
+fn cg_load_gp_op %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:ro<u8> %4:ro<usize> %5:usize %6:usize %7:u8 -> void
+  %8:usize = len %2
+  guard <= 32 %8
+  %9:i64 = call parse_reg_tok %0 %5 %6
+  %10:bool = ge %9 0
+  if_cond %10
+    %11:usize = cast usize %9
+    call cg_load_gp_vreg %1 %2 %3 %4 %7 %11
+    ret
+  end
+  %12:bool = call parse_i64_lit %0 %5 %6 %2
+  if_cond %12
+    %13:usize = ld %2 12
+    %14:u64 = cast u64 %13
+    call x64_mov_ri64 %1 %2 %7 %14
+    ret
+  end
+  call x64_mov_ri32 %1 %2 %7 0
+  ret
+end
+
+// Load a scalar float operand token (`%r` or float literal) into `dst_xmm` (clobbers RAX on literal).
+fn cg_load_fp_op %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:ro<u8> %4:usize %5:usize %6:bool %7:u8 -> void
+  %8:i64 = call parse_reg_tok %0 %4 %5
+  %9:bool = ge %8 0
+  if_cond %9
+    %10:usize = cast usize %8
+    %11:i32 = call cg_slot_disp %3 %2 %10
+    if_cond %6
+      call x64_movsd_load %1 %2 %7 5 %11
+    else_br
+      call x64_movss_load %1 %2 %7 5 %11
+    end
+    ret
+  end
+  %12:i64 = call parse_f32_lit_bits %0 %4 %5
+  %13:bool = ge %12 0
+  if_cond %13
+    %14:u32 = cast u32 %12
+    call x64_mov_ri32 %1 %2 0 %14
+    call x64_movd_xmm_gpr %1 %2 %7 0
+    if_cond %6
+      call x64_cvtss2sd %1 %2 %7 %7
+    end
+    ret
+  end
+  call x64_xorps_rr %1 %2 %7 %7
+  ret
+end
+
+// =============================================================================
+// 2. Function Prologue, Epilogue & System V AMD64 ABI Call Emitter
+// =============================================================================
+
+// Emit function prologue, push used callee-saved GPRs, allocate 16B-aligned frame,
+// and spill incoming System V AMD64 params (ordered vreg IDs in `blk_stk[0..param_cnt]`).
+fn cg_emit_prologue %0:mut<u8> %1:mut<usize> %2:ro<u8> %3:ro<usize> -> void
+  %4:usize = len %1
+  %5:usize = len %2
+  %6:usize = len %3
+  guard <= 32 %4
+  guard <= 16384 %5
+  guard <= 512 %6
+  call x64_push %0 %1 5       // push rbp
+  call x64_mov_rr %0 %1 5 4   // mov rbp, rsp
+
+  // Push only callee-saved GPRs marked in `st[14]` in fixed order: RBX, R12..R15
+  %7:usize = ld %1 14 // callee_saved_mask
+  %8:usize = and %7 8 // bit 3 = RBX
+  %9:bool = ne %8 0
+  if_cond %9
+    call x64_push %0 %1 3
+  end
+  %10:usize = and %7 4096 // bit 12 = R12
+  %11:bool = ne %10 0
+  if_cond %11
+    call x64_push %0 %1 12
+  end
+  %12:usize = and %7 8192 // bit 13 = R13
+  %13:bool = ne %12 0
+  if_cond %13
+    call x64_push %0 %1 13
+  end
+  %14:usize = and %7 16384 // bit 14 = R14
+  %15:bool = ne %14 0
+  if_cond %15
+    call x64_push %0 %1 14
+  end
+  %16:usize = and %7 32768 // bit 15 = R15
+  %17:bool = ne %16 0
+  if_cond %17
+    call x64_push %0 %1 15
+  end
+
+  // Allocate 16-byte-aligned stack frame below saved callee-saved GPRs
+  %18:usize = ld %1 13 // frame_slots
+  %19:usize = ld %1 18 // saved_count
+  %20:usize = add %18 %19
+  %21:usize = and %20 1
+  %22:usize = add %20 %21 // even total slots -> RSP % 16 == 0
+  %23:bool = gt %22 %19
+  if_cond %23
+    %24:usize = sub %22 %19
+    %25:usize = mul %24 8
+    %26:i32 = cast i32 %25
+    call x64_alu64_ri32 %0 %1 5 4 %26 // sub rsp, sub_bytes
+  end
+
+  // Spill incoming System V AMD64 params to their home GPRs / stack slots
+  %27:usize = ld %1 16 // param_count
+  var %28:usize = 0 // gp_idx
+  var %29:usize = 0 // fp_idx
+  var %30:usize = 0 // stk_off (bytes above rbp+16)
+  for_range %31 0 %27
+    %32:bool = lt %31 512
+    if_cond %32
+      %33:usize = ld %3 %31 // param vreg
+      %34:u8 = call cg_vreg_ty %2 %33
+      %35:i32 = call cg_slot_disp %2 %1 %33
+      %36:bool = eq %34 10 // f32
+      %37:bool = eq %34 11 // f64
+      %38:bool = or %36 %37
+      if_cond %38
+        %39:bool = lt %29 8
+        if_cond %39
+          %40:u8 = cast u8 %29
+          if_cond %37
+            call x64_movsd_store %0 %1 5 %35 %40
+          else_br
+            call x64_movss_store %0 %1 5 %35 %40
+          end
+          %41:usize = add %29 1
+          set %29 = %41
+        else_br
+          %42:usize = add 16 %30
+          %43:i32 = cast i32 %42
+          call x64_load64 %0 %1 0 5 %43
+          call x64_store64 %0 %1 5 %35 0
+          %44:usize = add %30 8
+          set %30 = %44
+        end
+      else_br
+        %45:bool = ge %34 16 // slice or arena (2 GP pieces: ptr, len/rem)
+        if_cond %45
+          // Piece 0: ptr -> [rbp + disp]
+          %46:bool = lt %28 6
+          if_cond %46
+            %47:u8 = call cg_abi_gp_reg %28
+            call x64_store64 %0 %1 5 %35 %47
+            %48:usize = add %28 1
+            set %28 = %48
+          else_br
+            %49:usize = add 16 %30
+            %50:i32 = cast i32 %49
+            call x64_load64 %0 %1 0 5 %50
+            call x64_store64 %0 %1 5 %35 0
+            %51:usize = add %30 8
+            set %30 = %51
+          end
+          // Piece 1: len/rem -> [rbp + disp - 8]
+          %52:i32 = sub %35 8
+          %53:bool = lt %28 6
+          if_cond %53
+            %54:u8 = call cg_abi_gp_reg %28
+            call x64_store64 %0 %1 5 %52 %54
+            %55:usize = add %28 1
+            set %28 = %55
+          else_br
+            %56:usize = add 16 %30
+            %57:i32 = cast i32 %56
+            call x64_load64 %0 %1 0 5 %57
+            call x64_store64 %0 %1 5 %52 0
+            %58:usize = add %30 8
+            set %30 = %58
+          end
+        else_br
+          // Scalar integer / bool param
+          %59:bool = lt %28 6
+          if_cond %59
+            %60:u8 = call cg_abi_gp_reg %28
+            call x64_mov_rr %0 %1 0 %60
+            %61:usize = add %28 1
+            set %28 = %61
+          else_br
+            %62:usize = add 16 %30
+            %63:i32 = cast i32 %62
+            call x64_load64 %0 %1 0 5 %63
+            %64:usize = add %30 8
+            set %30 = %64
+          end
+          call cg_canon_gp %0 %1 0 %34
+          call cg_store_gp_vreg %0 %1 %2 %33 0
+        end
+      end
+    end
+  end
+  ret
+end
+
+// Emit default-return (guard/OOM) exit and shared epilogue restoring callee-saved GPRs.
+fn cg_emit_epilogue %0:mut<u8> %1:mut<usize> %2:mut<usize> -> void
+  %3:usize = len %1
+  guard <= 32 %3
+  %4:usize = ld %1 24 // default_ret_lbl
+  %5:usize = call buf_pos %1
+  call lbl_bind %2 %4 %5
+  %6:usize = ld %1 17 // ret_type_tag
+  %7:bool = eq %6 10
+  %8:bool = eq %6 11
+  %9:bool = or %7 %8
+  if_cond %9
+    call x64_xorps_rr %0 %1 0 0
+  else_br
+    %10:bool = ne %6 13
+    if_cond %10
+      call x64_mov_ri32 %0 %1 0 0
+    end
+  end
+
+  %11:usize = ld %1 23 // epilogue_lbl
+  %12:usize = call buf_pos %1
+  call lbl_bind %2 %11 %12
+  %13:usize = ld %1 18 // saved_count
+  %14:usize = mul %13 8
+  %15:i64 = cast i64 %14
+  %16:i64 = neg %15
+  %17:i32 = cast i32 %16
+  call x64_lea_disp %0 %1 4 5 %17 // lea rsp, [rbp - saved_bytes]
+
+  // Pop callee-saved GPRs in reverse order: R15, R14, R13, R12, RBX
+  %18:usize = ld %1 14
+  %19:usize = and %18 32768
+  %20:bool = ne %19 0
+  if_cond %20
+    call x64_pop %0 %1 15
+  end
+  %21:usize = and %18 16384
+  %22:bool = ne %21 0
+  if_cond %22
+    call x64_pop %0 %1 14
+  end
+  %23:usize = and %18 8192
+  %24:bool = ne %23 0
+  if_cond %24
+    call x64_pop %0 %1 13
+  end
+  %25:usize = and %18 4096
+  %26:bool = ne %25 0
+  if_cond %26
+    call x64_pop %0 %1 12
+  end
+  %27:usize = and %18 8
+  %28:bool = ne %27 0
+  if_cond %28
+    call x64_pop %0 %1 3
+  end
+  call x64_pop %0 %1 5 // pop rbp
+  call x64_ret %0 %1
+  ret
+end
+
+// Emit an internal function `call` (handles arbitrary >6 GP args, >8 FP args, slices, arenas, 16B stack alignment).
+fn cg_emit_call %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:ro<usize> %4:ro<usize> %5:ro<u8> %6:ro<u8> %7:ro<usize> %8:mut<usize> %9:bool %10:usize -> void
+  %11:usize = len %2
+  %12:usize = len %3
+  %13:usize = len %5
+  guard <= 32 %11
+  guard <= 64 %12
+  guard <= 8192 %13
+  %14:usize = sel %9 3 1 // callee name tok idx
+  %15:usize = add %14 32
+  %16:usize = ld %3 %14
+  %17:usize = ld %3 %15
+  %18:usize = ld %2 4 // fn_count
+  %19:i64 = call find_fn %0 %16 %17 %4 %18
+  %20:bool = lt %19 0
+  if_cond %20
+    st %2 6 2
+    ret
+  end
+  %21:usize = cast usize %19 // fn_idx
+  %22:bool = ge %21 256
+  if_cond %22
+    st %2 6 2
+    ret
+  end
+  %23:usize = mul %21 32
+  %24:usize = add %23 1
+  %25:u8 = ld %5 %23 // ret_ty
+  %26:u8 = ld %5 %24 // nparams
+  %27:usize = cast usize %26
+  %28:usize = add %14 1 // first arg tok idx
+
+  // Pass 1: compute total 8-byte stack slots required for overflow args
+  var %29:usize = 0 // gp_idx
+  var %30:usize = 0 // fp_idx
+  var %31:usize = 0 // stk_slots
+  for_range %32 0 %27
+    %33:bool = lt %32 16
+    if_cond %33
+      %34:usize = add %23 2
+      %35:usize = add %34 %32
+      %36:u8 = ld %5 %35
+      %37:bool = eq %36 10
+      %38:bool = eq %36 11
+      %39:bool = or %37 %38
+      if_cond %39
+        %40:bool = lt %30 8
+        if_cond %40
+          %41:usize = add %30 1
+          set %30 = %41
+        else_br
+          %42:usize = add %31 1
+          set %31 = %42
+        end
+      else_br
+        %43:bool = ge %36 16
+        if_cond %43
+          %44:bool = lt %29 6
+          if_cond %44
+            %45:usize = add %29 1
+            set %29 = %45
+          else_br
+            %46:usize = add %31 1
+            set %31 = %46
+          end
+          %47:bool = lt %29 6
+          if_cond %47
+            %48:usize = add %29 1
+            set %29 = %48
+          else_br
+            %49:usize = add %31 1
+            set %31 = %49
+          end
+        else_br
+          %50:bool = lt %29 6
+          if_cond %50
+            %51:usize = add %29 1
+            set %29 = %51
+          else_br
+            %52:usize = add %31 1
+            set %31 = %52
+          end
+        end
+      end
+    end
+  end
+
+  // Allocate 16-byte-aligned outgoing stack argument area
+  %53:usize = and %31 1
+  %54:usize = add %31 %53
+  %55:usize = mul %54 8 // alloc_stk_bytes
+  %56:bool = gt %55 0
+  if_cond %56
+    %57:i32 = cast i32 %55
+    call x64_alu64_ri32 %1 %2 5 4 %57 // sub rsp, alloc_stk_bytes
+  end
+
+  // Pass 2: materialize every argument into ABI register or `[rsp + stk_off]`
+  set %29 = 0
+  set %30 = 0
+  var %58:usize = 0 // stk_off
+  for_range %59 0 %27
+    %60:usize = add %28 %59
+    %61:bool = lt %59 16
+    if_cond %61
+      %62:bool = lt %60 32
+      if_cond %62
+      %64:usize = add %23 2
+      %65:usize = add %64 %59
+      %66:u8 = ld %5 %65 // param_ty
+      %67:usize = add %60 32
+      %68:usize = ld %3 %60
+      %69:usize = ld %3 %67
+      %70:bool = eq %66 10
+      %71:bool = eq %66 11
+      %72:bool = or %70 %71
+      if_cond %72
+        %73:bool = lt %30 8
+        if_cond %73
+          %74:u8 = cast u8 %30
+          call cg_load_fp_op %0 %1 %2 %6 %68 %69 %71 %74
+          %75:usize = add %30 1
+          set %30 = %75
+        else_br
+          call cg_load_fp_op %0 %1 %2 %6 %68 %69 %71 8 // XMM8
+          %76:i32 = cast i32 %58
+          if_cond %71
+            call x64_movsd_store %1 %2 4 %76 8
+          else_br
+            call x64_movss_store %1 %2 4 %76 8
+          end
+          %77:usize = add %58 8
+          set %58 = %77
+        end
+      else_br
+        %78:bool = ge %66 16 // slice or arena
+        if_cond %78
+          %79:i64 = call parse_reg_tok %0 %68 %69
+          var %80:usize = 0
+          %81:bool = ge %79 0
+          if_cond %81
+            %82:usize = cast usize %79
+            set %80 = %82
+          end
+          %83:i32 = call cg_slot_disp %6 %2 %80
+          %84:i32 = sub %83 8
+          // Piece 0: ptr
+          %85:bool = lt %29 6
+          if_cond %85
+            %86:u8 = call cg_abi_gp_reg %29
+            call x64_load64 %1 %2 %86 5 %83
+            %87:usize = add %29 1
+            set %29 = %87
+          else_br
+            call x64_load64 %1 %2 0 5 %83
+            %88:i32 = cast i32 %58
+            call x64_store64 %1 %2 4 %88 0
+            %89:usize = add %58 8
+            set %58 = %89
+          end
+          // Piece 1: len / rem_bytes
+          %90:bool = lt %29 6
+          if_cond %90
+            %91:u8 = call cg_abi_gp_reg %29
+            call x64_load64 %1 %2 %91 5 %84
+            %92:usize = add %29 1
+            set %29 = %92
+          else_br
+            call x64_load64 %1 %2 0 5 %84
+            %93:i32 = cast i32 %58
+            call x64_store64 %1 %2 4 %93 0
+            %94:usize = add %58 8
+            set %58 = %94
+          end
+        else_br
+          // Scalar int/bool argument
+          %95:bool = lt %29 6
+          if_cond %95
+            %96:u8 = call cg_abi_gp_reg %29
+            call cg_load_gp_op %0 %1 %2 %6 %7 %68 %69 %96
+            %97:usize = add %29 1
+            set %29 = %97
+          else_br
+            call cg_load_gp_op %0 %1 %2 %6 %7 %68 %69 0
+            %98:i32 = cast i32 %58
+            call x64_store64 %1 %2 4 %98 0
+            %99:usize = add %58 8
+            set %58 = %99
+          end
+        end
+      end
+      end
+    end
+  end
+
+  // Emit `call rel32` with kind=1 inter-function relocation
+  %100:usize = call x64_call_rel32 %1 %2
+  call reloc_add %8 %2 %100 %21 1
+  if_cond %56
+    %101:i32 = cast i32 %55
+    call x64_alu64_ri32 %1 %2 0 4 %101 // add rsp, alloc_stk_bytes
+  end
+
+  // Store return value if non-void call
+  if_cond %9
+    %102:bool = eq %25 10
+    %103:bool = eq %25 11
+    %104:bool = or %102 %103
+    if_cond %104
+      %105:i32 = call cg_slot_disp %6 %2 %10
+      if_cond %103
+        call x64_movsd_store %1 %2 5 %105 0
+      else_br
+        call x64_movss_store %1 %2 5 %105 0
+      end
+    else_br
+      %106:bool = ne %25 13
+      if_cond %106
+        call cg_canon_gp %1 %2 0 %25
+        call cg_store_gp_vreg %1 %2 %6 %10 0
+      end
+    end
+  end
+  ret
+end
+
+// =============================================================================
+// 3. Expression Emitters (Integer, Comparison, Float)
+// =============================================================================
+
+// Emit zero-safe & `INT_MIN / -1`-safe integer div/rem: `RAX = RAX op RCX`.
+fn cg_emit_div_rem %0:mut<u8> %1:mut<usize> %2:mut<usize> %3:mut<usize> %4:u8 %5:bool -> void
+  %6:usize = call fresh_lbl %1 // zero_lbl
+  %7:usize = call fresh_lbl %1 // done_lbl
+  call x64_test64_rr %0 %1 1 1 // test rcx, rcx
+  call cg_jcc_lbl %0 %1 %3 0x84 %6 // jz zero_lbl
+
+  %8:bool = eq %4 4 // i64
+  if_cond %8
+    %9:usize = call fresh_lbl %1 // do_div
+    call x64_alu64_ri32 %0 %1 7 1 -1 // cmp rcx, -1
+    call cg_jcc_lbl %0 %1 %3 0x85 %9 // jne do_div
+    call x64_mov_ri64 %0 %1 8 0x8000000000000000 // r8 = i64::MIN
+    call x64_alu64_rr %0 %1 7 0 8    // cmp rax, r8
+    call cg_jcc_lbl %0 %1 %3 0x85 %9 // jne do_div
+    if_cond %5
+      call x64_mov_ri32 %0 %1 0 0    // i64::MIN % -1 == 0
+    end
+    call cg_jmp_lbl %0 %1 %3 %7
+    %10:usize = call buf_pos %1
+    call lbl_bind %2 %9 %10
+  end
+
+  %11:bool = ge %4 1
+  %12:bool = le %4 4
+  %13:bool = and %11 %12 // is_signed
+  if_cond %13
+    call x64_cqo %0 %1
+    call x64_idiv64 %0 %1 1
+  else_br
+    call x64_mov_ri32 %0 %1 2 0 // xor edx, edx
+    call x64_div64 %0 %1 1
+  end
+  if_cond %5
+    call x64_mov_rr %0 %1 0 2 // rax = rdx
+  end
+  call cg_jmp_lbl %0 %1 %3 %7
+  %14:usize = call buf_pos %1
+  call lbl_bind %2 %6 %14
+  call x64_mov_ri32 %0 %1 0 0
+  %15:usize = call buf_pos %1
+  call lbl_bind %2 %7 %15
+  ret
+end
+
+// Emit comparison (`eq/ne/lt/le/gt/ge`, cmp_id 0..5) -> 0/1 in RAX (handles int & float).
+fn cg_emit_cmp %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:ro<usize> %4:ro<u8> %5:ro<usize> %6:u8 -> void
+  %7:usize = len %2
+  %8:usize = len %3
+  guard <= 32 %7
+  guard <= 64 %8
+  %9:usize = ld %3 3
+  %10:usize = ld %3 35
+  %11:usize = ld %3 4
+  %12:usize = ld %3 36
+  // Infer operand type tag from lhs or rhs reg (default i64=4)
+  var %13:u8 = 4
+  %14:i64 = call parse_reg_tok %0 %9 %10
+  %15:bool = ge %14 0
+  if_cond %15
+    %16:usize = cast usize %14
+    %17:u8 = call cg_vreg_ty %4 %16
+    set %13 = %17
+  else_br
+    %18:i64 = call parse_reg_tok %0 %11 %12
+    %19:bool = ge %18 0
+    if_cond %19
+      %20:usize = cast usize %18
+      %21:u8 = call cg_vreg_ty %4 %20
+      set %13 = %21
+    end
+  end
+
+  // Float comparison via SSE2 `ucomiss` / `ucomisd` (NaN-safe ordered semantics)
+  %22:bool = eq %13 10
+  %23:bool = eq %13 11
+  %24:bool = or %22 %23
+  if_cond %24
+    call cg_load_fp_op %0 %1 %2 %4 %9 %10 %23 0
+    call cg_load_fp_op %0 %1 %2 %4 %11 %12 %23 1
+    %25:bool = eq %6 0 // eq: ZF=1 && PF=0
+    if_cond %25
+      call x64_ucomis %1 %2 %23 0 1
+      call x64_setcc %1 %2 0x84 0 // sete al
+      call x64_setcc %1 %2 0x8B 1 // setnp cl
+      call x64_alu64_rr %1 %2 4 0 1 // and rax, rcx
+      ret
+    end
+    %26:bool = eq %6 1 // ne: ZF=0 || PF=1
+    if_cond %26
+      call x64_ucomis %1 %2 %23 0 1
+      call x64_setcc %1 %2 0x85 0 // setne al
+      call x64_setcc %1 %2 0x8A 1 // setp cl
+      call x64_alu64_rr %1 %2 1 0 1 // or rax, rcx
+      ret
+    end
+    %27:bool = eq %6 2 // lt: b > a -> ucomis(1, 0); seta
+    if_cond %27
+      call x64_ucomis %1 %2 %23 1 0
+      call x64_setcc %1 %2 0x87 0
+      ret
+    end
+    %28:bool = eq %6 3 // le: b >= a -> ucomis(1, 0); setae
+    if_cond %28
+      call x64_ucomis %1 %2 %23 1 0
+      call x64_setcc %1 %2 0x83 0
+      ret
+    end
+    %29:bool = eq %6 4 // gt: a > b -> ucomis(0, 1); seta
+    if_cond %29
+      call x64_ucomis %1 %2 %23 0 1
+      call x64_setcc %1 %2 0x87 0
+      ret
+    end
+    // ge: a >= b -> ucomis(0, 1); setae
+    call x64_ucomis %1 %2 %23 0 1
+    call x64_setcc %1 %2 0x83 0
+    ret
+  end
+
+  // Integer / bool comparison (with immediate rhs optimization when in signed i32 range)
+  call cg_load_gp_op %0 %1 %2 %4 %5 %9 %10 0
+  %30:bool = call cg_try_const %0 %11 %12 %4 %5 %2
+  var %31:bool = false
+  if_cond %30
+    %32:usize = ld %2 12
+    %33:i64 = cast i64 %32
+    %34:bool = ge %33 -2147483648
+    %35:bool = le %33 2147483647
+    %36:bool = and %34 %35
+    if_cond %36
+      %37:i32 = cast i32 %33
+      call x64_alu64_ri32 %1 %2 7 0 %37
+      set %31 = true
+    end
+  end
+  %38:bool = not %31
+  if_cond %38
+    call cg_load_gp_op %0 %1 %2 %4 %5 %11 %12 1
+    call x64_alu64_rr %1 %2 7 0 1
+  end
+  %39:bool = ge %13 1
+  %40:bool = le %13 4
+  %41:bool = and %39 %40 // is_signed
+  var %42:u8 = 0x84 // eq
+  %43:bool = eq %6 1
+  if_cond %43
+    set %42 = 0x85
+  end
+  %44:bool = eq %6 2
+  if_cond %44
+    %45:u8 = sel %41 0x8C 0x82
+    set %42 = %45
+  end
+  %46:bool = eq %6 3
+  if_cond %46
+    %47:u8 = sel %41 0x8E 0x86
+    set %42 = %47
+  end
+  %48:bool = eq %6 4
+  if_cond %48
+    %49:u8 = sel %41 0x8F 0x87
+    set %42 = %49
+  end
+  %50:bool = eq %6 5
+  if_cond %50
+    %51:u8 = sel %41 0x8D 0x83
+    set %42 = %51
+  end
+  call x64_setcc %1 %2 %42 0
+  ret
+end
+
+// Emit float SSA binding (`dst_ty == 10 (f32)` or `11 (f64)`).
+fn cg_emit_fp_expr %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:ro<usize> %4:ro<u8> %5:ro<usize> %6:usize %7:u8 -> void
+  %8:usize = len %2
+  %9:usize = len %3
+  guard <= 32 %8
+  guard <= 64 %9
+  %10:bool = eq %7 11 // is_f64
+  %11:i32 = call cg_slot_disp %4 %2 %6
+  %12:usize = ld %3 2
+  %13:usize = ld %3 34
+  %14:u64 = call pack_tok_lo %0 %12 %13
+  %15:usize = ld %3 3
+  %16:usize = ld %3 35
+  %17:usize = ld %3 4
+  %18:usize = ld %3 36
+  %19:usize = ld %3 5
+  %20:usize = ld %3 37
+
+  // `const <x>`
+  %21:bool = eq %13 5
+  %22:bool = eq %14 0x74736E6F63
+  %23:bool = and %21 %22
+  if_cond %23
+    call cg_load_fp_op %0 %1 %2 %4 %15 %16 %10 0
+    if_cond %10
+      call x64_movsd_store %1 %2 5 %11 0
+    else_br
+      call x64_movss_store %1 %2 5 %11 0
+    end
+    ret
+  end
+
+  // `ld %slice %idx`
+  %24:bool = eq %13 2
+  %25:bool = eq %14 0x646C
+  %26:bool = and %24 %25
+  if_cond %26
+    %27:i64 = call parse_reg_tok %0 %15 %16
+    var %28:usize = 0
+    %29:bool = ge %27 0
+    if_cond %29
+      %30:usize = cast usize %27
+      set %28 = %30
+    end
+    %31:i32 = call cg_slot_disp %4 %2 %28
+    call x64_load64 %1 %2 6 5 %31 // rsi = slice.ptr
+    call cg_load_gp_op %0 %1 %2 %4 %5 %17 %18 1 // rcx = idx
+    if_cond %10
+      call x64_movsd_load_idx %1 %2 0 6 1 3 0
+      call x64_movsd_store %1 %2 5 %11 0
+    else_br
+      call x64_movss_load_idx %1 %2 0 6 1 2 0
+      call x64_movss_store %1 %2 5 %11 0
+    end
+    ret
+  end
+
+  // `fma <a> <b> <c>`
+  %32:bool = eq %13 3
+  %33:bool = eq %14 0x616D66
+  %34:bool = and %32 %33
+  if_cond %34
+    call cg_load_fp_op %0 %1 %2 %4 %15 %16 %10 0
+    call cg_load_fp_op %0 %1 %2 %4 %17 %18 %10 1
+    call cg_load_fp_op %0 %1 %2 %4 %19 %20 %10 2
+    call x64_sse_binop %1 %2 2 %10 0 1
+    call x64_sse_binop %1 %2 0 %10 0 2
+    if_cond %10
+      call x64_movsd_store %1 %2 5 %11 0
+    else_br
+      call x64_movss_store %1 %2 5 %11 0
+    end
+    ret
+  end
+
+  // `sel <cond> <a> <b>` (branchless via movq + cmovne)
+  %35:bool = eq %13 3
+  %36:bool = eq %14 0x6C6573
+  %37:bool = and %35 %36
+  if_cond %37
+    call cg_load_fp_op %0 %1 %2 %4 %19 %20 %10 0 // b
+    call x64_movq_gpr_xmm %1 %2 1 0              // rcx = bits(b)
+    call cg_load_fp_op %0 %1 %2 %4 %17 %18 %10 0 // a
+    call x64_movq_gpr_xmm %1 %2 2 0              // rdx = bits(a)
+    call cg_load_gp_op %0 %1 %2 %4 %5 %15 %16 0  // rax = cond
+    call x64_test64_rr %1 %2 0 0
+    call x64_cmovcc %1 %2 0x85 1 2               // cmovne rcx, rdx
+    call x64_movq_xmm_gpr %1 %2 0 1
+    if_cond %10
+      call x64_movsd_store %1 %2 5 %11 0
+    else_br
+      call x64_movss_store %1 %2 5 %11 0
+    end
+    ret
+  end
+
+  // `cast <T> <x>`
+  %38:bool = eq %13 4
+  %39:bool = eq %14 0x74736163
+  %40:bool = and %38 %39
+  if_cond %40
+    %41:i64 = call parse_reg_tok %0 %17 %18
+    var %42:u8 = 4
+    %43:bool = ge %41 0
+    if_cond %43
+      %44:usize = cast usize %41
+      %45:u8 = call cg_vreg_ty %4 %44
+      set %42 = %45
+    end
+    %46:bool = eq %42 10
+    %47:bool = eq %42 11
+    %48:bool = or %46 %47
+    if_cond %48
+      call cg_load_fp_op %0 %1 %2 %4 %17 %18 %47 0
+      %49:bool = ne %47 %10
+      if_cond %49
+        if_cond %10
+          call x64_cvtss2sd %1 %2 0 0
+        else_br
+          call x64_cvtsd2ss %1 %2 0 0
+        end
+      end
+    else_br
+      call cg_load_gp_op %0 %1 %2 %4 %5 %17 %18 0
+      call x64_cvtsi2fp %1 %2 %10 0 0
+    end
+    if_cond %10
+      call x64_movsd_store %1 %2 5 %11 0
+    else_br
+      call x64_movss_store %1 %2 5 %11 0
+    end
+    ret
+  end
+
+  // Unary: `neg`, `abs`, `sqrt`
+  %50:bool = eq %13 3
+  %51:bool = eq %14 0x67656E // "neg"
+  %52:bool = and %50 %51
+  if_cond %52
+    call cg_load_fp_op %0 %1 %2 %4 %15 %16 %10 0
+    if_cond %10
+      call x64_movq_gpr_xmm %1 %2 0 0
+      call x64_mov_ri64 %1 %2 1 0x8000000000000000
+      call x64_alu64_rr %1 %2 6 0 1
+      call x64_movq_xmm_gpr %1 %2 0 0
+      call x64_movsd_store %1 %2 5 %11 0
+    else_br
+      call x64_movd_gpr_xmm %1 %2 0 0
+      call x64_mov_ri32 %1 %2 1 0x80000000
+      call x64_alu64_rr %1 %2 6 0 1
+      call x64_movd_xmm_gpr %1 %2 0 0
+      call x64_movss_store %1 %2 5 %11 0
+    end
+    ret
+  end
+  %53:bool = eq %13 3
+  %54:bool = eq %14 0x736261 // "abs"
+  %55:bool = and %53 %54
+  if_cond %55
+    call cg_load_fp_op %0 %1 %2 %4 %15 %16 %10 0
+    if_cond %10
+      call x64_movq_gpr_xmm %1 %2 0 0
+      call x64_mov_ri64 %1 %2 1 0x7FFFFFFFFFFFFFFF
+      call x64_alu64_rr %1 %2 4 0 1
+      call x64_movq_xmm_gpr %1 %2 0 0
+      call x64_movsd_store %1 %2 5 %11 0
+    else_br
+      call x64_movd_gpr_xmm %1 %2 0 0
+      call x64_mov_ri32 %1 %2 1 0x7FFFFFFF
+      call x64_alu64_rr %1 %2 4 0 1
+      call x64_movd_xmm_gpr %1 %2 0 0
+      call x64_movss_store %1 %2 5 %11 0
+    end
+    ret
+  end
+  %56:bool = eq %13 4
+  %57:bool = eq %14 0x74727173 // "sqrt"
+  %58:bool = and %56 %57
+  if_cond %58
+    call cg_load_fp_op %0 %1 %2 %4 %15 %16 %10 0
+    call x64_xorps_rr %1 %2 1 1
+    call x64_sse_binop %1 %2 5 %10 0 1 // clamp negative to 0.0
+    call x64_sqrts %1 %2 %10 0 0
+    if_cond %10
+      call x64_movsd_store %1 %2 5 %11 0
+    else_br
+      call x64_movss_store %1 %2 5 %11 0
+    end
+    ret
+  end
+
+  // Binary float ops: `add(0), sub(1), mul(2), div(3), min(4), max(5)`
+  call cg_load_fp_op %0 %1 %2 %4 %15 %16 %10 0
+  call cg_load_fp_op %0 %1 %2 %4 %17 %18 %10 1
+  var %59:u8 = 0
+  %60:bool = eq %14 0x627573 // "sub"
+  if_cond %60
+    set %59 = 1
+  end
+  %61:bool = eq %14 0x6C756D // "mul"
+  if_cond %61
+    set %59 = 2
+  end
+  %62:bool = eq %14 0x766964 // "div"
+  if_cond %62
+    set %59 = 3
+  end
+  %63:bool = eq %14 0x6E696D // "min"
+  if_cond %63
+    set %59 = 4
+  end
+  %64:bool = eq %14 0x78616D // "max"
+  if_cond %64
+    set %59 = 5
+  end
+  call x64_sse_binop %1 %2 %59 %10 0 1
+  if_cond %10
+    call x64_movsd_store %1 %2 5 %11 0
+  else_br
+    call x64_movss_store %1 %2 5 %11 0
+  end
+  ret
+end
+
+// Emit integer / bool SSA binding (`dst_ty in 1..9 || 12`) with constant folding & strength reduction.
+fn cg_emit_int_expr %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:ro<usize> %4:ro<u8> %5:ro<usize> %6:mut<usize> %7:mut<usize> %8:usize %9:u8 -> void
+  %10:usize = len %2
+  %11:usize = len %3
+  %12:usize = len %4
+  %13:usize = len %5
+  guard <= 32 %10
+  guard <= 64 %11
+  guard <= 16384 %12
+  guard <= 2048 %13
+
+  // Constant-folded SSA binding: materialize directly into slot & skip RHS!
+  %14:bool = lt %8 2048
+  if_cond %14
+    %15:usize = mul %8 8
+    %16:usize = add %15 1
+    %17:u8 = ld %4 %16
+    %18:u8 = and %17 4 // is_const_i64
+    %19:bool = ne %18 0
+    if_cond %19
+      %20:usize = ld %5 %8
+      %21:u64 = cast u64 %20
+      call x64_mov_ri64 %1 %2 0 %21
+      call cg_store_gp_vreg %1 %2 %4 %8 0
+      ret
+    end
+  end
+
+  %22:usize = ld %3 2
+  %23:usize = ld %3 34
+  %24:u64 = call pack_tok_lo %0 %22 %23
+  %25:u64 = call pack_tok_hi %0 %22 %23
+  %26:usize = ld %3 3
+  %27:usize = ld %3 35
+  %28:usize = ld %3 4
+  %29:usize = ld %3 36
+  %30:usize = ld %3 5
+  %31:usize = ld %3 37
+  %32:bool = ge %9 1
+  %33:bool = le %9 4
+  %34:bool = and %32 %33 // dst_is_signed
+
+  // `const <x>`
+  %35:bool = eq %23 5
+  %36:bool = eq %24 0x74736E6F63
+  %37:bool = and %35 %36
+  if_cond %37
+    call cg_load_gp_op %0 %1 %2 %4 %5 %26 %27 0
+    call cg_canon_gp %1 %2 0 %9
+    call cg_store_gp_vreg %1 %2 %4 %8 0
+    ret
+  end
+
+  // `len %slice`
+  %38:bool = eq %23 3
+  %39:bool = eq %24 0x6E656C
+  %40:bool = and %38 %39
+  if_cond %40
+    %41:i64 = call parse_reg_tok %0 %26 %27
+    var %42:usize = 0
+    %43:bool = ge %41 0
+    if_cond %43
+      %44:usize = cast usize %41
+      set %42 = %44
+    end
+    %45:i32 = call cg_slot_disp %4 %2 %42
+    %46:i32 = sub %45 8
+    call x64_load64 %1 %2 0 5 %46
+    call cg_store_gp_vreg %1 %2 %4 %8 0
+    ret
+  end
+
+  // `ld %slice %idx`
+  %47:bool = eq %23 2
+  %48:bool = eq %24 0x646C
+  %49:bool = and %47 %48
+  if_cond %49
+    %50:i64 = call parse_reg_tok %0 %26 %27
+    var %51:usize = 0
+    %52:bool = ge %50 0
+    if_cond %52
+      %53:usize = cast usize %50
+      set %51 = %53
+    end
+    %54:i32 = call cg_slot_disp %4 %2 %51
+    call x64_load64 %1 %2 6 5 %54 // rsi = slice.ptr
+    call cg_load_gp_op %0 %1 %2 %4 %5 %28 %29 1 // rcx = idx
+    %55:u8 = call cg_scalar_bytes %9
+    var %56:u8 = 0
+    %57:bool = eq %55 2
+    if_cond %57
+      set %56 = 1
+    end
+    %58:bool = eq %55 4
+    if_cond %58
+      set %56 = 2
+    end
+    %59:bool = eq %55 8
+    if_cond %59
+      set %56 = 3
+    end
+    call x64_load_idx %1 %2 0 6 1 %56 %55 %34
+    call cg_store_gp_vreg %1 %2 %4 %8 0
+    ret
+  end
+
+  // Comparisons: `eq(0), ne(1), lt(2), le(3), gt(4), ge(5)`
+  %60:bool = eq %23 2
+  if_cond %60
+    %61:bool = eq %24 0x7165 // "eq"
+    if_cond %61
+      call cg_emit_cmp %0 %1 %2 %3 %4 %5 0
+      call cg_store_gp_vreg %1 %2 %4 %8 0
+      ret
+    end
+    %62:bool = eq %24 0x656E // "ne"
+    if_cond %62
+      call cg_emit_cmp %0 %1 %2 %3 %4 %5 1
+      call cg_store_gp_vreg %1 %2 %4 %8 0
+      ret
+    end
+    %63:bool = eq %24 0x746C // "lt"
+    if_cond %63
+      call cg_emit_cmp %0 %1 %2 %3 %4 %5 2
+      call cg_store_gp_vreg %1 %2 %4 %8 0
+      ret
+    end
+    %64:bool = eq %24 0x656C // "le"
+    if_cond %64
+      call cg_emit_cmp %0 %1 %2 %3 %4 %5 3
+      call cg_store_gp_vreg %1 %2 %4 %8 0
+      ret
+    end
+    %65:bool = eq %24 0x7467 // "gt"
+    if_cond %65
+      call cg_emit_cmp %0 %1 %2 %3 %4 %5 4
+      call cg_store_gp_vreg %1 %2 %4 %8 0
+      ret
+    end
+    %66:bool = eq %24 0x6567 // "ge"
+    if_cond %66
+      call cg_emit_cmp %0 %1 %2 %3 %4 %5 5
+      call cg_store_gp_vreg %1 %2 %4 %8 0
+      ret
+    end
+  end
+
+  // `sel <cond> <a> <b>`
+  %67:bool = eq %23 3
+  %68:bool = eq %24 0x6C6573
+  %69:bool = and %67 %68
+  if_cond %69
+    call cg_load_gp_op %0 %1 %2 %4 %5 %30 %31 0 // rax = b
+    call cg_load_gp_op %0 %1 %2 %4 %5 %28 %29 1 // rcx = a
+    call cg_load_gp_op %0 %1 %2 %4 %5 %26 %27 2 // rdx = cond
+    call x64_test64_rr %1 %2 2 2
+    call x64_cmovcc %1 %2 0x85 0 1 // cmovne rax, rcx
+    call cg_store_gp_vreg %1 %2 %4 %8 0
+    ret
+  end
+
+  // `cast <T> <x>`
+  %70:bool = eq %23 4
+  %71:bool = eq %24 0x74736163
+  %72:bool = and %70 %71
+  if_cond %72
+    %73:i64 = call parse_reg_tok %0 %28 %29
+    var %74:u8 = 4
+    %75:bool = ge %73 0
+    if_cond %75
+      %76:usize = cast usize %73
+      %77:u8 = call cg_vreg_ty %4 %76
+      set %74 = %77
+    end
+    %78:bool = eq %74 10
+    %79:bool = eq %74 11
+    %80:bool = or %78 %79
+    if_cond %80
+      call cg_load_fp_op %0 %1 %2 %4 %28 %29 %79 0
+      call x64_cvtfp2si %1 %2 %79 0 0
+    else_br
+      call cg_load_gp_op %0 %1 %2 %4 %5 %28 %29 0
+    end
+    %81:bool = eq %9 12 // -> bool
+    if_cond %81
+      call x64_test64_rr %1 %2 0 0
+      call x64_setcc %1 %2 0x85 0
+    else_br
+      call cg_canon_gp %1 %2 0 %9
+    end
+    call cg_store_gp_vreg %1 %2 %4 %8 0
+    ret
+  end
+
+  // Unary: `neg`, `not`, `abs`, `popcnt`
+  %82:bool = eq %23 3
+  %83:bool = eq %24 0x67656E // "neg"
+  %84:bool = and %82 %83
+  if_cond %84
+    call cg_load_gp_op %0 %1 %2 %4 %5 %26 %27 0
+    call x64_neg64 %1 %2 0
+    call cg_canon_gp %1 %2 0 %9
+    call cg_store_gp_vreg %1 %2 %4 %8 0
+    ret
+  end
+  %85:bool = eq %23 3
+  %86:bool = eq %24 0x746F6E // "not"
+  %87:bool = and %85 %86
+  if_cond %87
+    call cg_load_gp_op %0 %1 %2 %4 %5 %26 %27 0
+    %88:bool = eq %9 12
+    if_cond %88
+      call x64_alu64_ri32 %1 %2 6 0 1 // xor rax, 1
+    else_br
+      call x64_not64 %1 %2 0
+      call cg_canon_gp %1 %2 0 %9
+    end
+    call cg_store_gp_vreg %1 %2 %4 %8 0
+    ret
+  end
+  %89:bool = eq %23 3
+  %90:bool = eq %24 0x736261 // "abs"
+  %91:bool = and %89 %90
+  if_cond %91
+    call cg_load_gp_op %0 %1 %2 %4 %5 %26 %27 0
+    if_cond %34
+      call x64_mov_rr %1 %2 1 0
+      call x64_neg64 %1 %2 1
+      call x64_test64_rr %1 %2 0 0
+      call x64_cmovcc %1 %2 0x88 0 1 // cmovs rax, rcx
+      call cg_canon_gp %1 %2 0 %9
+    end
+    call cg_store_gp_vreg %1 %2 %4 %8 0
+    ret
+  end
+  %92:bool = eq %23 6
+  %93:bool = eq %24 0x746E63706F70 // "popcnt"
+  %94:bool = and %92 %93
+  if_cond %94
+    call cg_load_gp_op %0 %1 %2 %4 %5 %26 %27 0
+    call x64_popcnt64 %1 %2 0 0
+    call cg_canon_gp %1 %2 0 %9
+    call cg_store_gp_vreg %1 %2 %4 %8 0
+    ret
+  end
+
+  // `mul_checked <a> <b>` (unsigned 64x64->128; jumps to default_ret_lbl on overflow)
+  %95:bool = eq %23 11
+  %96:bool = eq %24 0x636568635F6C756D // "mul_chec"
+  %97:bool = eq %25 0x64656B // "ked"
+  %98:bool = and %95 %96
+  %99:bool = and %98 %97
+  if_cond %99
+    call cg_load_gp_op %0 %1 %2 %4 %5 %26 %27 0
+    call cg_load_gp_op %0 %1 %2 %4 %5 %28 %29 1
+    call emit_rex %1 %2 1 0 0 0
+    call put_u8 %1 %2 0xF7
+    call emit_modrm_reg %1 %2 4 1 // mul rcx
+    %100:usize = ld %2 24 // default_ret_lbl
+    call cg_jcc_lbl %1 %2 %7 0x80 %100 // jo default_ret_lbl
+    call cg_canon_gp %1 %2 0 %9
+    call cg_store_gp_vreg %1 %2 %4 %8 0
+    ret
+  end
+
+  // Check if RHS is a compile-time constant (for imm32 & strength reduction)
+  %101:bool = call cg_try_const %0 %28 %29 %4 %5 %2
+  var %102:usize = 0
+  if_cond %101
+    %103:usize = ld %2 12
+    set %102 = %103
+  end
+
+  // `mul` (with power-of-2 strength reduction to `shl`)
+  %104:bool = eq %23 3
+  %105:bool = eq %24 0x6C756D // "mul"
+  %106:bool = and %104 %105
+  if_cond %106
+    if_cond %101
+      %107:i64 = call is_pow2_shift %102
+      %108:bool = ge %107 0
+      if_cond %108
+        call cg_load_gp_op %0 %1 %2 %4 %5 %26 %27 0
+        %109:bool = gt %107 0
+        if_cond %109
+          %110:u8 = cast u8 %107
+          call x64_shift64_imm %1 %2 4 0 %110
+        end
+        call cg_canon_gp %1 %2 0 %9
+        call cg_store_gp_vreg %1 %2 %4 %8 0
+        ret
+      end
+    end
+    call cg_load_gp_op %0 %1 %2 %4 %5 %26 %27 0
+    call cg_load_gp_op %0 %1 %2 %4 %5 %28 %29 1
+    call x64_imul64_rr %1 %2 0 1
+    call cg_canon_gp %1 %2 0 %9
+    call cg_store_gp_vreg %1 %2 %4 %8 0
+    ret
+  end
+
+  // `div` / `rem` (with unsigned power-of-2 strength reduction to `shr` / `and`)
+  %111:bool = eq %23 3
+  %112:bool = eq %24 0x766964 // "div"
+  %113:bool = eq %24 0x6D6572 // "rem"
+  %114:bool = or %112 %113
+  %115:bool = and %111 %114
+  if_cond %115
+    %116:bool = not %34 // unsigned
+    %117:bool = and %116 %101
+    if_cond %117
+      %118:i64 = call is_pow2_shift %102
+      %119:bool = ge %118 0
+      if_cond %119
+        call cg_load_gp_op %0 %1 %2 %4 %5 %26 %27 0
+        if_cond %112
+          %120:bool = gt %118 0
+          if_cond %120
+            %121:u8 = cast u8 %118
+            call x64_shift64_imm %1 %2 5 0 %121 // shr
+          end
+        else_br
+          %122:usize = sub %102 1
+          %123:bool = le %122 0x7FFFFFFF
+          if_cond %123
+            %124:i32 = cast i32 %122
+            call x64_alu64_ri32 %1 %2 4 0 %124 // and imm32
+          else_br
+            %125:u64 = cast u64 %122
+            call x64_mov_ri64 %1 %2 1 %125
+            call x64_alu64_rr %1 %2 4 0 1
+          end
+        end
+        call cg_canon_gp %1 %2 0 %9
+        call cg_store_gp_vreg %1 %2 %4 %8 0
+        ret
+      end
+    end
+    call cg_load_gp_op %0 %1 %2 %4 %5 %26 %27 0
+    call cg_load_gp_op %0 %1 %2 %4 %5 %28 %29 1
+    call cg_emit_div_rem %1 %2 %6 %7 %9 %113
+    call cg_canon_gp %1 %2 0 %9
+    call cg_store_gp_vreg %1 %2 %4 %8 0
+    ret
+  end
+
+  // Shifts: `shl(4)`, `shr(5 unsigned / 7 signed)`, `sar(7)`
+  %126:bool = eq %23 3
+  %127:bool = eq %24 0x6C6873 // "shl"
+  %128:bool = eq %24 0x726873 // "shr"
+  %129:bool = eq %24 0x726173 // "sar"
+  %130:bool = or %127 %128
+  %131:bool = or %130 %129
+  %132:bool = and %126 %131
+  if_cond %132
+    var %133:u8 = 4
+    if_cond %128
+      %134:u8 = sel %34 7 5
+      set %133 = %134
+    end
+    if_cond %129
+      set %133 = 7
+    end
+    call cg_load_gp_op %0 %1 %2 %4 %5 %26 %27 0
+    if_cond %101
+      %135:usize = and %102 63
+      %136:u8 = cast u8 %135
+      call x64_shift64_imm %1 %2 %133 0 %136
+    else_br
+      call cg_load_gp_op %0 %1 %2 %4 %5 %28 %29 1 // rcx
+      call x64_shift64_cl %1 %2 %133 0
+    end
+    call cg_canon_gp %1 %2 0 %9
+    call cg_store_gp_vreg %1 %2 %4 %8 0
+    ret
+  end
+
+  // `min` / `max`
+  %137:bool = eq %23 3
+  %138:bool = eq %24 0x6E696D // "min"
+  %139:bool = eq %24 0x78616D // "max"
+  %140:bool = or %138 %139
+  %141:bool = and %137 %140
+  if_cond %141
+    call cg_load_gp_op %0 %1 %2 %4 %5 %26 %27 0
+    call cg_load_gp_op %0 %1 %2 %4 %5 %28 %29 1
+    call x64_alu64_rr %1 %2 7 0 1
+    var %142:u8 = 0
+    if_cond %138
+      %143:u8 = sel %34 0x8F 0x87 // min: cmovg / cmova
+      set %142 = %143
+    else_br
+      %144:u8 = sel %34 0x8C 0x82 // max: cmovl / cmovb
+      set %142 = %144
+    end
+    call x64_cmovcc %1 %2 %142 0 1
+    call cg_store_gp_vreg %1 %2 %4 %8 0
+    ret
+  end
+
+  // Standard ALU binary ops: `add(0), or(1), and(4), sub(5), xor(6)`
+  var %145:u8 = 0
+  %146:bool = eq %24 0x726F // "or"
+  if_cond %146
+    set %145 = 1
+  end
+  %147:bool = eq %24 0x646E61 // "and"
+  if_cond %147
+    set %145 = 4
+  end
+  %148:bool = eq %24 0x627573 // "sub"
+  if_cond %148
+    set %145 = 5
+  end
+  %149:bool = eq %24 0x726F78 // "xor"
+  if_cond %149
+    set %145 = 6
+  end
+  call cg_load_gp_op %0 %1 %2 %4 %5 %26 %27 0
+  var %150:bool = false
+  if_cond %101
+    %151:i64 = cast i64 %102
+    %152:bool = ge %151 -2147483648
+    %153:bool = le %151 2147483647
+    %154:bool = and %152 %153
+    if_cond %154
+      %155:i32 = cast i32 %151
+      call x64_alu64_ri32 %1 %2 %145 0 %155
+      set %150 = true
+    end
+  end
+  %156:bool = not %150
+  if_cond %156
+    call cg_load_gp_op %0 %1 %2 %4 %5 %28 %29 1
+    call x64_alu64_rr %1 %2 %145 0 1
+  end
+  call cg_canon_gp %1 %2 0 %9
+  call cg_store_gp_vreg %1 %2 %4 %8 0
+  ret
+end
+
+// =============================================================================
+// 4. Statement Emitters (`guard`, `arena_alloc`, `split_mut`, `st`, scalar `reduce`)
+// =============================================================================
+
+// Emit `guard <cmp> <a> <b>` (jumps to `st[24]` default_ret_lbl if condition fails).
+fn cg_emit_guard %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:ro<usize> %4:ro<u8> %5:ro<usize> %6:mut<usize> -> void
+  %7:usize = len %2
+  %8:usize = len %3
+  guard <= 32 %7
+  guard <= 64 %8
+  %9:usize = ld %3 1
+  %10:usize = ld %3 33
+  %11:u64 = call pack_tok_lo %0 %9 %10
+  %12:usize = ld %3 2
+  %13:usize = ld %3 34
+  %14:usize = ld %3 3
+  %15:usize = ld %3 35
+  // Infer operand type tag (default usize=9 for unsigned bounds guards)
+  var %16:u8 = 9
+  %17:i64 = call parse_reg_tok %0 %12 %13
+  %18:bool = ge %17 0
+  if_cond %18
+    %19:usize = cast usize %17
+    %20:u8 = call cg_vreg_ty %4 %19
+    set %16 = %20
+  else_br
+    %21:i64 = call parse_reg_tok %0 %14 %15
+    %22:bool = ge %21 0
+    if_cond %22
+      %23:usize = cast usize %21
+      %24:u8 = call cg_vreg_ty %4 %23
+      set %16 = %24
+    end
+  end
+  %25:bool = ge %16 1
+  %26:bool = le %16 4
+  %27:bool = and %25 %26 // is_signed
+  call cg_load_gp_op %0 %1 %2 %4 %5 %12 %13 0
+  call cg_load_gp_op %0 %1 %2 %4 %5 %14 %15 1
+  call x64_alu64_rr %1 %2 7 0 1 // cmp rax, rcx
+  // Jump to default_ret_lbl on INVERTED condition
+  var %28:u8 = 0x85 // fail on != (for ==)
+  %29:bool = eq %11 0x3D21 // "!="
+  if_cond %29
+    set %28 = 0x84 // fail on ==
+  end
+  %30:bool = eq %11 0x3C // "<"
+  if_cond %30
+    %31:u8 = sel %27 0x8D 0x83 // fail on >=
+    set %28 = %31
+  end
+  %32:bool = eq %11 0x3D3C // "<="
+  if_cond %32
+    %33:u8 = sel %27 0x8F 0x87 // fail on >
+    set %28 = %33
+  end
+  %34:bool = eq %11 0x3E // ">"
+  if_cond %34
+    %35:u8 = sel %27 0x8E 0x86 // fail on <=
+    set %28 = %35
+  end
+  %36:bool = eq %11 0x3D3E // ">="
+  if_cond %36
+    %37:u8 = sel %27 0x8C 0x82 // fail on <
+    set %28 = %37
+  end
+  %38:usize = ld %2 24 // default_ret_lbl
+  call cg_jcc_lbl %1 %2 %6 %28 %38
+  ret
+end
+
+// Emit `arena_alloc [align(N)] %dst:mut<T> %arena <count>` using 2-slot `(cur_ptr, rem_bytes)` arena.
+fn cg_emit_arena_alloc %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:ro<usize> %4:ro<u8> %5:ro<usize> %6:mut<usize> %7:mut<usize> %8:usize -> void
+  %9:usize = len %0
+  %10:usize = len %2
+  %11:usize = len %3
+  guard <= 32 %10
+  guard <= 64 %11
+  %12:bool = eq %8 5 // has optional `align(N)`
+  var %13:usize = 64 // default 64-byte alignment
+  if_cond %12
+    %14:usize = ld %3 1
+    %15:usize = ld %3 33
+    // Parse decimal digits inside `align(N)` (`src[off+6 .. off+len-1]`)
+    %16:bool = gt %15 7
+    if_cond %16
+      %17:usize = add %14 6
+      %18:usize = add %14 %15
+      %19:usize = sub %18 1
+      %20:bool = le %19 %9
+      if_cond %20
+        var %21:usize = 0
+        for_range %22 %17 %19
+          %23:u8 = ld %0 %22
+          %24:bool = ge %23 48
+          %25:bool = le %23 57
+          %26:bool = and %24 %25
+          if_cond %26
+            %27:usize = mul %21 10
+            %28:u8 = sub %23 48
+            %29:usize = cast usize %28
+            %30:usize = add %27 %29
+            set %21 = %30
+          end
+        end
+        %31:bool = gt %21 0
+        if_cond %31
+          set %13 = %21
+        end
+      end
+    end
+  end
+
+  %32:usize = sel %12 2 1 // dst tok idx
+  %33:usize = add %32 1   // arena tok idx
+  %34:usize = add %32 2   // count tok idx
+  %35:usize = add %32 32
+  %36:usize = add %33 32
+  %37:usize = add %34 32
+  %38:usize = ld %3 %32
+  %39:usize = ld %3 %35
+  %40:u8 = call parse_reg_ty_tok %0 %38 %39 %2
+  %41:usize = ld %2 11 // dst_vreg
+  %42:u8 = and %40 15  // elem_ty
+  %43:u8 = call cg_scalar_bytes %42
+  %44:usize = ld %3 %33
+  %45:usize = ld %3 %36
+  %46:i64 = call parse_reg_tok %0 %44 %45
+  var %47:usize = 0
+  %48:bool = ge %46 0
+  if_cond %48
+    %49:usize = cast usize %46
+    set %47 = %49
+  end
+  %50:usize = ld %3 %34
+  %51:usize = ld %3 %37
+
+  %52:i32 = call cg_slot_disp %4 %2 %47 // arena.cur_ptr
+  %53:i32 = sub %52 8                   // arena.rem_bytes
+  %54:i32 = call cg_slot_disp %4 %2 %41 // dst.ptr
+  %55:i32 = sub %54 8                   // dst.len
+  %56:usize = ld %2 24                  // default_ret_lbl
+  %57:usize = call fresh_lbl %2         // zero_lbl
+  %58:usize = call fresh_lbl %2         // done_lbl
+
+  // R8 = count; if count == 0 -> dst = (0, 0)
+  call cg_load_gp_op %0 %1 %2 %4 %5 %50 %51 8
+  call x64_test64_rr %1 %2 8 8
+  call cg_jcc_lbl %1 %2 %7 0x84 %57
+
+  // R9 = arena.cur_ptr, R10 = arena.rem_bytes
+  call x64_load64 %1 %2 9 5 %52
+  call x64_load64 %1 %2 10 5 %53
+
+  // R11 = pad = (align - (cur_ptr & (align - 1))) & (align - 1)
+  %59:usize = sub %13 1
+  %60:i32 = cast i32 %59
+  %61:u64 = cast u64 %13
+  call x64_mov_rr %1 %2 1 9
+  call x64_alu64_ri32 %1 %2 4 1 %60 // and rcx, align-1
+  call x64_mov_ri64 %1 %2 11 %61    // r11 = align
+  call x64_alu64_rr %1 %2 5 11 1    // sub r11, rcx
+  call x64_alu64_ri32 %1 %2 4 11 %60 // and r11, align-1
+
+  // RAX = checked_mul(count, elem_sz)
+  call x64_mov_rr %1 %2 0 8
+  %62:u32 = cast u32 %43
+  call x64_mov_ri32 %1 %2 1 %62
+  call emit_rex %1 %2 1 0 0 0
+  call put_u8 %1 %2 0xF7
+  call emit_modrm_reg %1 %2 4 1     // mul rcx
+  call cg_jcc_lbl %1 %2 %7 0x80 %56 // jo default_ret_lbl
+
+  // RDX = checked_add(pad, alloc_bytes)
+  call x64_mov_rr %1 %2 2 11
+  call x64_alu64_rr %1 %2 0 2 0     // add rdx, rax
+  call cg_jcc_lbl %1 %2 %7 0x82 %56 // jb (CF=1) default_ret_lbl
+
+  // Check total_needed <= rem_bytes
+  call x64_alu64_rr %1 %2 7 2 10    // cmp rdx, r10
+  call cg_jcc_lbl %1 %2 %7 0x87 %56 // ja default_ret_lbl
+
+  // Commit: dst.ptr = cur_ptr + pad; dst.len = count; arena.cur_ptr += total; arena.rem -= total
+  call x64_mov_rr %1 %2 0 9
+  call x64_alu64_rr %1 %2 0 0 11    // rax = cur_ptr + pad
+  call x64_store64 %1 %2 5 %54 0    // dst.ptr
+  call x64_store64 %1 %2 5 %55 8    // dst.len
+  call x64_alu64_rr %1 %2 0 9 2     // cur_ptr += total
+  call x64_alu64_rr %1 %2 5 10 2    // rem_bytes -= total
+  call x64_store64 %1 %2 5 %52 9
+  call x64_store64 %1 %2 5 %53 10
+  call cg_jmp_lbl %1 %2 %7 %58
+
+  // Zero-count fast path
+  %63:usize = call buf_pos %2
+  call lbl_bind %6 %57 %63
+  call x64_mov_ri32 %1 %2 0 0
+  call x64_store64 %1 %2 5 %54 0
+  call x64_store64 %1 %2 5 %55 0
+  %64:usize = call buf_pos %2
+  call lbl_bind %6 %58 %64
+  ret
+end
+
+// Emit `split_mut %src <mid> %left:mut<T> %right:mut<T>`.
+fn cg_emit_split_mut %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:ro<usize> %4:ro<u8> %5:ro<usize> %6:mut<usize> -> void
+  %7:usize = len %2
+  %8:usize = len %3
+  guard <= 32 %7
+  guard <= 64 %8
+  %9:usize = ld %3 1
+  %10:usize = ld %3 33
+  %11:i64 = call parse_reg_tok %0 %9 %10
+  var %12:usize = 0
+  %13:bool = ge %11 0
+  if_cond %13
+    %14:usize = cast usize %11
+    set %12 = %14
+  end
+  %15:usize = ld %3 2
+  %16:usize = ld %3 34
+  %17:usize = ld %3 3
+  %18:usize = ld %3 35
+  %19:u8 = call parse_reg_ty_tok %0 %17 %18 %2
+  %20:usize = ld %2 11 // left_vreg
+  %21:usize = ld %3 4
+  %22:usize = ld %3 36
+  %23:u8 = call parse_reg_ty_tok %0 %21 %22 %2
+  %24:usize = ld %2 11 // right_vreg
+  %25:u8 = and %19 15
+  %26:u8 = call cg_scalar_bytes %25
+  %27:i32 = call cg_slot_disp %4 %2 %12
+  %28:i32 = sub %27 8
+  %29:i32 = call cg_slot_disp %4 %2 %20
+  %30:i32 = sub %29 8
+  %31:i32 = call cg_slot_disp %4 %2 %24
+  %32:i32 = sub %31 8
+  call x64_load64 %1 %2 8 5 %27 // r8 = src.ptr
+  call x64_load64 %1 %2 9 5 %28 // r9 = src.len
+  call cg_load_gp_op %0 %1 %2 %4 %5 %15 %16 10 // r10 = mid
+  call x64_alu64_rr %1 %2 7 10 9 // cmp mid, src.len
+  %33:usize = ld %2 24
+  call cg_jcc_lbl %1 %2 %6 0x87 %33 // ja default_ret_lbl
+  call x64_store64 %1 %2 5 %29 8    // left.ptr = src.ptr
+  call x64_store64 %1 %2 5 %30 10   // left.len = mid
+  call x64_mov_rr %1 %2 11 9
+  call x64_alu64_rr %1 %2 5 11 10   // r11 = src.len - mid
+  call x64_mov_rr %1 %2 0 10
+  %34:bool = eq %26 2
+  if_cond %34
+    call x64_shift64_imm %1 %2 4 0 1
+  end
+  %35:bool = eq %26 4
+  if_cond %35
+    call x64_shift64_imm %1 %2 4 0 2
+  end
+  %36:bool = eq %26 8
+  if_cond %36
+    call x64_shift64_imm %1 %2 4 0 3
+  end
+  call x64_alu64_rr %1 %2 0 8 0     // r8 = src.ptr + mid * elem_sz
+  call x64_store64 %1 %2 5 %31 8    // right.ptr
+  call x64_store64 %1 %2 5 %32 11   // right.len
+  ret
+end
+
+// Emit `st %slice %idx %val`.
+fn cg_emit_store %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:ro<usize> %4:ro<u8> %5:ro<usize> -> void
+  %6:usize = len %2
+  %7:usize = len %3
+  guard <= 32 %6
+  guard <= 64 %7
+  %8:usize = ld %3 1
+  %9:usize = ld %3 33
+  %10:i64 = call parse_reg_tok %0 %8 %9
+  var %11:usize = 0
+  %12:bool = ge %10 0
+  if_cond %12
+    %13:usize = cast usize %10
+    set %11 = %13
+  end
+  %14:u8 = call cg_vreg_ty %4 %11
+  %15:u8 = and %14 15 // elem_ty
+  %16:i32 = call cg_slot_disp %4 %2 %11
+  call x64_load64 %1 %2 6 5 %16 // rsi = slice.ptr
+  %17:usize = ld %3 2
+  %18:usize = ld %3 34
+  call cg_load_gp_op %0 %1 %2 %4 %5 %17 %18 1 // rcx = idx
+  %19:usize = ld %3 3
+  %20:usize = ld %3 35
+  %21:bool = eq %15 10 // f32
+  %22:bool = eq %15 11 // f64
+  %23:bool = or %21 %22
+  if_cond %23
+    call cg_load_fp_op %0 %1 %2 %4 %19 %20 %22 0
+    if_cond %22
+      call x64_movsd_store_idx %1 %2 6 1 3 0 0
+    else_br
+      call x64_movss_store_idx %1 %2 6 1 2 0 0
+    end
+    ret
+  end
+  call cg_load_gp_op %0 %1 %2 %4 %5 %19 %20 0 // rax = val
+  %24:u8 = call cg_scalar_bytes %15
+  var %25:u8 = 0
+  %26:bool = eq %24 2
+  if_cond %26
+    set %25 = 1
+  end
+  %27:bool = eq %24 4
+  if_cond %27
+    set %25 = 2
+  end
+  %28:bool = eq %24 8
+  if_cond %28
+    set %25 = 3
+  end
+  call x64_store_idx %1 %2 6 1 %25 %24 0
+  ret
+end
+
+// Emit scalar `reduce_*` loop tail upon `yield %y`.
+fn cg_emit_yield %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:ro<usize> %4:ro<u8> %5:ro<usize> %6:mut<usize> %7:mut<usize> %8:mut<usize> -> void
+  %9:usize = len %2
+  %10:usize = len %3
+  %11:usize = len %8
+  guard <= 32 %9
+  guard <= 64 %10
+  guard <= 512 %11
+  %12:usize = ld %2 25 // blk_depth
+  %13:bool = eq %12 0
+  if_cond %13
+    st %2 6 2
+    ret
+  end
+  %14:usize = sub %12 1
+  %15:bool = lt %14 64
+  if_cond %15
+    %16:usize = mul %14 8
+    %17:usize = add %16 1
+    %18:usize = add %16 2
+    %19:usize = add %16 3
+    %20:usize = add %16 4
+    %21:usize = add %16 5
+    %22:usize = ld %8 %17 // head_lbl
+    %23:usize = ld %8 %18 // exit_lbl
+    %24:usize = ld %8 %19 // reduce_op (0=add, 1=max, 2=min, 3=xor)
+    %25:usize = ld %8 %20 // dst_reg
+    %26:usize = ld %8 %21 // iv_reg
+    %27:usize = ld %3 1
+    %28:usize = ld %3 33
+    %29:u8 = call cg_vreg_ty %4 %25
+    %30:bool = eq %29 10
+    %31:bool = eq %29 11
+    %32:bool = or %30 %31
+    if_cond %32
+      %33:i32 = call cg_slot_disp %4 %2 %25
+      if_cond %31
+        call x64_movsd_load %1 %2 0 5 %33
+      else_br
+        call x64_movss_load %1 %2 0 5 %33
+      end
+      call cg_load_fp_op %0 %1 %2 %4 %27 %28 %31 1
+      var %34:u8 = 0 // ADD
+      %35:bool = eq %24 1
+      if_cond %35
+        set %34 = 5 // MAX
+      end
+      %36:bool = eq %24 2
+      if_cond %36
+        set %34 = 4 // MIN
+      end
+      call x64_sse_binop %1 %2 %34 %31 0 1
+      if_cond %31
+        call x64_movsd_store %1 %2 5 %33 0
+      else_br
+        call x64_movss_store %1 %2 5 %33 0
+      end
+    else_br
+      call cg_load_gp_vreg %1 %2 %4 %5 0 %25
+      call cg_load_gp_op %0 %1 %2 %4 %5 %27 %28 1
+      %37:bool = eq %24 0
+      if_cond %37
+        call x64_alu64_rr %1 %2 0 0 1 // add
+      end
+      %38:bool = eq %24 3
+      if_cond %38
+        call x64_alu64_rr %1 %2 6 0 1 // xor
+      end
+      %39:bool = eq %24 1
+      %40:bool = eq %24 2
+      %41:bool = or %39 %40
+      if_cond %41
+        %42:bool = ge %29 1
+        %43:bool = le %29 4
+        %44:bool = and %42 %43
+        call x64_alu64_rr %1 %2 7 0 1
+        var %45:u8 = 0
+        if_cond %39
+          %46:u8 = sel %44 0x8C 0x82
+          set %45 = %46
+        else_br
+          %47:u8 = sel %44 0x8F 0x87
+          set %45 = %47
+        end
+        call x64_cmovcc %1 %2 %45 0 1
+      end
+      call cg_canon_gp %1 %2 0 %29
+      call cg_store_gp_vreg %1 %2 %4 %25 0
+    end
+    // Increment IV & jump back to head_lbl
+    call cg_load_gp_vreg %1 %2 %4 %5 0 %26
+    call x64_alu64_ri32 %1 %2 0 0 1
+    call cg_store_gp_vreg %1 %2 %4 %26 0
+    call cg_jmp_lbl %1 %2 %7 %22
+    %48:usize = call buf_pos %2
+    call lbl_bind %6 %23 %48
+    st %2 25 %14
+  end
+  ret
+end
+
+// =============================================================================
+// 5. Structured Control-Flow Block Closing (`end`)
+// =============================================================================
+
+// Close top structured block in `blk_stk` (`if_cond`, `for_range`/`par_for`, or `while_lt`).
+fn cg_emit_end_block %0:mut<u8> %1:mut<usize> %2:ro<u8> %3:ro<usize> %4:mut<usize> %5:mut<usize> %6:mut<usize> -> void
+  %7:usize = len %1
+  %8:usize = len %2
+  %9:usize = len %6
+  guard <= 32 %7
+  guard <= 16384 %8
+  guard <= 512 %9
+  %10:usize = ld %1 25
+  %11:bool = eq %10 0
+  if_cond %11
+    ret
+  end
+  %12:usize = sub %10 1
+  %13:bool = lt %12 64
+  if_cond %13
+    %14:usize = mul %12 8
+    %15:usize = add %14 1
+    %16:usize = add %14 2
+    %17:usize = add %14 3
+    %18:usize = add %14 4
+    %19:usize = ld %6 %14 // kind
+    %20:usize = ld %6 %15 // lbl_a
+    %21:usize = ld %6 %16 // lbl_b
+    %22:usize = ld %6 %17 // aux
+    %23:usize = ld %6 %18 // iv_reg
+    %24:bool = eq %19 1 // if_cond
+    if_cond %24
+      %25:usize = call buf_pos %1
+      %26:bool = eq %22 0
+      if_cond %26
+        call lbl_bind %4 %20 %25 // bind else_lbl
+      else_br
+        call lbl_bind %4 %21 %25 // bind end_lbl
+      end
+    end
+    %27:bool = eq %19 2 // for_range / par_for
+    if_cond %27
+      %28:usize = call buf_pos %1
+      call lbl_bind %4 %22 %28 // bind step_lbl
+      var %29:bool = false
+      %30:bool = lt %23 2048
+      if_cond %30
+        %31:usize = mul %23 8
+        %32:usize = add %31 1
+        %33:usize = add %31 2
+        %34:u8 = ld %2 %32
+        %35:u8 = and %34 16 // is_pinned_gpr
+        %36:bool = ne %35 0
+        if_cond %36
+          %37:u8 = ld %2 %33
+          call x64_alu64_ri32 %0 %1 0 %37 1 // add pinned_iv, 1
+          set %29 = true
+        end
+      end
+      %38:bool = not %29
+      if_cond %38
+        call cg_load_gp_vreg %0 %1 %2 %3 0 %23
+        call x64_alu64_ri32 %0 %1 0 0 1
+        call cg_store_gp_vreg %0 %1 %2 %23 0
+      end
+      call cg_jmp_lbl %0 %1 %5 %20
+      %39:usize = call buf_pos %1
+      call lbl_bind %4 %21 %39 // bind exit_lbl
+    end
+    %40:bool = eq %19 3 // while_lt
+    if_cond %40
+      call cg_jmp_lbl %0 %1 %5 %20
+      %41:usize = call buf_pos %1
+      call lbl_bind %4 %21 %41 // bind exit_lbl
+    end
+    st %1 25 %12
+  end
+  ret
+end
+
+// =============================================================================
+// 6. Main Function Compiler Entrypoint (`compile_native_fn`)
+// =============================================================================
+
+// Compile a single `!N2` function (header already lexed in `toks`, `st[9]` at body start)
+// into native x86_64 + AVX-512 machine code in `code`, resolving all local relocations.
+pub fn compile_native_fn %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:mut<usize> %4:ro<usize> %5:ro<u8> %6:mut<u8> %7:mut<usize> %8:mut<usize> %9:mut<usize> %10:mut<usize> %11:mut<usize> -> void
+  %12:usize = len %2
+  %13:usize = len %3
+  %14:usize = len %6
+  %15:usize = len %7
+  %16:usize = len %10
+  %17:usize = len %11
+  guard <= 32 %12
+  guard <= 64 %13
+  guard <= 16384 %14
+  guard <= 2048 %15
+  guard <= 512 %16
+  guard <= 32 %17
+
+  // Save ordered parameter vreg IDs into `blk_stk[0..param_cnt]` before `analyze_function` overwrites `toks`.
+  %18:usize = ld %2 10 // header token count
+  var %19:usize = 0 // fn_tok_idx
+  %20:usize = ld %3 0
+  %21:usize = ld %3 32
+  %22:u64 = call pack_tok_lo %0 %20 %21
+  %23:bool = eq %21 3
+  %24:bool = eq %22 0x627570 // "pub"
+  %25:bool = and %23 %24
+  if_cond %25
+    set %19 = 1
+  end
+  %26:usize = add %19 2 // first param tok idx
+  %27:bool = ge %18 4
+  if_cond %27
+    %28:usize = sub %18 2 // "->" tok idx
+    %29:bool = ge %28 %26
+    if_cond %29
+      %30:usize = sub %28 %26 // param_cnt
+      for_range %31 0 %30
+        %32:usize = add %26 %31
+        %33:bool = lt %32 32
+        if_cond %33
+          %34:bool = lt %31 512
+          if_cond %34
+            %36:usize = add %32 32
+            %37:usize = ld %3 %32
+            %38:usize = ld %3 %36
+            %39:u8 = call parse_reg_ty_tok %0 %37 %38 %2
+            %40:usize = ld %2 11
+            st %10 %31 %40
+          end
+        end
+      end
+    end
+  end
+
+  // Run Pass 1 analysis: register metadata, constant folding, top-5 callee-saved GPR pinning.
+  call analyze_function %0 %2 %3 %6 %7
+  %41:usize = ld %2 6
+  %42:bool = ne %41 0
+  if_cond %42
+    ret
+  end
+
+  // Initialize local label generator, epilogue/default-return labels, and prologue.
+  st %2 3 0
+  st %2 25 0
+  %43:usize = call fresh_lbl %2 // epilogue_lbl
+  %44:usize = call fresh_lbl %2 // default_ret_lbl
+  st %2 23 %43
+  st %2 24 %44
+  call cg_emit_prologue %1 %2 %6 %10
+
+  // Main statement lowering loop until matching function `end` (at `st[25] == 0`).
+  var %45:usize = 0 // done flag
+  while_lt %45 1
+    %46:usize = call next_line_tokens %0 %2 %3
+    %47:usize = ld %2 6
+    %48:bool = ne %47 0
+    if_cond %48
+      ret
+    end
+    %49:bool = eq %46 0
+    if_cond %49
+      st %2 6 5
+      ret
+    end
+    %50:usize = ld %3 0
+    %51:usize = ld %3 32
+    %52:u64 = call pack_tok_lo %0 %50 %51
+    %53:u64 = call pack_tok_hi %0 %50 %51
+
+    // `end`
+    %54:bool = eq %51 3
+    %55:bool = eq %52 0x646E65
+    %56:bool = and %54 %55
+    if_cond %56
+      %57:usize = ld %2 25
+      %58:bool = eq %57 0
+      if_cond %58
+        set %45 = 1
+        break_loop
+      end
+      call cg_emit_end_block %1 %2 %6 %7 %8 %9 %10
+      continue_loop
+    end
+
+    // `else_br`
+    %59:bool = eq %51 7
+    %60:bool = eq %52 0x72625F65736C65
+    %61:bool = and %59 %60
+    if_cond %61
+      %62:usize = ld %2 25
+      %63:bool = gt %62 0
+      if_cond %63
+        %64:usize = sub %62 1
+        %65:bool = lt %64 64
+        if_cond %65
+          %66:usize = mul %64 8
+          %67:usize = add %66 1
+          %68:usize = add %66 2
+          %69:usize = add %66 3
+          %70:usize = ld %10 %67 // else_lbl
+          %71:usize = ld %10 %68 // end_lbl
+          call cg_jmp_lbl %1 %2 %9 %71
+          %72:usize = call buf_pos %2
+          call lbl_bind %8 %70 %72
+          st %10 %69 1 // has_else = 1
+        end
+      end
+      continue_loop
+    end
+
+    // `if_cond <cond>`
+    %73:bool = eq %51 7
+    %74:bool = eq %52 0x646E6F635F6669
+    %75:bool = and %73 %74
+    if_cond %75
+      %76:usize = ld %3 1
+      %77:usize = ld %3 33
+      call cg_load_gp_op %0 %1 %2 %6 %7 %76 %77 0
+      call x64_test64_rr %1 %2 0 0
+      %78:usize = call fresh_lbl %2 // else_lbl
+      %79:usize = call fresh_lbl %2 // end_lbl
+      call cg_jcc_lbl %1 %2 %9 0x84 %78 // jz else_lbl
+      %80:usize = ld %2 25
+      %81:bool = lt %80 64
+      if_cond %81
+        %82:usize = mul %80 8
+        %83:usize = add %82 1
+        %84:usize = add %82 2
+        %85:usize = add %82 3
+        st %10 %82 1
+        st %10 %83 %78
+        st %10 %84 %79
+        st %10 %85 0
+        %86:usize = add %80 1
+        st %2 25 %86
+      else_br
+        st %2 6 4
+        ret
+      end
+      continue_loop
+    end
+
+    // `for_range %iv <lo> <hi>` or `par_for %iv <lo> <hi>`
+    %87:bool = eq %51 9
+    %88:bool = eq %52 0x676E61725F726F66
+    %89:bool = eq %53 0x65
+    %90:bool = and %87 %88
+    %91:bool = and %90 %89
+    %92:bool = eq %51 7
+    %93:bool = eq %52 0x726F665F726170
+    %94:bool = and %92 %93
+    %95:bool = or %91 %94
+    if_cond %95
+      %96:usize = ld %3 1
+      %97:usize = ld %3 33
+      %98:i64 = call parse_reg_tok %0 %96 %97
+      var %99:usize = 0
+      %100:bool = ge %98 0
+      if_cond %100
+        %101:usize = cast usize %98
+        set %99 = %101
+      end
+      %102:usize = ld %3 2
+      %103:usize = ld %3 34
+      %104:usize = ld %3 3
+      %105:usize = ld %3 35
+      call cg_load_gp_op %0 %1 %2 %6 %7 %102 %103 0
+      call cg_store_gp_vreg %1 %2 %6 %99 0
+      %106:usize = call fresh_lbl %2 // head_lbl
+      %107:usize = call fresh_lbl %2 // step_lbl
+      %108:usize = call fresh_lbl %2 // exit_lbl
+      %109:usize = call buf_pos %2
+      call lbl_bind %8 %106 %109
+      call cg_load_gp_vreg %1 %2 %6 %7 0 %99
+      call cg_load_gp_op %0 %1 %2 %6 %7 %104 %105 1
+      call x64_alu64_rr %1 %2 7 0 1
+      call cg_jcc_lbl %1 %2 %9 0x83 %108 // jae exit_lbl
+      %110:usize = ld %2 25
+      %111:bool = lt %110 64
+      if_cond %111
+        %112:usize = mul %110 8
+        %113:usize = add %112 1
+        %114:usize = add %112 2
+        %115:usize = add %112 3
+        %116:usize = add %112 4
+        st %10 %112 2
+        st %10 %113 %106
+        st %10 %114 %108
+        st %10 %115 %107
+        st %10 %116 %99
+        %117:usize = add %110 1
+        st %2 25 %117
+      else_br
+        st %2 6 4
+        ret
+      end
+      continue_loop
+    end
+
+    // `while_lt <a> <b>`
+    %118:bool = eq %51 8
+    %119:bool = eq %52 0x746C5F656C696877
+    %120:bool = and %118 %119
+    if_cond %120
+      %121:usize = ld %3 1
+      %122:usize = ld %3 33
+      %123:usize = ld %3 2
+      %124:usize = ld %3 34
+      var %125:u8 = 9 // default unsigned usize
+      %126:i64 = call parse_reg_tok %0 %121 %122
+      %127:bool = ge %126 0
+      if_cond %127
+        %128:usize = cast usize %126
+        %129:u8 = call cg_vreg_ty %6 %128
+        set %125 = %129
+      else_br
+        %130:i64 = call parse_reg_tok %0 %123 %124
+        %131:bool = ge %130 0
+        if_cond %131
+          %132:usize = cast usize %130
+          %133:u8 = call cg_vreg_ty %6 %132
+          set %125 = %133
+        end
+      end
+      %134:bool = ge %125 1
+      %135:bool = le %125 4
+      %136:bool = and %134 %135 // is_signed
+      %137:usize = call fresh_lbl %2 // head_lbl
+      %138:usize = call fresh_lbl %2 // exit_lbl
+      %139:usize = call buf_pos %2
+      call lbl_bind %8 %137 %139
+      call cg_load_gp_op %0 %1 %2 %6 %7 %121 %122 0
+      call cg_load_gp_op %0 %1 %2 %6 %7 %123 %124 1
+      call x64_alu64_rr %1 %2 7 0 1
+      %140:u8 = sel %136 0x8D 0x83 // jge / jae
+      call cg_jcc_lbl %1 %2 %9 %140 %138
+      %141:usize = ld %2 25
+      %142:bool = lt %141 64
+      if_cond %142
+        %143:usize = mul %141 8
+        %144:usize = add %143 1
+        %145:usize = add %143 2
+        %146:usize = add %143 3
+        st %10 %143 3
+        st %10 %144 %137
+        st %10 %145 %138
+        st %10 %146 %137
+        %147:usize = add %141 1
+        st %2 25 %147
+      else_br
+        st %2 6 4
+        ret
+      end
+      continue_loop
+    end
+
+    // `break_loop` / `continue_loop`
+    %148:bool = eq %51 10
+    %149:bool = eq %52 0x6F6C5F6B61657262 // "break_lo"
+    %150:bool = eq %53 0x706F             // "op"
+    %151:bool = and %148 %149
+    %152:bool = and %151 %150
+    %153:bool = eq %51 13
+    %154:bool = eq %52 0x65756E69746E6F63 // "continue"
+    %155:bool = eq %53 0x706F6F6C5F       // "_loop"
+    %156:bool = and %153 %154
+    %157:bool = and %156 %155
+    %158:bool = or %152 %157
+    if_cond %158
+      %159:usize = ld %2 25
+      var %160:usize = %159
+      while_lt 0 %160
+        %161:usize = sub %160 1
+        set %160 = %161
+        %162:bool = lt %160 64
+        if_cond %162
+          %163:usize = mul %160 8
+          %164:usize = ld %10 %163
+          %165:bool = eq %164 2
+          %166:bool = eq %164 3
+          %167:bool = or %165 %166
+          if_cond %167
+            %168:usize = sel %152 2 3
+            %169:usize = add %163 %168
+            %400:usize = ld %10 %169
+            call cg_jmp_lbl %1 %2 %9 %400
+            break_loop
+          end
+        end
+      end
+      continue_loop
+    end
+
+    // `var %r:T = <init>`
+    %170:bool = eq %51 3
+    %171:bool = eq %52 0x726176
+    %172:bool = and %170 %171
+    if_cond %172
+      %173:usize = ld %3 1
+      %174:usize = ld %3 33
+      %175:u8 = call parse_reg_ty_tok %0 %173 %174 %2
+      %176:usize = ld %2 11
+      %177:usize = ld %3 3
+      %178:usize = ld %3 35
+      %179:bool = eq %175 10
+      %180:bool = eq %175 11
+      %181:bool = or %179 %180
+      if_cond %181
+        call cg_load_fp_op %0 %1 %2 %6 %177 %178 %180 0
+        %182:i32 = call cg_slot_disp %6 %2 %176
+        if_cond %180
+          call x64_movsd_store %1 %2 5 %182 0
+        else_br
+          call x64_movss_store %1 %2 5 %182 0
+        end
+      else_br
+        call cg_load_gp_op %0 %1 %2 %6 %7 %177 %178 0
+        call cg_canon_gp %1 %2 0 %175
+        call cg_store_gp_vreg %1 %2 %6 %176 0
+      end
+      continue_loop
+    end
+
+    // `set %r = <val>`
+    %183:bool = eq %51 3
+    %184:bool = eq %52 0x746573
+    %185:bool = and %183 %184
+    if_cond %185
+      %186:usize = ld %3 1
+      %187:usize = ld %3 33
+      %188:i64 = call parse_reg_tok %0 %186 %187
+      var %189:usize = 0
+      %190:bool = ge %188 0
+      if_cond %190
+        %191:usize = cast usize %188
+        set %189 = %191
+      end
+      %192:u8 = call cg_vreg_ty %6 %189
+      %193:usize = ld %3 3
+      %194:usize = ld %3 35
+      %195:bool = eq %192 10
+      %196:bool = eq %192 11
+      %197:bool = or %195 %196
+      if_cond %197
+        call cg_load_fp_op %0 %1 %2 %6 %193 %194 %196 0
+        %198:i32 = call cg_slot_disp %6 %2 %189
+        if_cond %196
+          call x64_movsd_store %1 %2 5 %198 0
+        else_br
+          call x64_movss_store %1 %2 5 %198 0
+        end
+      else_br
+        call cg_load_gp_op %0 %1 %2 %6 %7 %193 %194 0
+        call cg_canon_gp %1 %2 0 %192
+        call cg_store_gp_vreg %1 %2 %6 %189 0
+      end
+      continue_loop
+    end
+
+    // `st %slice %idx %val`
+    %199:bool = eq %51 2
+    %200:bool = eq %52 0x7473
+    %201:bool = and %199 %200
+    if_cond %201
+      call cg_emit_store %0 %1 %2 %3 %6 %7
+      continue_loop
+    end
+
+    // `guard <cmp> <a> <b>`
+    %202:bool = eq %51 5
+    %203:bool = eq %52 0x6472617567
+    %204:bool = and %202 %203
+    if_cond %204
+      call cg_emit_guard %0 %1 %2 %3 %6 %7 %9
+      continue_loop
+    end
+
+    // `guard_pow2 <x>`
+    %205:bool = eq %51 10
+    %206:bool = eq %52 0x6F705F6472617567 // "guard_po"
+    %207:bool = eq %53 0x3277             // "w2"
+    %208:bool = and %205 %206
+    %209:bool = and %208 %207
+    if_cond %209
+      %210:usize = ld %3 1
+      %211:usize = ld %3 33
+      call cg_load_gp_op %0 %1 %2 %6 %7 %210 %211 0
+      %212:usize = ld %2 24
+      call x64_test64_rr %1 %2 0 0
+      call cg_jcc_lbl %1 %2 %9 0x84 %212 // jz default_ret_lbl
+      call x64_lea_disp %1 %2 1 0 -1     // rcx = rax - 1
+      call x64_test64_rr %1 %2 0 1
+      call cg_jcc_lbl %1 %2 %9 0x85 %212 // jnz default_ret_lbl
+      continue_loop
+    end
+
+    // `arena_alloc [align(N)] %dst:mut<T> %arena <count>`
+    %213:bool = eq %51 11
+    %214:bool = eq %52 0x6C615F616E657261 // "arena_al"
+    %215:bool = eq %53 0x636F6C           // "loc"
+    %216:bool = and %213 %214
+    %217:bool = and %216 %215
+    if_cond %217
+      call cg_emit_arena_alloc %0 %1 %2 %3 %6 %7 %8 %9 %46
+      continue_loop
+    end
+
+    // `split_mut %src <mid> %left:mut<T> %right:mut<T>`
+    %218:bool = eq %51 9
+    %219:bool = eq %52 0x756D5F74696C7073 // "split_mu"
+    %220:bool = eq %53 0x74               // "t"
+    %221:bool = and %218 %219
+    %222:bool = and %221 %220
+    if_cond %222
+      call cg_emit_split_mut %0 %1 %2 %3 %6 %7 %9
+      continue_loop
+    end
+
+    // `call <void_fn> ...`
+    %223:bool = eq %51 4
+    %224:bool = eq %52 0x6C6C6163
+    %225:bool = and %223 %224
+    if_cond %225
+      call cg_emit_call %0 %1 %2 %3 %4 %5 %6 %7 %9 false 0
+      continue_loop
+    end
+
+    // `ret [val]`
+    %226:bool = eq %51 3
+    %227:bool = eq %52 0x746572
+    %228:bool = and %226 %227
+    if_cond %228
+      %229:usize = ld %2 17 // ret_type_tag
+      %230:bool = ge %46 2
+      %231:bool = ne %229 13
+      %232:bool = and %230 %231
+      if_cond %232
+        %233:usize = ld %3 1
+        %234:usize = ld %3 33
+        %235:bool = eq %229 10
+        %236:bool = eq %229 11
+        %237:bool = or %235 %236
+        if_cond %237
+          call cg_load_fp_op %0 %1 %2 %6 %233 %234 %236 0
+        else_br
+          call cg_load_gp_op %0 %1 %2 %6 %7 %233 %234 0
+          %238:u8 = cast u8 %229
+          call cg_canon_gp %1 %2 0 %238
+        end
+      end
+      %239:usize = ld %2 23 // epilogue_lbl
+      call cg_jmp_lbl %1 %2 %9 %239
+      continue_loop
+    end
+
+    // `yield %y` (closes scalar reduce loop)
+    %240:bool = eq %51 5
+    %241:bool = eq %52 0x646C656979
+    %242:bool = and %240 %241
+    if_cond %242
+      call cg_emit_yield %0 %1 %2 %3 %6 %7 %8 %9 %10
+      continue_loop
+    end
+
+    // Skip `prefetch` / `requires` / `ensures`
+    %243:bool = eq %51 8
+    %244:bool = eq %52 0x6863746566657270 // "prefetch"
+    %245:bool = eq %52 0x7365726975716572 // "requires"
+    %246:bool = or %244 %245
+    %247:bool = and %243 %246
+    %248:bool = eq %51 7
+    %249:bool = eq %52 0x73657275736E65   // "ensures"
+    %250:bool = and %248 %249
+    %251:bool = or %247 %250
+    if_cond %251
+      continue_loop
+    end
+
+    // SSA binding: `%dst:T = <rhs>` (`tok[1] == "="`)
+    %252:bool = ge %46 4
+    if_cond %252
+      %253:usize = ld %3 1
+      %254:usize = ld %3 33
+      %255:u64 = call pack_tok_lo %0 %253 %254
+      %256:bool = eq %254 1
+      %257:bool = eq %255 0x3D
+      %258:bool = and %256 %257
+      if_cond %258
+        %259:u8 = call parse_reg_ty_tok %0 %50 %51 %2
+        %260:usize = ld %2 11 // dst_vreg
+        %261:usize = ld %3 2
+        %262:usize = ld %3 34
+        %263:u64 = call pack_tok_lo %0 %261 %262
+        %264:u64 = call pack_tok_hi %0 %261 %262
+
+        // Check `call`
+        %265:bool = eq %262 4
+        %266:bool = eq %263 0x6C6C6163
+        %267:bool = and %265 %266
+        if_cond %267
+          call cg_emit_call %0 %1 %2 %3 %4 %5 %6 %7 %9 true %260
+          continue_loop
+        end
+
+        // Check `reduce_add` / `reduce_max` / `reduce_min` / `reduce_xor`
+        %268:bool = eq %46 6
+        %269:bool = eq %262 10
+        %270:bool = and %268 %269
+        if_cond %270
+          %271:bool = eq %263 0x615F656375646572 // "reduce_add"
+          %272:bool = eq %264 0x6464
+          %273:bool = and %271 %272
+          %274:bool = eq %263 0x6D5F656375646572 // "reduce_max"/"reduce_min"
+          %275:bool = eq %264 0x7861
+          %276:bool = eq %264 0x6E69
+          %277:bool = and %274 %275
+          %278:bool = and %274 %276
+          %279:bool = eq %263 0x785F656375646572 // "reduce_xor"
+          %280:bool = eq %264 0x726F
+          %281:bool = and %279 %280
+          %282:bool = or %273 %277
+          %283:bool = or %278 %281
+          %284:bool = or %282 %283
+          if_cond %284
+            // Save header operands before `classify_reduce_loop` peeks & overwrites `toks`
+            %285:usize = ld %3 3  // init_off
+            %286:usize = ld %3 35 // init_len
+            %287:usize = ld %3 4  // trip_off
+            %288:usize = ld %3 36 // trip_len
+            %289:usize = ld %3 5  // iv_off
+            %290:usize = ld %3 37 // iv_len
+            %291:i64 = call parse_reg_tok %0 %289 %290
+            var %292:usize = 0
+            %293:bool = ge %291 0
+            if_cond %293
+              %294:usize = cast usize %291
+              set %292 = %294
+            end
+            // Fast path: AVX-512 SIMD emission for classified `reduce_add`
+            if_cond %273
+              %295:usize = call classify_reduce_loop %0 %2 %3 %6 %11
+              %296:bool = ne %295 0
+              if_cond %296
+                %297:bool = call emit_reduce_simd %1 %2 %8 %9 %6 %11
+                if_cond %297
+                  %298:usize = ld %11 4 // body_end_cursor (post-yield)
+                  st %2 9 %298
+                  continue_loop
+                end
+              end
+            end
+            // Scalar fallback loop for unclassified `reduce_*`
+            var %299:usize = 0 // 0=add, 1=max, 2=min, 3=xor
+            if_cond %277
+              set %299 = 1
+            end
+            if_cond %278
+              set %299 = 2
+            end
+            if_cond %281
+              set %299 = 3
+            end
+            %300:bool = eq %259 10
+            %301:bool = eq %259 11
+            %302:bool = or %300 %301
+            if_cond %302
+              call cg_load_fp_op %0 %1 %2 %6 %285 %286 %301 0
+              %303:i32 = call cg_slot_disp %6 %2 %260
+              if_cond %301
+                call x64_movsd_store %1 %2 5 %303 0
+              else_br
+                call x64_movss_store %1 %2 5 %303 0
+              end
+            else_br
+              call cg_load_gp_op %0 %1 %2 %6 %7 %285 %286 0
+              call cg_canon_gp %1 %2 0 %259
+              call cg_store_gp_vreg %1 %2 %6 %260 0
+            end
+            call x64_mov_ri32 %1 %2 0 0
+            call cg_store_gp_vreg %1 %2 %6 %292 0 // iv = 0
+            %304:usize = call fresh_lbl %2 // head_lbl
+            %305:usize = call fresh_lbl %2 // exit_lbl
+            %306:usize = call buf_pos %2
+            call lbl_bind %8 %304 %306
+            call cg_load_gp_vreg %1 %2 %6 %7 0 %292
+            call cg_load_gp_op %0 %1 %2 %6 %7 %287 %288 1
+            call x64_alu64_rr %1 %2 7 0 1
+            call cg_jcc_lbl %1 %2 %9 0x83 %305 // jae exit_lbl
+            %307:usize = ld %2 25
+            %308:bool = lt %307 64
+            if_cond %308
+              %309:usize = mul %307 8
+              %310:usize = add %309 1
+              %311:usize = add %309 2
+              %312:usize = add %309 3
+              %313:usize = add %309 4
+              %314:usize = add %309 5
+              st %10 %309 4
+              st %10 %310 %304
+              st %10 %311 %305
+              st %10 %312 %299
+              st %10 %313 %260
+              st %10 %314 %292
+              %315:usize = add %307 1
+              st %2 25 %315
+            else_br
+              st %2 6 4
+              ret
+            end
+            continue_loop
+          end
+        end
+
+        // Regular SSA expression (`f32`/`f64` vs integer/`bool`)
+        %316:bool = eq %259 10
+        %317:bool = eq %259 11
+        %318:bool = or %316 %317
+        if_cond %318
+          call cg_emit_fp_expr %0 %1 %2 %3 %6 %7 %260 %259
+        else_br
+          call cg_emit_int_expr %0 %1 %2 %3 %6 %7 %8 %9 %260 %259
+        end
+        continue_loop
+      end
+    end
+  end
+
+  // Emit shared epilogue & resolve all kind=0 local branch relocations immediately
+  call cg_emit_epilogue %1 %2 %8
+  call reloc_apply_local %1 %2 %8 %9
+  ret
+end

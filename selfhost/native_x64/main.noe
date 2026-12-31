@@ -1,0 +1,133 @@
+!N2
+
+// =============================================================================
+// `selfhost/native_x64/main.noe` — Pure `!N2` Zero-LLVM x86_64 + AVX-512
+// Native ELF64 `.so` Compiler Root Entrypoint
+// =============================================================================
+// Root module of the 8-module native x86_64 compiler (0 `unsafe`, 0 `trusted`).
+// Because `main` is the root module, `noesisc_native_compile` remains unmangled
+// and exports the exact C-ABI symbol `noesis_noesisc_native_compile`.
+// =============================================================================
+
+use buf buf_pos
+use buf align_to
+use buf reloc_apply_calls
+use elf64 emit_elf64_so
+use lexer next_line_tokens
+use lexer pack_tok_lo
+use lexer scan_all_fn_sigs
+use codegen compile_native_fn
+
+// Compile `!N2` source bytes `%0` directly into a Linux x86-64 ELF64 `.so` in `%1`
+// using scratch linear arena `%2` (recommended >= 2 MiB; zero heap malloc).
+// Returns: >= 0 exact ELF64 `.so` byte length, or negative error code:
+//          -1 missing `!N2`, -2 syntax/lex, -3 reg/type, -4 buffer overflow, -5 unclosed block.
+pub fn noesisc_native_compile %0:ro<u8> %1:mut<u8> %2:arena -> i64
+  arena_alloc %3:mut<usize> %2 32       // compiler/buffer state
+  arena_alloc %4:mut<usize> %2 64       // line token offsets [0..32] & lengths [32..64]
+  arena_alloc %5:mut<usize> %2 512      // fn_names (256 fns x 2)
+  arena_alloc %6:mut<u8> %2 8192        // fn_sigs (256 fns x 32B)
+  arena_alloc %7:mut<usize> %2 256      // fn_offs (256 fns)
+  arena_alloc %8:mut<u8> %2 16384       // reg_meta (2048 vregs x 8B)
+  arena_alloc %9:mut<usize> %2 2048     // const_vals (2048)
+  arena_alloc %10:mut<usize> %2 4096    // lbl_offs (4096 local labels/fn)
+  arena_alloc %11:mut<usize> %2 49152   // relocs (16384 x 3 words)
+  arena_alloc %12:mut<usize> %2 512     // blk_stk (64 nested blocks x 8 words)
+  arena_alloc %13:mut<usize> %2 32      // pat_info (32)
+  arena_alloc %14:mut<u8> %2 1048576    // `.text` staging buffer (1 MiB)
+
+  for_range %15 0 32
+    st %3 %15 0
+  end
+  for_range %16 0 256
+    st %7 %16 0
+  end
+
+  // Pass 1: validate `!N2` header, scan all function signatures (up to 256 fns), verify block balance.
+  call scan_all_fn_sigs %0 %3 %4 %5 %6
+  %17:usize = ld %3 6
+  %18:bool = ne %17 0
+  if_cond %18
+    %19:i64 = cast i64 %17
+    %20:i64 = neg %19
+    ret %20
+  end
+
+  // Pass 2: emit native x86_64 + AVX-512 machine code for every function into `%14`.
+  st %3 0 0
+  st %3 1 0
+  st %3 2 0
+  st %3 3 0
+  st %3 9 0
+  %21:usize = call next_line_tokens %0 %3 %4 // skip `!N2`
+  var %22:usize = 0 // fn_idx
+  var %23:usize = 0 // eof flag
+  while_lt %23 1
+    %24:usize = call next_line_tokens %0 %3 %4
+    %25:usize = ld %3 6
+    %26:bool = ne %25 0
+    if_cond %26
+      %27:i64 = cast i64 %25
+      %28:i64 = neg %27
+      ret %28
+    end
+    %29:bool = eq %24 0
+    if_cond %29
+      set %23 = 1
+      break_loop
+    end
+    // Skip top-level `use <mod> <sym>` imports if present
+    %30:usize = ld %4 0
+    %31:usize = ld %4 32
+    %32:u64 = call pack_tok_lo %0 %30 %31
+    %33:bool = eq %31 3
+    %34:bool = eq %32 0x657375 // "use"
+    %35:bool = and %33 %34
+    if_cond %35
+      continue_loop
+    end
+    // Align function entry to 16 bytes (`0x90` NOP padding) and record offset
+    call align_to %14 %3 16 0x90
+    %36:usize = call buf_pos %3
+    %37:bool = lt %22 256
+    if_cond %37
+      st %7 %22 %36
+    end
+    call compile_native_fn %0 %14 %3 %4 %5 %6 %8 %9 %10 %11 %12 %13
+    %38:usize = ld %3 6
+    %39:bool = ne %38 0
+    if_cond %39
+      %40:i64 = cast i64 %38
+      %41:i64 = neg %40
+      ret %41
+    end
+    %42:usize = ld %3 1
+    %43:bool = ne %42 0
+    if_cond %43
+      ret -4
+    end
+    %44:usize = add %22 1
+    set %22 = %44
+  end
+
+  // Patch every cross-function `call rel32` across the entire module.
+  call reloc_apply_calls %14 %3 %7 %11
+  %45:usize = call buf_pos %3 // code_len
+  %46:usize = ld %3 4         // fn_count
+  %47:usize = ld %3 1
+  %48:bool = ne %47 0
+  if_cond %48
+    ret -4
+  end
+
+  // Pass 3: emit complete zero-relocation Linux x86-64 ELF64 `.so` directly into `%1`.
+  call emit_elf64_so %1 %3 %14 %45 %0 %5 %7 %46
+  %49:usize = ld %3 1
+  %50:bool = ne %49 0
+  if_cond %50
+    ret -4
+  end
+  %51:usize = ld %3 0
+  %52:i64 = cast i64 %51
+  ret %52
+end

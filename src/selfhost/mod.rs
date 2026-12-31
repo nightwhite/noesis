@@ -31,6 +31,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+pub mod native;
+pub use native::{
+    compile_n2_zero_llvm_so, load_noesisc_native_from_fs, noesisc_native_source,
+    run_zero_llvm_bootstrap, LoadedNativeCompiler, LoadedNativeUserLib, ZeroLlvmBootstrapReport,
+    NATIVE_DEFAULT_ARENA_CAPACITY, NATIVE_DEFAULT_OUTPUT_CAPACITY, NOESISC_NATIVE_MODULES,
+};
+
 use crate::nir::llvm::driver::detect_llvm_clang;
 use crate::nir::{
     blake3_256, compile_nir_llvm, lower_n2_module, CrateType, LlvmBuildOptions, TargetTriple,

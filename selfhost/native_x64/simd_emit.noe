@@ -1,0 +1,842 @@
+!N2
+
+// =============================================================================
+// `selfhost/native_x64/simd_emit.noe` — EVEX AVX-512F / AVX-512BW Hot-Loop
+// Code Generator for Classified `reduce_add` Kernels
+// =============================================================================
+// Pure `!N2` (0 `unsafe`, 0 `trusted`, 100% statically proven bounds).
+// Emits zero-bounds-check 512-bit SIMD kernels + exact scalar remainder tails
+// for all 4 patterns recognized by `opt_regalloc::classify_reduce_loop`:
+//   1 = PATTERN_Q8_DOT          (4x-unrolled 16-wide AVX-512F FMA, 64 elems/iter)
+//   2 = PATTERN_SOA_TICK_FILTER (2x-unrolled 16-wide AVX-512F masked FMA, 32/iter)
+//   3 = PATTERN_BYTE_DELIM_SCAN (64-byte/iter AVX-512BW vpcmpeqb + korq + popcnt)
+//   4 = PATTERN_F32_DOT         (4x-unrolled 16-wide AVX-512F FMA, 64 elems/iter)
+//
+// Register discipline: NEVER clobbers callee-saved GPRs (RBX=3, R12..R15) that
+// hold pinned vregs from `opt_regalloc`. Uses ONLY caller-saved scratch GPRs
+// (RAX=0, RCX=1, RDX=2, RSI=6, RDI=7, R8..R11) and ZMM0..ZMM12 / k1..k4.
+// =============================================================================
+
+use buf buf_pos
+use buf fresh_lbl
+use buf lbl_bind
+use buf reloc_add
+
+use x64_enc x64_jmp_rel32
+use x64_enc x64_jcc_rel32
+use x64_enc x64_mov_rr
+use x64_enc x64_mov32_rr
+use x64_enc x64_mov_ri32
+use x64_enc x64_mov_ri64
+use x64_enc x64_load64
+use x64_enc x64_store64
+use x64_enc x64_load_idx
+use x64_enc x64_alu64_rr
+use x64_enc x64_alu64_ri32
+use x64_enc x64_shift64_imm
+use x64_enc x64_test64_rr
+use x64_enc x64_setcc
+use x64_enc x64_popcnt64
+use x64_enc x64_movsxd
+use x64_enc x64_movd_xmm_gpr
+use x64_enc x64_movss_load
+use x64_enc x64_movss_store
+use x64_enc x64_movss_load_idx
+use x64_enc x64_sse_binop
+use x64_enc x64_cvtsi2fp
+use x64_enc avx512_vpxord_zero
+use x64_enc avx512_vbroadcastss_xmm
+use x64_enc avx512_vmovups_load_idx
+use x64_enc avx512_vpmovzxbd_load_idx
+use x64_enc avx512_vcvtdq2ps
+use x64_enc avx512_vaddps
+use x64_enc avx512_vaddps_k
+use x64_enc avx512_vmaxps
+use x64_enc avx512_vfmadd231ps
+use x64_enc avx512_vmovdqu8_load_idx
+use x64_enc avx512_vpbroadcastb_gpr
+use x64_enc avx512_vpbroadcastd_gpr
+use x64_enc avx512_vpcmpeqb_k
+use x64_enc avx512_vptestmd_k
+use x64_enc avx512_korq_k
+use x64_enc avx512_kmovq_gpr_k
+use x64_enc avx512_hsum_f32
+use x64_enc avx512_vzeroupper
+
+// Compute `[rbp + disp]` byte offset for vreg's primary 8-byte stack slot:
+//   disp = -((st[18] + 1 + slot) * 8)
+fn vreg_slot_disp %0:ro<u8> %1:ro<usize> %2:usize -> i32
+  %3:usize = len %0
+  %4:usize = len %1
+  guard <= 16384 %3
+  guard <= 32 %4
+  %5:usize = ld %1 18 // saved_count (callee-saved pushes)
+  var %6:usize = 0
+  %7:bool = lt %2 2048
+  if_cond %7
+    %8:usize = mul %2 8
+    %9:usize = add %8 4
+    %10:usize = add %8 5
+    %11:u8 = ld %0 %9
+    %12:u8 = ld %0 %10
+    %13:usize = cast usize %11
+    %14:usize = cast usize %12
+    %15:usize = shl %14 8
+    %16:usize = or %13 %15
+    set %6 = %16
+  end
+  %17:usize = add %5 1
+  %18:usize = add %17 %6
+  %19:usize = mul %18 8
+  %20:i64 = cast i64 %19
+  %21:i64 = neg %20
+  %22:i32 = cast i32 %21
+  ret %22
+end
+
+// Load a GP vreg (from pinned callee-saved GPR or `[rbp + disp]`) into `dst_gpr`.
+fn simd_load_gp %0:mut<u8> %1:mut<usize> %2:ro<u8> %3:u8 %4:usize -> void
+  %5:usize = len %2
+  guard <= 16384 %5
+  %6:bool = lt %4 2048
+  if_cond %6
+    %7:usize = mul %4 8
+    %8:usize = add %7 1
+    %9:usize = add %7 2
+    %10:u8 = ld %2 %8
+    %11:u8 = and %10 16 // is_pinned_gpr (0x10)
+    %12:bool = ne %11 0
+    if_cond %12
+      %13:u8 = ld %2 %9
+      call x64_mov_rr %0 %1 %3 %13
+      ret
+    end
+  end
+  %14:i32 = call vreg_slot_disp %2 %1 %4
+  call x64_load64 %0 %1 %3 5 %14
+  ret
+end
+
+// Store `src_gpr` into a GP vreg (either pinned callee-saved GPR or `[rbp + disp]`).
+fn simd_store_gp %0:mut<u8> %1:mut<usize> %2:ro<u8> %3:usize %4:u8 -> void
+  %5:usize = len %2
+  guard <= 16384 %5
+  %6:bool = lt %3 2048
+  if_cond %6
+    %7:usize = mul %3 8
+    %8:usize = add %7 1
+    %9:usize = add %7 2
+    %10:u8 = ld %2 %8
+    %11:u8 = and %10 16 // is_pinned_gpr (0x10)
+    %12:bool = ne %11 0
+    if_cond %12
+      %13:u8 = ld %2 %9
+      call x64_mov_rr %0 %1 %13 %4
+      ret
+    end
+  end
+  %14:i32 = call vreg_slot_disp %2 %1 %3
+  call x64_store64 %0 %1 5 %14 %4
+  ret
+end
+
+// Load scalar f32 (either IEEE-754 immediate bits or f32 vreg stack slot) into `dst_xmm` (clobbers RAX).
+fn simd_load_f32_op %0:mut<u8> %1:mut<usize> %2:ro<u8> %3:u8 %4:usize %5:usize -> void
+  %6:bool = ne %4 0
+  if_cond %6
+    %7:u32 = cast u32 %5
+    call x64_mov_ri32 %0 %1 0 %7
+    call x64_movd_xmm_gpr %0 %1 %3 0
+  else_br
+    %8:i32 = call vreg_slot_disp %2 %1 %5
+    call x64_movss_load %0 %1 %3 5 %8
+  end
+  ret
+end
+
+// Load reduce trip count from `pat_info` into `dst_gpr`.
+fn simd_load_trip %0:mut<u8> %1:mut<usize> %2:ro<u8> %3:ro<usize> %4:u8 -> void
+  %5:usize = len %3
+  guard <= 32 %5
+  %6:usize = ld %3 7 // trip_is_imm
+  %7:bool = ne %6 0
+  if_cond %7
+    %8:usize = ld %3 8 // trip_imm
+    %9:u64 = cast u64 %8
+    call x64_mov_ri64 %0 %1 %4 %9
+  else_br
+    %10:usize = ld %3 2 // trip_reg
+    call simd_load_gp %0 %1 %2 %4 %10
+  end
+  ret
+end
+
+// Emit `jmp lbl_id` with kind=0 local relocation.
+fn simd_jmp_lbl %0:mut<u8> %1:mut<usize> %2:mut<usize> %3:usize -> void
+  %4:usize = call x64_jmp_rel32 %0 %1
+  call reloc_add %2 %1 %4 %3 0
+  ret
+end
+
+// Emit `jcc lbl_id` with kind=0 local relocation.
+fn simd_jcc_lbl %0:mut<u8> %1:mut<usize> %2:mut<usize> %3:u8 %4:usize -> void
+  %5:usize = call x64_jcc_rel32 %0 %1 %3
+  call reloc_add %2 %1 %5 %4 0
+  ret
+end
+
+// =============================================================================
+// Pattern 1: `PATTERN_Q8_DOT` — 4x-unrolled 16-wide AVX-512F FMA (64 elems/iter)
+//   sum_i ((f32(q8[row_off + i]) + bias) * scale * query[i])
+// =============================================================================
+fn emit_q8_dot_simd %0:mut<u8> %1:mut<usize> %2:mut<usize> %3:mut<usize> %4:ro<u8> %5:ro<usize> -> bool
+  %6:usize = len %1
+  %7:usize = len %4
+  %8:usize = len %5
+  guard <= 32 %6
+  guard <= 16384 %7
+  guard <= 32 %8
+  %9:usize = ld %5 5  // init_is_zero
+  %10:usize = ld %5 6 // init_reg
+  %11:bool = eq %9 0
+  %12:bool = eq %10 65535
+  %13:bool = and %11 %12
+  if_cond %13
+    ret false
+  end
+  %14:usize = ld %5 1  // dst_reg
+  %15:usize = ld %5 10 // q8_slice
+  %16:usize = ld %5 11 // query_slice
+  %17:usize = ld %5 12 // has_row_off
+  %18:usize = ld %5 13 // row_off_reg
+  %19:usize = ld %5 14 // bias_is_imm
+  %20:usize = ld %5 15 // bias_reg_or_bits
+  %21:usize = ld %5 16 // scale_is_imm
+  %22:usize = ld %5 17 // scale_reg_or_bits
+  %23:usize = ld %5 18 // has_bias
+
+  // RSI = q8.ptr (+ row_off if 2D), RDI = query.ptr, RDX = trip, RCX = 0
+  %24:i32 = call vreg_slot_disp %4 %1 %15
+  call x64_load64 %0 %1 6 5 %24
+  %25:bool = ne %17 0
+  if_cond %25
+    call simd_load_gp %0 %1 %4 0 %18
+    call x64_alu64_rr %0 %1 0 6 0 // add rsi, rax
+  end
+  %26:i32 = call vreg_slot_disp %4 %1 %16
+  call x64_load64 %0 %1 7 5 %26
+  call simd_load_trip %0 %1 %4 %5 2 // rdx = trip
+  call x64_mov_ri32 %0 %1 1 0       // rcx = 0
+
+  // Load scalar bias into xmm4 BEFORE touching ZMM registers (avoids AVX-SSE transition stall!)
+  %27:bool = ne %23 0
+  if_cond %27
+    call simd_load_f32_op %0 %1 %4 4 %19 %20
+  end
+
+  // Zero 4 independent 512-bit f32 accumulators (zmm0..zmm3) and broadcast bias
+  call avx512_vpxord_zero %0 %1 0
+  call avx512_vpxord_zero %0 %1 1
+  call avx512_vpxord_zero %0 %1 2
+  call avx512_vpxord_zero %0 %1 3
+  if_cond %27
+    call avx512_vbroadcastss_xmm %0 %1 4 4
+  end
+
+  // 4x-unrolled 64-element AVX-512F loop: r8 = trip & ~63
+  call x64_mov_rr %0 %1 8 2
+  call x64_alu64_ri32 %0 %1 4 8 -64 // and r8, -64
+  %28:usize = call fresh_lbl %1 // loop64
+  %29:usize = call fresh_lbl %1 // done64
+  call x64_alu64_rr %0 %1 7 1 8     // cmp rcx, r8
+  call simd_jcc_lbl %0 %1 %3 0x83 %29 // jae done64
+  %30:usize = call buf_pos %1
+  call lbl_bind %2 %28 %30
+  call avx512_vpmovzxbd_load_idx %0 %1 5 6 1 0
+  call avx512_vpmovzxbd_load_idx %0 %1 6 6 1 16
+  call avx512_vpmovzxbd_load_idx %0 %1 7 6 1 32
+  call avx512_vpmovzxbd_load_idx %0 %1 8 6 1 48
+  call avx512_vcvtdq2ps %0 %1 5 5
+  call avx512_vcvtdq2ps %0 %1 6 6
+  call avx512_vcvtdq2ps %0 %1 7 7
+  call avx512_vcvtdq2ps %0 %1 8 8
+  if_cond %27
+    call avx512_vaddps %0 %1 5 5 4
+    call avx512_vaddps %0 %1 6 6 4
+    call avx512_vaddps %0 %1 7 7 4
+    call avx512_vaddps %0 %1 8 8 4
+  end
+  call avx512_vmovups_load_idx %0 %1 9 7 1 2 0
+  call avx512_vmovups_load_idx %0 %1 10 7 1 2 64
+  call avx512_vmovups_load_idx %0 %1 11 7 1 2 128
+  call avx512_vmovups_load_idx %0 %1 12 7 1 2 192
+  call avx512_vfmadd231ps %0 %1 0 5 9
+  call avx512_vfmadd231ps %0 %1 1 6 10
+  call avx512_vfmadd231ps %0 %1 2 7 11
+  call avx512_vfmadd231ps %0 %1 3 8 12
+  call x64_alu64_ri32 %0 %1 0 1 64  // add rcx, 64
+  call x64_alu64_rr %0 %1 7 1 8     // cmp rcx, r8
+  call simd_jcc_lbl %0 %1 %3 0x82 %28 // jb loop64
+  %31:usize = call buf_pos %1
+  call lbl_bind %2 %29 %31
+
+  // Combine zmm0..zmm3 -> zmm0
+  call avx512_vaddps %0 %1 0 0 1
+  call avx512_vaddps %0 %1 2 2 3
+  call avx512_vaddps %0 %1 0 0 2
+
+  // 16-element AVX-512F cleanup loop: r8 = trip & ~15
+  call x64_mov_rr %0 %1 8 2
+  call x64_alu64_ri32 %0 %1 4 8 -16 // and r8, -16
+  %32:usize = call fresh_lbl %1 // loop16
+  %33:usize = call fresh_lbl %1 // done16
+  call x64_alu64_rr %0 %1 7 1 8
+  call simd_jcc_lbl %0 %1 %3 0x83 %33 // jae done16
+  %34:usize = call buf_pos %1
+  call lbl_bind %2 %32 %34
+  call avx512_vpmovzxbd_load_idx %0 %1 5 6 1 0
+  call avx512_vcvtdq2ps %0 %1 5 5
+  if_cond %27
+    call avx512_vaddps %0 %1 5 5 4
+  end
+  call avx512_vmovups_load_idx %0 %1 9 7 1 2 0
+  call avx512_vfmadd231ps %0 %1 0 5 9
+  call x64_alu64_ri32 %0 %1 0 1 16
+  call x64_alu64_rr %0 %1 7 1 8
+  call simd_jcc_lbl %0 %1 %3 0x82 %32 // jb loop16
+  %35:usize = call buf_pos %1
+  call lbl_bind %2 %33 %35
+
+  // Horizontal sum zmm0 -> xmm0 + clean AVX->SSE transition
+  call avx512_hsum_f32 %0 %1 0 1
+  call avx512_vzeroupper %0 %1
+
+  // Exact scalar remainder tail: while rcx < rdx
+  %36:usize = call fresh_lbl %1 // tail
+  %37:usize = call fresh_lbl %1 // done_tail
+  call x64_alu64_rr %0 %1 7 1 2
+  call simd_jcc_lbl %0 %1 %3 0x83 %37 // jae done_tail
+  %38:usize = call buf_pos %1
+  call lbl_bind %2 %36 %38
+  call x64_load_idx %0 %1 0 6 1 0 1 false // eax = zx u8 [rsi + rcx]
+  call x64_cvtsi2fp %0 %1 false 5 0       // xmm5 = f32(eax)
+  if_cond %27
+    call x64_sse_binop %0 %1 0 false 5 4  // xmm5 += xmm4 (bias)
+  end
+  call x64_movss_load_idx %0 %1 6 7 1 2 0 // xmm6 = query[rcx]
+  call x64_sse_binop %0 %1 2 false 5 6    // xmm5 *= xmm6
+  call x64_sse_binop %0 %1 0 false 0 5    // xmm0 += xmm5
+  call x64_alu64_ri32 %0 %1 0 1 1
+  call x64_alu64_rr %0 %1 7 1 2
+  call simd_jcc_lbl %0 %1 %3 0x82 %36     // jb tail
+  %39:usize = call buf_pos %1
+  call lbl_bind %2 %37 %39
+
+  // Multiply total dot product once by `scale`
+  call simd_load_f32_op %0 %1 %4 1 %21 %22
+  call x64_sse_binop %0 %1 2 false 0 1    // xmm0 *= scale
+
+  // Add non-zero register initial value if supplied
+  if_cond %11
+    %40:i32 = call vreg_slot_disp %4 %1 %10
+    call x64_movss_load %0 %1 1 5 %40
+    call x64_sse_binop %0 %1 0 false 0 1
+  end
+
+  // Store scalar f32 result into `dst_reg`
+  %41:i32 = call vreg_slot_disp %4 %1 %14
+  call x64_movss_store %0 %1 5 %41 0
+  ret true
+end
+
+// =============================================================================
+// Pattern 2: `PATTERN_SOA_TICK_FILTER` — 2x-unrolled 16-wide AVX-512F masked FMA
+//   sum_i (sel ((flags[i] & mask) != 0) (max (fma price[i] qty[i] bias) clamp) 0.0)
+// =============================================================================
+fn emit_soa_tick_simd %0:mut<u8> %1:mut<usize> %2:mut<usize> %3:mut<usize> %4:ro<u8> %5:ro<usize> -> bool
+  %6:usize = len %1
+  %7:usize = len %4
+  %8:usize = len %5
+  guard <= 32 %6
+  guard <= 16384 %7
+  guard <= 32 %8
+  %9:usize = ld %5 5   // init_is_zero
+  %10:usize = ld %5 6  // init_reg
+  %11:usize = ld %5 17 // sel_false_f32bits
+  %12:bool = eq %9 0
+  %13:bool = eq %10 65535
+  %14:bool = and %12 %13
+  %15:bool = ne %11 0
+  %16:bool = or %14 %15
+  if_cond %16
+    ret false
+  end
+  %17:usize = ld %5 1  // dst_reg
+  %18:usize = ld %5 10 // price_slice
+  %19:usize = ld %5 11 // qty_slice
+  %20:usize = ld %5 12 // flags_slice
+  %21:usize = ld %5 13 // bias_is_imm
+  %22:usize = ld %5 14 // bias_reg_or_bits
+  %23:usize = ld %5 15 // flag_mask_imm
+  %24:usize = ld %5 16 // clamp_min_f32bits
+
+  // RSI = price.ptr, RDI = qty.ptr, R9 = flags.ptr, RDX = trip, RCX = 0
+  %25:i32 = call vreg_slot_disp %4 %1 %18
+  call x64_load64 %0 %1 6 5 %25
+  %26:i32 = call vreg_slot_disp %4 %1 %19
+  call x64_load64 %0 %1 7 5 %26
+  %27:i32 = call vreg_slot_disp %4 %1 %20
+  call x64_load64 %0 %1 9 5 %27
+  call simd_load_trip %0 %1 %4 %5 2 // rdx = trip
+  call x64_mov_ri32 %0 %1 1 0       // rcx = 0
+
+  // Load scalar bias/clamp_min into xmm2/xmm3 BEFORE touching ZMM registers (avoids AVX-SSE stall)
+  call simd_load_f32_op %0 %1 %4 2 %21 %22
+  call simd_load_f32_op %0 %1 %4 3 1 %24
+
+  // Zero zmm0..zmm1; broadcast bias -> zmm2, clamp_min -> zmm3, flag_mask -> zmm4
+  call avx512_vpxord_zero %0 %1 0
+  call avx512_vpxord_zero %0 %1 1
+  call avx512_vbroadcastss_xmm %0 %1 2 2
+  call avx512_vbroadcastss_xmm %0 %1 3 3
+  %28:u32 = cast u32 %23
+  call x64_mov_ri32 %0 %1 0 %28
+  call avx512_vpbroadcastd_gpr %0 %1 4 0
+
+  // 2x-unrolled 32-element AVX-512F loop: r8 = trip & ~31
+  call x64_mov_rr %0 %1 8 2
+  call x64_alu64_ri32 %0 %1 4 8 -32
+  %29:usize = call fresh_lbl %1 // loop32
+  %30:usize = call fresh_lbl %1 // done32
+  call x64_alu64_rr %0 %1 7 1 8
+  call simd_jcc_lbl %0 %1 %3 0x83 %30 // jae done32
+  %31:usize = call buf_pos %1
+  call lbl_bind %2 %29 %31
+  // Group 0 (disp = 0)
+  call avx512_vmovups_load_idx %0 %1 5 6 1 2 0
+  call avx512_vmovups_load_idx %0 %1 6 7 1 2 0
+  call avx512_vmovups_load_idx %0 %1 7 9 1 2 0
+  call avx512_vbroadcastss_xmm %0 %1 8 2
+  call avx512_vfmadd231ps %0 %1 8 5 6
+  call avx512_vmaxps %0 %1 8 8 3
+  call avx512_vptestmd_k %0 %1 1 7 4
+  call avx512_vaddps_k %0 %1 0 1 0 8
+  // Group 1 (disp = 64)
+  call avx512_vmovups_load_idx %0 %1 9 6 1 2 64
+  call avx512_vmovups_load_idx %0 %1 10 7 1 2 64
+  call avx512_vmovups_load_idx %0 %1 11 9 1 2 64
+  call avx512_vbroadcastss_xmm %0 %1 12 2
+  call avx512_vfmadd231ps %0 %1 12 9 10
+  call avx512_vmaxps %0 %1 12 12 3
+  call avx512_vptestmd_k %0 %1 2 11 4
+  call avx512_vaddps_k %0 %1 1 2 1 12
+  call x64_alu64_ri32 %0 %1 0 1 32
+  call x64_alu64_rr %0 %1 7 1 8
+  call simd_jcc_lbl %0 %1 %3 0x82 %29 // jb loop32
+  %32:usize = call buf_pos %1
+  call lbl_bind %2 %30 %32
+
+  // Merge zmm0 += zmm1
+  call avx512_vaddps %0 %1 0 0 1
+
+  // 16-element cleanup loop: r8 = trip & ~15
+  call x64_mov_rr %0 %1 8 2
+  call x64_alu64_ri32 %0 %1 4 8 -16
+  %33:usize = call fresh_lbl %1 // loop16
+  %34:usize = call fresh_lbl %1 // done16
+  call x64_alu64_rr %0 %1 7 1 8
+  call simd_jcc_lbl %0 %1 %3 0x83 %34
+  %35:usize = call buf_pos %1
+  call lbl_bind %2 %33 %35
+  call avx512_vmovups_load_idx %0 %1 5 6 1 2 0
+  call avx512_vmovups_load_idx %0 %1 6 7 1 2 0
+  call avx512_vmovups_load_idx %0 %1 7 9 1 2 0
+  call avx512_vbroadcastss_xmm %0 %1 8 2
+  call avx512_vfmadd231ps %0 %1 8 5 6
+  call avx512_vmaxps %0 %1 8 8 3
+  call avx512_vptestmd_k %0 %1 1 7 4
+  call avx512_vaddps_k %0 %1 0 1 0 8
+  call x64_alu64_ri32 %0 %1 0 1 16
+  call x64_alu64_rr %0 %1 7 1 8
+  call simd_jcc_lbl %0 %1 %3 0x82 %33
+  %36:usize = call buf_pos %1
+  call lbl_bind %2 %34 %36
+
+  // Horizontal sum zmm0 -> xmm0 + vzeroupper (preserves xmm0, xmm2=bias, xmm3=clamp)
+  call avx512_hsum_f32 %0 %1 0 1
+  call avx512_vzeroupper %0 %1
+
+  // Exact scalar remainder tail: r10 = flag_mask
+  call x64_mov_ri32 %0 %1 10 %28
+  %37:usize = call fresh_lbl %1 // tail
+  %38:usize = call fresh_lbl %1 // skip_tail
+  %39:usize = call fresh_lbl %1 // done_tail
+  call x64_alu64_rr %0 %1 7 1 2
+  call simd_jcc_lbl %0 %1 %3 0x83 %39
+  %40:usize = call buf_pos %1
+  call lbl_bind %2 %37 %40
+  call x64_load_idx %0 %1 0 9 1 2 4 false // eax = flags[rcx]
+  call x64_test64_rr %0 %1 0 10           // test rax, r10
+  call simd_jcc_lbl %0 %1 %3 0x84 %38     // jz skip_tail
+  call x64_movss_load_idx %0 %1 5 6 1 2 0 // xmm5 = price[rcx]
+  call x64_movss_load_idx %0 %1 6 7 1 2 0 // xmm6 = qty[rcx]
+  call x64_sse_binop %0 %1 2 false 5 6    // xmm5 *= xmm6
+  call x64_sse_binop %0 %1 0 false 5 2    // xmm5 += bias
+  call x64_sse_binop %0 %1 5 false 5 3    // xmm5 = max(xmm5, clamp)
+  call x64_sse_binop %0 %1 0 false 0 5    // xmm0 += xmm5
+  %41:usize = call buf_pos %1
+  call lbl_bind %2 %38 %41
+  call x64_alu64_ri32 %0 %1 0 1 1
+  call x64_alu64_rr %0 %1 7 1 2
+  call simd_jcc_lbl %0 %1 %3 0x82 %37
+  %42:usize = call buf_pos %1
+  call lbl_bind %2 %39 %42
+
+  if_cond %12
+    %43:i32 = call vreg_slot_disp %4 %1 %10
+    call x64_movss_load %0 %1 1 5 %43
+    call x64_sse_binop %0 %1 0 false 0 1
+  end
+  %44:i32 = call vreg_slot_disp %4 %1 %17
+  call x64_movss_store %0 %1 5 %44 0
+  ret true
+end
+
+// =============================================================================
+// Pattern 3: `PATTERN_BYTE_DELIM_SCAN` — 64-byte/iter AVX-512BW delimiter scan
+//   sum_i ((b == d0 || b == d1 || b == d2 || b == d3) ? 1 : 0)
+// =============================================================================
+fn emit_delim_scan_simd %0:mut<u8> %1:mut<usize> %2:mut<usize> %3:mut<usize> %4:ro<u8> %5:ro<usize> -> bool
+  %6:usize = len %1
+  %7:usize = len %4
+  %8:usize = len %5
+  guard <= 32 %6
+  guard <= 16384 %7
+  guard <= 32 %8
+  %9:usize = ld %5 5   // init_is_zero
+  %10:usize = ld %5 6  // init_reg
+  %11:usize = ld %5 11 // delim_count (1..4)
+  %12:bool = eq %9 0
+  %13:bool = eq %10 65535
+  %14:bool = and %12 %13
+  %15:bool = eq %11 0
+  %16:bool = gt %11 4
+  %17:bool = or %14 %15
+  %18:bool = or %17 %16
+  if_cond %18
+    ret false
+  end
+  %19:usize = ld %5 1  // dst_reg
+  %20:usize = ld %5 9  // acc_type_tag
+  %21:usize = ld %5 10 // byte_slice
+  %22:usize = ld %5 12 // delim0
+  %23:usize = ld %5 13 // delim1
+  %24:usize = ld %5 14 // delim2
+  %25:usize = ld %5 15 // delim3
+  %26:usize = ld %5 16 // has_row_off
+  %27:usize = ld %5 17 // row_off_reg
+
+  // RSI = bytes.ptr (+ row_off), RDX = trip, RCX = 0, RDI = acc
+  %28:i32 = call vreg_slot_disp %4 %1 %21
+  call x64_load64 %0 %1 6 5 %28
+  %29:bool = ne %26 0
+  if_cond %29
+    call simd_load_gp %0 %1 %4 0 %27
+    call x64_alu64_rr %0 %1 0 6 0
+  end
+  call simd_load_trip %0 %1 %4 %5 2 // rdx = trip
+  call x64_mov_ri32 %0 %1 1 0       // rcx = 0
+  if_cond %12
+    call simd_load_gp %0 %1 %4 7 %10
+  else_br
+    call x64_mov_ri32 %0 %1 7 0
+  end
+
+  // Broadcast delimiters into zmm1..zmm4
+  %30:u32 = cast u32 %22
+  call x64_mov_ri32 %0 %1 0 %30
+  call avx512_vpbroadcastb_gpr %0 %1 1 0
+  %31:bool = ge %11 2
+  if_cond %31
+    %32:u32 = cast u32 %23
+    call x64_mov_ri32 %0 %1 0 %32
+    call avx512_vpbroadcastb_gpr %0 %1 2 0
+  end
+  %33:bool = ge %11 3
+  if_cond %33
+    %34:u32 = cast u32 %24
+    call x64_mov_ri32 %0 %1 0 %34
+    call avx512_vpbroadcastb_gpr %0 %1 3 0
+  end
+  %35:bool = ge %11 4
+  if_cond %35
+    %36:u32 = cast u32 %25
+    call x64_mov_ri32 %0 %1 0 %36
+    call avx512_vpbroadcastb_gpr %0 %1 4 0
+  end
+
+  // 64-byte/iter AVX-512BW loop: r8 = trip & ~63
+  call x64_mov_rr %0 %1 8 2
+  call x64_alu64_ri32 %0 %1 4 8 -64
+  %37:usize = call fresh_lbl %1 // loop64
+  %38:usize = call fresh_lbl %1 // done64
+  call x64_alu64_rr %0 %1 7 1 8
+  call simd_jcc_lbl %0 %1 %3 0x83 %38
+  %39:usize = call buf_pos %1
+  call lbl_bind %2 %37 %39
+  call avx512_vmovdqu8_load_idx %0 %1 0 6 1 0
+  call avx512_vpcmpeqb_k %0 %1 1 0 1
+  if_cond %31
+    call avx512_vpcmpeqb_k %0 %1 2 0 2
+    call avx512_korq_k %0 %1 1 1 2
+  end
+  if_cond %33
+    call avx512_vpcmpeqb_k %0 %1 3 0 3
+    call avx512_korq_k %0 %1 1 1 3
+  end
+  if_cond %35
+    call avx512_vpcmpeqb_k %0 %1 4 0 4
+    call avx512_korq_k %0 %1 1 1 4
+  end
+  call avx512_kmovq_gpr_k %0 %1 0 1
+  call x64_popcnt64 %0 %1 0 0
+  call x64_alu64_rr %0 %1 0 7 0 // add rdi, rax
+  call x64_alu64_ri32 %0 %1 0 1 64
+  call x64_alu64_rr %0 %1 7 1 8
+  call simd_jcc_lbl %0 %1 %3 0x82 %37
+  %40:usize = call buf_pos %1
+  call lbl_bind %2 %38 %40
+  call avx512_vzeroupper %0 %1
+
+  // Exact scalar byte remainder tail: while rcx < rdx
+  %41:usize = call fresh_lbl %1 // tail
+  %42:usize = call fresh_lbl %1 // done_tail
+  call x64_alu64_rr %0 %1 7 1 2
+  call simd_jcc_lbl %0 %1 %3 0x83 %42
+  %43:usize = call buf_pos %1
+  call lbl_bind %2 %41 %43
+  call x64_load_idx %0 %1 0 6 1 0 1 false // rax = byte
+  %44:i32 = cast i32 %22
+  call x64_alu64_ri32 %0 %1 7 0 %44       // cmp rax, delim0
+  call x64_setcc %0 %1 0x84 10            // r10 = (byte == delim0)
+  if_cond %31
+    %45:i32 = cast i32 %23
+    call x64_alu64_ri32 %0 %1 7 0 %45
+    call x64_setcc %0 %1 0x84 11
+    call x64_alu64_rr %0 %1 1 10 11       // or r10, r11
+  end
+  if_cond %33
+    %46:i32 = cast i32 %24
+    call x64_alu64_ri32 %0 %1 7 0 %46
+    call x64_setcc %0 %1 0x84 11
+    call x64_alu64_rr %0 %1 1 10 11
+  end
+  if_cond %35
+    %47:i32 = cast i32 %25
+    call x64_alu64_ri32 %0 %1 7 0 %47
+    call x64_setcc %0 %1 0x84 11
+    call x64_alu64_rr %0 %1 1 10 11
+  end
+  call x64_alu64_rr %0 %1 0 7 10          // add rdi, r10
+  call x64_alu64_ri32 %0 %1 0 1 1
+  call x64_alu64_rr %0 %1 7 1 2
+  call simd_jcc_lbl %0 %1 %3 0x82 %41
+  %48:usize = call buf_pos %1
+  call lbl_bind %2 %42 %48
+
+  // Canonicalize 32-bit accumulator types if needed (u32=7, i32=3)
+  %49:bool = eq %20 7
+  if_cond %49
+    call x64_mov32_rr %0 %1 7 7
+  end
+  %50:bool = eq %20 3
+  if_cond %50
+    call x64_movsxd %0 %1 7 7
+  end
+  call simd_store_gp %0 %1 %4 %19 7
+  ret true
+end
+
+// =============================================================================
+// Pattern 4: `PATTERN_F32_DOT` — 4x-unrolled 16-wide AVX-512F FMA (64 elems/iter)
+//   sum_i (a[off_a + i] * b[off_b + i])
+// =============================================================================
+fn emit_f32_dot_simd %0:mut<u8> %1:mut<usize> %2:mut<usize> %3:mut<usize> %4:ro<u8> %5:ro<usize> -> bool
+  %6:usize = len %1
+  %7:usize = len %4
+  %8:usize = len %5
+  guard <= 32 %6
+  guard <= 16384 %7
+  guard <= 32 %8
+  %9:usize = ld %5 5  // init_is_zero
+  %10:usize = ld %5 6 // init_reg
+  %11:bool = eq %9 0
+  %12:bool = eq %10 65535
+  %13:bool = and %11 %12
+  if_cond %13
+    ret false
+  end
+  %14:usize = ld %5 1  // dst_reg
+  %15:usize = ld %5 10 // slice_a
+  %16:usize = ld %5 11 // slice_b
+  %17:usize = ld %5 12 // has_off_a
+  %18:usize = ld %5 13 // off_a_reg
+  %19:usize = ld %5 14 // has_off_b
+  %20:usize = ld %5 15 // off_b_reg
+
+  // RSI = a.ptr (+ off_a*4), RDI = b.ptr (+ off_b*4), RDX = trip, RCX = 0
+  %21:i32 = call vreg_slot_disp %4 %1 %15
+  call x64_load64 %0 %1 6 5 %21
+  %22:bool = ne %17 0
+  if_cond %22
+    call simd_load_gp %0 %1 %4 0 %18
+    call x64_shift64_imm %0 %1 4 0 2 // shl rax, 2
+    call x64_alu64_rr %0 %1 0 6 0    // add rsi, rax
+  end
+  %23:i32 = call vreg_slot_disp %4 %1 %16
+  call x64_load64 %0 %1 7 5 %23
+  %24:bool = ne %19 0
+  if_cond %24
+    call simd_load_gp %0 %1 %4 0 %20
+    call x64_shift64_imm %0 %1 4 0 2
+    call x64_alu64_rr %0 %1 0 7 0
+  end
+  call simd_load_trip %0 %1 %4 %5 2
+  call x64_mov_ri32 %0 %1 1 0
+
+  %25:bool = eq %15 %16
+  %26:bool = eq %17 0
+  %27:bool = eq %19 0
+  %28:bool = and %25 %26
+  %29:bool = and %28 %27 // is_identical_self_dot
+
+  call avx512_vpxord_zero %0 %1 0
+  call avx512_vpxord_zero %0 %1 1
+  call avx512_vpxord_zero %0 %1 2
+  call avx512_vpxord_zero %0 %1 3
+
+  // 4x-unrolled 64-element AVX-512F loop: r8 = trip & ~63
+  call x64_mov_rr %0 %1 8 2
+  call x64_alu64_ri32 %0 %1 4 8 -64
+  %30:usize = call fresh_lbl %1
+  %31:usize = call fresh_lbl %1
+  call x64_alu64_rr %0 %1 7 1 8
+  call simd_jcc_lbl %0 %1 %3 0x83 %31
+  %32:usize = call buf_pos %1
+  call lbl_bind %2 %30 %32
+  call avx512_vmovups_load_idx %0 %1 4 6 1 2 0
+  call avx512_vmovups_load_idx %0 %1 5 6 1 2 64
+  call avx512_vmovups_load_idx %0 %1 6 6 1 2 128
+  call avx512_vmovups_load_idx %0 %1 7 6 1 2 192
+  if_cond %29
+    call avx512_vfmadd231ps %0 %1 0 4 4
+    call avx512_vfmadd231ps %0 %1 1 5 5
+    call avx512_vfmadd231ps %0 %1 2 6 6
+    call avx512_vfmadd231ps %0 %1 3 7 7
+  else_br
+    call avx512_vmovups_load_idx %0 %1 8 7 1 2 0
+    call avx512_vmovups_load_idx %0 %1 9 7 1 2 64
+    call avx512_vmovups_load_idx %0 %1 10 7 1 2 128
+    call avx512_vmovups_load_idx %0 %1 11 7 1 2 192
+    call avx512_vfmadd231ps %0 %1 0 4 8
+    call avx512_vfmadd231ps %0 %1 1 5 9
+    call avx512_vfmadd231ps %0 %1 2 6 10
+    call avx512_vfmadd231ps %0 %1 3 7 11
+  end
+  call x64_alu64_ri32 %0 %1 0 1 64
+  call x64_alu64_rr %0 %1 7 1 8
+  call simd_jcc_lbl %0 %1 %3 0x82 %30
+  %33:usize = call buf_pos %1
+  call lbl_bind %2 %31 %33
+
+  call avx512_vaddps %0 %1 0 0 1
+  call avx512_vaddps %0 %1 2 2 3
+  call avx512_vaddps %0 %1 0 0 2
+
+  // 16-element cleanup loop
+  call x64_mov_rr %0 %1 8 2
+  call x64_alu64_ri32 %0 %1 4 8 -16
+  %34:usize = call fresh_lbl %1
+  %35:usize = call fresh_lbl %1
+  call x64_alu64_rr %0 %1 7 1 8
+  call simd_jcc_lbl %0 %1 %3 0x83 %35
+  %36:usize = call buf_pos %1
+  call lbl_bind %2 %34 %36
+  call avx512_vmovups_load_idx %0 %1 4 6 1 2 0
+  if_cond %29
+    call avx512_vfmadd231ps %0 %1 0 4 4
+  else_br
+    call avx512_vmovups_load_idx %0 %1 8 7 1 2 0
+    call avx512_vfmadd231ps %0 %1 0 4 8
+  end
+  call x64_alu64_ri32 %0 %1 0 1 16
+  call x64_alu64_rr %0 %1 7 1 8
+  call simd_jcc_lbl %0 %1 %3 0x82 %34
+  %37:usize = call buf_pos %1
+  call lbl_bind %2 %35 %37
+
+  call avx512_hsum_f32 %0 %1 0 1
+  call avx512_vzeroupper %0 %1
+
+  // Exact scalar remainder tail
+  %38:usize = call fresh_lbl %1
+  %39:usize = call fresh_lbl %1
+  call x64_alu64_rr %0 %1 7 1 2
+  call simd_jcc_lbl %0 %1 %3 0x83 %39
+  %40:usize = call buf_pos %1
+  call lbl_bind %2 %38 %40
+  call x64_movss_load_idx %0 %1 4 6 1 2 0
+  if_cond %29
+    call x64_sse_binop %0 %1 2 false 4 4
+  else_br
+    call x64_movss_load_idx %0 %1 5 7 1 2 0
+    call x64_sse_binop %0 %1 2 false 4 5
+  end
+  call x64_sse_binop %0 %1 0 false 0 4
+  call x64_alu64_ri32 %0 %1 0 1 1
+  call x64_alu64_rr %0 %1 7 1 2
+  call simd_jcc_lbl %0 %1 %3 0x82 %38
+  %41:usize = call buf_pos %1
+  call lbl_bind %2 %39 %41
+
+  if_cond %11
+    %42:i32 = call vreg_slot_disp %4 %1 %10
+    call x64_movss_load %0 %1 1 5 %42
+    call x64_sse_binop %0 %1 0 false 0 1
+  end
+  %43:i32 = call vreg_slot_disp %4 %1 %14
+  call x64_movss_store %0 %1 5 %43 0
+  ret true
+end
+
+// Dispatch AVX-512 SIMD emission for `pat_info[0]` (1..4); returns `true` if emitted.
+pub fn emit_reduce_simd %0:mut<u8> %1:mut<usize> %2:mut<usize> %3:mut<usize> %4:ro<u8> %5:ro<usize> -> bool
+  %6:usize = len %1
+  %7:usize = len %4
+  %8:usize = len %5
+  guard <= 32 %6
+  guard <= 16384 %7
+  guard <= 32 %8
+  %9:usize = ld %5 0 // pattern_id
+  %10:bool = eq %9 1
+  if_cond %10
+    %11:bool = call emit_q8_dot_simd %0 %1 %2 %3 %4 %5
+    ret %11
+  end
+  %12:bool = eq %9 2
+  if_cond %12
+    %13:bool = call emit_soa_tick_simd %0 %1 %2 %3 %4 %5
+    ret %13
+  end
+  %14:bool = eq %9 3
+  if_cond %14
+    %15:bool = call emit_delim_scan_simd %0 %1 %2 %3 %4 %5
+    ret %15
+  end
+  %16:bool = eq %9 4
+  if_cond %16
+    %17:bool = call emit_f32_dot_simd %0 %1 %2 %3 %4 %5
+    ret %17
+  end
+  ret false
+end

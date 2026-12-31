@@ -65,8 +65,8 @@ fn print_usage() {
          \x20 noesis mask   [--format gbnf|prompt] [--check-prefix <f|->]  Emit !N2 GBNF/spec card or validate a prefix via MaskEngine\n\
          \x20 noesis tune   <module.noe|module.noeb> --dataset <file.json> Optimize @Q8 weights & constants via AutoDiff / CMA-ES\n\
          \x20               [-o <tuned.noeb|.noe>] [--strategy autodiff|cmaes|hybrid] [--iters N] [--seed S]\n\
-         \x20 noesis build  <module.noe|module.noeb> -o <output>           Compile natively via direct LLVM IR or C11 backend\n\
-         \x20               [--backend llvm|c] [--target x86_64|aarch64|wasm32|no_std]\n\
+         \x20 noesis build  <module.noe|module.noeb> -o <output>           Compile natively via LLVM IR, zero-LLVM native, or C11\n\
+         \x20               [--backend llvm|native|c] [--target x86_64|aarch64|wasm32|no_std]\n\
          \x20               [--crate-type bin|cdylib|staticlib|obj|asm|llvm-ir] [--prefix noesis]\n\
          \x20               [--emit-ll f.ll] [--emit-c f.c] [--emit-h f.h] [--emit-rs f_ffi.rs] [--no-opt]\n\
          \x20 noesis matrix <module.noe> [--json]                          Cross-compile & verify all 8 Tier-1 targets + LTO/PGO\n\
@@ -420,15 +420,17 @@ fn cmd_mask(args: &[String]) -> Result<(), CliError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BuildBackend {
     Llvm,
+    Native,
     C11,
 }
 
 fn parse_build_backend(val: &str) -> Result<BuildBackend, String> {
     match val.trim().to_ascii_lowercase().as_str() {
         "llvm" | "llvm-ir" | "ir" => Ok(BuildBackend::Llvm),
+        "native" | "zero-llvm" | "noesisc" => Ok(BuildBackend::Native),
         "c" | "c11" => Ok(BuildBackend::C11),
         other => Err(format!(
-            "invalid --backend `{other}` (expected `llvm` or `c`)"
+            "invalid --backend `{other}` (expected `llvm`, `native`, or `c`)"
         )),
     }
 }
@@ -455,7 +457,7 @@ fn infer_crate_type(out_path: Option<&str>, has_main: bool) -> CrateType {
 fn cmd_build(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err(
-            "usage: noesis build <module.noe|module.noeb> [-o <output>] [--backend llvm|c] [--target x86_64|aarch64|wasm32|no_std] [--crate-type bin|cdylib|staticlib|obj|asm|llvm-ir] [--prefix p] [--emit-ll f.ll] [--emit-c f.c] [--emit-h f.h] [--emit-rs f.rs] [--no-opt]"
+            "usage: noesis build <module.noe|module.noeb> [-o <output>] [--backend llvm|native|c] [--target x86_64|aarch64|wasm32|no_std] [--crate-type bin|cdylib|staticlib|obj|asm|llvm-ir] [--prefix p] [--emit-ll f.ll] [--emit-c f.c] [--emit-h f.h] [--emit-rs f.rs] [--no-opt]"
                 .to_string(),
         );
     }
@@ -562,6 +564,52 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             BuildBackend::Llvm
         }
     });
+
+    if backend == BuildBackend::Native {
+        if is_noeb_v2 || raw.starts_with(b"NOE\x01") {
+            return Err(
+                "`--backend native` requires a `!N2` `.noe` source file (use `--backend llvm` for `.noeb` inputs)"
+                    .to_string(),
+            );
+        }
+        let src =
+            String::from_utf8(raw).map_err(|e| format!("invalid UTF-8 in `{in_path}`: {e}"))?;
+        if !is_sys_dialect(&src) {
+            return Err(format!(
+                "`{in_path}` is an `!N1` capsule (use `noesis pack` for `!N1`, or `!N2` header for native compilation)"
+            ));
+        }
+        let has_use = src.lines().any(|raw_line| {
+            let code = raw_line.split("//").next().unwrap_or("").trim();
+            code.starts_with("use ") || code.starts_with("pub use ")
+        });
+        let resolved_src = if has_use {
+            let in_p = Path::new(in_path);
+            let root_dir = in_p
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let root_mod = in_p.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
+            let loader = noesis::sys::frontend::modules::FsModuleLoader::new(root_dir);
+            noesis::sys::frontend::modules::resolve_modules(root_mod, &src, &loader)
+                .map_err(|e| e.to_string())?
+        } else {
+            src
+        };
+
+        let out_file = match out_path {
+            Some(p) => PathBuf::from(p),
+            None => Path::new(in_path).with_extension("so"),
+        };
+        let (so_bytes, compile_us) =
+            noesis::selfhost::native::compile_n2_zero_llvm_so(&resolved_src, &out_file)
+                .map_err(|e| e.to_string())?;
+        println!(
+            "compiled `{in_path}` -> `{}` ({so_bytes} B ELF64 .so in {compile_us} us, backend: zero-llvm pure-!N2 native x86_64, 0 clang/llvm invocations)",
+            out_file.display()
+        );
+        return Ok(());
+    }
 
     if backend == BuildBackend::C11 {
         if is_noeb_v2 {

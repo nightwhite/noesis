@@ -323,14 +323,10 @@ impl<'a> FnLowering<'a> {
                                 if *k >= 1
                         );
                         if is_pos_const {
-                            noovf_disp.insert(*dst, alloc_frame(&mut frame_used, 8, 8));
+                            noovf_disp
+                                .entry(*dst)
+                                .or_insert_with(|| alloc_frame(&mut frame_used, 8, 8));
                         }
-                    }
-                    NirInst::Copy {
-                        dst,
-                        src: NirOperand::Value(sr),
-                    } if noovf_disp.contains_key(sr) => {
-                        noovf_disp.insert(*dst, alloc_frame(&mut frame_used, 8, 8));
                     }
                     NirInst::Call {
                         dst: None, callee, ..
@@ -345,6 +341,27 @@ impl<'a> FnLowering<'a> {
                 }
             }
         }
+        // Propagate `noovf` through `Copy` chains to a fixed point (order-independent across CFG).
+        loop {
+            let mut added = false;
+            for block in &func.blocks {
+                for inst in &block.insts {
+                    if let NirInst::Copy {
+                        dst,
+                        src: NirOperand::Value(sr),
+                    } = inst
+                    {
+                        if noovf_disp.contains_key(sr) && !noovf_disp.contains_key(dst) {
+                            noovf_disp.insert(*dst, alloc_frame(&mut frame_used, 8, 8));
+                            added = true;
+                        }
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
 
         let discard_sret_disp = if max_discard_sret > 0 {
             Some(alloc_frame(&mut frame_used, max_discard_sret, 16))
@@ -353,6 +370,12 @@ impl<'a> FnLowering<'a> {
         };
 
         let frame_size = align_up(frame_used, 16);
+        if i32::try_from(frame_size).is_err() {
+            return Err(format!(
+                "stack frame size {frame_size} exceeds i32::MAX in `{}`",
+                func.name
+            ));
+        }
         let bb_labels: Vec<Label> = (0..func.blocks.len()).map(|_| asm.create_label()).collect();
         let default_ret_label = asm.create_label();
 
@@ -1842,6 +1865,16 @@ impl<'a> FnLowering<'a> {
                 self.emit_f32_to_soft_float(ty);
                 self.asm.store64(Reg::Rbp, dst_d, Reg::Rax);
             }
+            ScalarType::I128 | ScalarType::U128 => {
+                self.load_128_operand(Reg::Rdi, Reg::Rsi, a)?;
+                self.load_128_operand(Reg::Rdx, Reg::Rcx, b)?;
+                self.emit_call_rust_helper(runtime::jit_mul_128 as *const () as usize);
+                self.load_128_operand(Reg::Rcx, Reg::R8, c)?;
+                self.asm.add64(Reg::Rax, Reg::Rcx);
+                self.asm.adc64(Reg::Rdx, Reg::R8);
+                self.asm.store64(Reg::Rbp, dst_d, Reg::Rax);
+                self.asm.store64(Reg::Rbp, dst_d + 8, Reg::Rdx);
+            }
             _ => {
                 self.load_gp_operand(Reg::Rax, a)?;
                 self.load_gp_operand(Reg::Rcx, b)?;
@@ -2945,7 +2978,7 @@ impl<'a> FnLowering<'a> {
             .slice_elem()
             .ok_or_else(|| "ArenaAlloc dst is not a slice".to_string())?;
         let elem_sz = scalar_size(elem_ty) as u64;
-        let eff_align = u64::from(align.unwrap_or(64));
+        let eff_align = u64::from(align.unwrap_or(64).max(1));
         let align_mask = eff_align - 1;
 
         let arena_d = self.val_disp[arena.0 as usize];
@@ -3180,8 +3213,10 @@ impl<'a> FnLowering<'a> {
         } else {
             0
         };
-        if aligned_stk > 0 {
-            self.asm.sub64_imm(Reg::Rsp, aligned_stk as i32);
+        let aligned_stk_i32 = i32::try_from(aligned_stk)
+            .map_err(|_| format!("stack argument area too large calling `{callee}`"))?;
+        if aligned_stk_i32 > 0 {
+            self.asm.sub64_imm(Reg::Rsp, aligned_stk_i32);
         }
 
         // Phase 1: Write ALL stack-passed arguments to `[RSP + stack_off]`.
@@ -3421,8 +3456,8 @@ impl<'a> FnLowering<'a> {
         // Phase 4: Direct relative call!
         self.asm.call_label(callee_label);
 
-        if aligned_stk > 0 {
-            self.asm.add64_imm(Reg::Rsp, aligned_stk as i32);
+        if aligned_stk_i32 > 0 {
+            self.asm.add64_imm(Reg::Rsp, aligned_stk_i32);
         }
 
         // Phase 5: Store return value into `dst` slot.
@@ -3874,51 +3909,54 @@ impl<'a> FnLowering<'a> {
             .lea(Reg::R10, Reg::Rbp, self.val_disp[vv.0 as usize]);
         self.asm.xor32(Reg::R9, Reg::R9);
         self.load_lane_idx(Reg::R10, Reg::R9, elem, Reg::Rax, Xmm::Xmm0);
-        self.asm.mov_ri64(Reg::R9, 1);
 
-        let loop_lbl = self.asm.create_label();
-        self.asm.bind_label(loop_lbl);
-        self.load_lane_idx(Reg::R10, Reg::R9, elem, Reg::Rcx, Xmm::Xmm1);
-        match elem {
-            ScalarType::F32 => match op {
-                SimdReduceOp::Add => self.asm.addss(Xmm::Xmm0, Xmm::Xmm1),
-                SimdReduceOp::Max => self.asm.maxss(Xmm::Xmm0, Xmm::Xmm1),
-                SimdReduceOp::Min => self.asm.minss(Xmm::Xmm0, Xmm::Xmm1),
-            },
-            ScalarType::F64 => match op {
-                SimdReduceOp::Add => self.asm.addsd(Xmm::Xmm0, Xmm::Xmm1),
-                SimdReduceOp::Max => self.asm.maxsd(Xmm::Xmm0, Xmm::Xmm1),
-                SimdReduceOp::Min => self.asm.minsd(Xmm::Xmm0, Xmm::Xmm1),
-            },
-            _ => {
-                let is_signed = elem.is_signed_int();
-                match op {
-                    SimdReduceOp::Add => {
-                        self.asm.add64(Reg::Rax, Reg::Rcx);
-                        self.canonicalize_gp(Reg::Rax, elem);
-                    }
-                    SimdReduceOp::Max => {
-                        self.asm.cmp64(Reg::Rax, Reg::Rcx);
-                        self.asm.cmovcc64(
-                            if is_signed { Cond::L } else { Cond::B },
-                            Reg::Rax,
-                            Reg::Rcx,
-                        );
-                    }
-                    SimdReduceOp::Min => {
-                        self.asm.cmp64(Reg::Rax, Reg::Rcx);
-                        self.asm.cmovcc64(
-                            if is_signed { Cond::G } else { Cond::A },
-                            Reg::Rax,
-                            Reg::Rcx,
-                        );
+        if lanes > 1 {
+            self.asm.mov_ri64(Reg::R9, 1);
+
+            let loop_lbl = self.asm.create_label();
+            self.asm.bind_label(loop_lbl);
+            self.load_lane_idx(Reg::R10, Reg::R9, elem, Reg::Rcx, Xmm::Xmm1);
+            match elem {
+                ScalarType::F32 => match op {
+                    SimdReduceOp::Add => self.asm.addss(Xmm::Xmm0, Xmm::Xmm1),
+                    SimdReduceOp::Max => self.asm.maxss(Xmm::Xmm0, Xmm::Xmm1),
+                    SimdReduceOp::Min => self.asm.minss(Xmm::Xmm0, Xmm::Xmm1),
+                },
+                ScalarType::F64 => match op {
+                    SimdReduceOp::Add => self.asm.addsd(Xmm::Xmm0, Xmm::Xmm1),
+                    SimdReduceOp::Max => self.asm.maxsd(Xmm::Xmm0, Xmm::Xmm1),
+                    SimdReduceOp::Min => self.asm.minsd(Xmm::Xmm0, Xmm::Xmm1),
+                },
+                _ => {
+                    let is_signed = elem.is_signed_int();
+                    match op {
+                        SimdReduceOp::Add => {
+                            self.asm.add64(Reg::Rax, Reg::Rcx);
+                            self.canonicalize_gp(Reg::Rax, elem);
+                        }
+                        SimdReduceOp::Max => {
+                            self.asm.cmp64(Reg::Rax, Reg::Rcx);
+                            self.asm.cmovcc64(
+                                if is_signed { Cond::L } else { Cond::B },
+                                Reg::Rax,
+                                Reg::Rcx,
+                            );
+                        }
+                        SimdReduceOp::Min => {
+                            self.asm.cmp64(Reg::Rax, Reg::Rcx);
+                            self.asm.cmovcc64(
+                                if is_signed { Cond::G } else { Cond::A },
+                                Reg::Rax,
+                                Reg::Rcx,
+                            );
+                        }
                     }
                 }
             }
+            self.asm.add64_imm(Reg::R9, 1);
+            self.asm.cmp64_imm(Reg::R9, i32::from(lanes));
+            self.asm.jcc(Cond::B, loop_lbl);
         }
-        self.asm.add64_imm(Reg::R9, 1);
-        self.asm.cmp64_imm(Reg::R9, i32::from(lanes));
-        self.asm.jcc(Cond::B, loop_lbl);
 
         self.store_loaded_scalar_to_val(dst_d, elem);
         Ok(())
@@ -3996,10 +4034,14 @@ impl<'a> FnLowering<'a> {
                     self.load_f64_operand(Xmm::Xmm0, *cond, Reg::Rax)?;
                     self.asm.xorpd(Xmm::Xmm1, Xmm::Xmm1);
                     self.emit_float_cmp_to_rax(false, CmpOp::Ne);
+                } else if cond_ty == ScalarType::F32 {
+                    self.load_f32_operand(Xmm::Xmm0, *cond, Reg::Rax)?;
+                    self.asm.xorps(Xmm::Xmm1, Xmm::Xmm1);
+                    self.emit_float_cmp_to_rax(true, CmpOp::Ne);
                 } else {
                     self.load_gp_operand(Reg::Rax, *cond)?;
                 }
-                self.asm.test8_imm(Reg::Rax, 1);
+                self.asm.test64(Reg::Rax, Reg::Rax);
 
                 let then_lbl = self.bb_labels[then_bb.0 as usize];
                 let else_lbl = self.bb_labels[else_bb.0 as usize];
