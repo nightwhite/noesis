@@ -1,0 +1,327 @@
+!N3
+
+// =============================================================================
+// `stdlib/async_conc.noe` — Pure `!N3` Structured Concurrency & Backpressure
+// =============================================================================
+// Zero `unsafe`, zero `trusted`, zero heap allocations.
+// Formally verified by the Noesis Octagon bounds prover and compiled via W^X JIT.
+//
+// Components:
+// 1. Bounded Ring-Buffer Backpressure Queue (`rb_*`)
+//    meta[0] = head, meta[1] = tail, meta[2] = len, meta[3] = cap,
+//    meta[4] = peak_len, meta[5] = state (0=open, 1=closed, 2=cancelled)
+// 2. Hierarchical CancelToken State Machine (`cancel_*`)
+//    states[i]: 0=active, 1=cancelled_direct, 2=cancelled_from_parent, 3=disarmed
+//    parents[i]: parent index (or i if root)
+// 3. In-Flight Counter & Graceful Shutdown Drain (`inflight_*`)
+//    ctr[0] = in_flight, ctr[1] = draining (0/1),
+//    ctr[2] = total_spawned, ctr[3] = total_completed
+// =============================================================================
+
+// ---------- 1. Bounded Ring-Buffer Backpressure Queue ----------
+
+fn rb_init(meta: mut<usize>, cap: usize) -> i64 {
+    if #meta < 6 || cap == 0 {
+        ret -1
+    }
+    if 5 < #meta {
+        meta[0] = 0
+        meta[1] = 0
+        meta[2] = 0
+        meta[3] = cap
+        meta[4] = 0
+        meta[5] = 0
+    }
+    ret 0
+}
+
+fn rb_push(meta: mut<usize>, ring: mut<u64>, val: u64) -> i64 {
+    if #meta < 6 {
+        ret -3
+    }
+    var tail: usize = 0
+    var len: usize = 0
+    var cap: usize = 0
+    var peak: usize = 0
+    var st: usize = 0
+    if 5 < #meta {
+        tail = meta[1]
+        len = meta[2]
+        cap = meta[3]
+        peak = meta[4]
+        st = meta[5]
+    }
+    if cap == 0 || cap > #ring {
+        ret -3
+    }
+    if st == 1 {
+        ret -1
+    }
+    if st == 2 {
+        ret -2
+    }
+    if len >= cap {
+        ret 0
+    }
+    if tail >= cap || tail >= #ring {
+        ret -3
+    }
+    ring[tail] = val
+    var next_tail: usize = tail + 1
+    if next_tail >= cap {
+        next_tail = 0
+    }
+    let next_len = len + 1
+    var next_peak: usize = peak
+    if next_len > next_peak {
+        next_peak = next_len
+    }
+    if 5 < #meta {
+        meta[1] = next_tail
+        meta[2] = next_len
+        meta[4] = next_peak
+    }
+    ret 1
+}
+
+fn rb_pop(meta: mut<usize>, ring: mut<u64>, out_val: mut<u64>) -> i64 {
+    if #meta < 6 || #out_val < 1 {
+        ret -3
+    }
+    var head: usize = 0
+    var len: usize = 0
+    var cap: usize = 0
+    var st: usize = 0
+    if 5 < #meta {
+        head = meta[0]
+        len = meta[2]
+        cap = meta[3]
+        st = meta[5]
+    }
+    if cap == 0 || cap > #ring {
+        ret -3
+    }
+    if len == 0 {
+        if st == 1 {
+            ret -1
+        }
+        if st == 2 {
+            ret -2
+        }
+        ret 0
+    }
+    if head >= cap || head >= #ring {
+        ret -3
+    }
+    if 0 < #out_val {
+        out_val[0] = ring[head]
+    }
+    var next_head: usize = head + 1
+    if next_head >= cap {
+        next_head = 0
+    }
+    let next_len = len - 1
+    if 5 < #meta {
+        meta[0] = next_head
+        meta[2] = next_len
+    }
+    ret 1
+}
+
+fn rb_close(meta: mut<usize>, code: usize) -> i64 {
+    if #meta < 6 {
+        ret -1
+    }
+    if 5 < #meta {
+        meta[5] = code
+    }
+    ret 0
+}
+
+fn rb_len(meta: ro<usize>) -> usize {
+    if 2 < #meta {
+        ret meta[2]
+    }
+    ret 0
+}
+
+fn rb_peak(meta: ro<usize>) -> usize {
+    if 4 < #meta {
+        ret meta[4]
+    }
+    ret 0
+}
+
+fn rb_stream_drain_batch(meta: mut<usize>, ring: mut<u64>, out: mut<u64>) -> usize {
+    if #meta < 6 {
+        ret 0
+    }
+    var head: usize = 0
+    var len: usize = 0
+    var cap: usize = 0
+    if 5 < #meta {
+        head = meta[0]
+        len = meta[2]
+        cap = meta[3]
+    }
+    if cap == 0 || cap > #ring {
+        ret 0
+    }
+    let to_drain = min(len, #out)
+    var count: usize = 0
+    while count < to_drain {
+        if head >= cap || head >= #ring {
+            break
+        }
+        out[count] = ring[head]
+        head += 1
+        if head >= cap {
+            head = 0
+        }
+        count += 1
+    }
+    if 5 < #meta {
+        meta[0] = head
+        meta[2] = len - count
+    }
+    ret count
+}
+
+// ---------- 2. Hierarchical CancelToken State Transitions ----------
+
+fn cancel_init(states: mut<u64>) -> usize {
+    let n = #states
+    for i in 0..n {
+        states[i] = 0
+    }
+    ret n
+}
+
+fn cancel_trigger(states: mut<u64>, parents: ro<usize>, target: usize) -> usize {
+    let n = min(#states, #parents)
+    if target >= n {
+        ret 0
+    }
+    var newly: usize = 0
+    if states[target] == 0 {
+        states[target] = 1
+        newly += 1
+    }
+    // Fixed-point parent -> child propagation (never mutates ancestors).
+    var changed: bool = true
+    var passes: usize = 0
+    while changed && passes < n {
+        changed = false
+        var i: usize = 0
+        while i < n {
+            if states[i] == 0 {
+                let p = parents[i]
+                if p != i && p < n {
+                    let ps = states[p]
+                    if ps == 1 || ps == 2 {
+                        states[i] = 2
+                        newly += 1
+                        changed = true
+                    }
+                }
+            }
+            i += 1
+        }
+        passes += 1
+    }
+    ret newly
+}
+
+fn cancel_is_cancelled(states: ro<u64>, id: usize) -> u64 {
+    if id < #states {
+        let s = states[id]
+        if s == 1 || s == 2 {
+            ret 1
+        }
+    }
+    ret 0
+}
+
+fn cancel_guard_drop(states: mut<u64>, parents: ro<usize>, id: usize, disarmed: u64) -> usize {
+    if id >= #states {
+        ret 0
+    }
+    if disarmed != 0 {
+        if states[id] == 0 {
+            states[id] = 3
+        }
+        ret 0
+    }
+    ret cancel_trigger(states, parents, id)
+}
+
+// ---------- 3. In-Flight Counter & Graceful Drain ----------
+
+fn inflight_init(ctr: mut<usize>) -> i64 {
+    if #ctr < 4 {
+        ret -1
+    }
+    if 3 < #ctr {
+        ctr[0] = 0
+        ctr[1] = 0
+        ctr[2] = 0
+        ctr[3] = 0
+    }
+    ret 0
+}
+
+fn inflight_spawn(ctr: mut<usize>) -> i64 {
+    if #ctr < 4 {
+        ret -1
+    }
+    var active: usize = 0
+    var draining: usize = 0
+    var spawned: usize = 0
+    if 3 < #ctr {
+        active = ctr[0]
+        draining = ctr[1]
+        spawned = ctr[2]
+    }
+    if draining != 0 {
+        ret -1
+    }
+    let next_active = active + 1
+    if 3 < #ctr {
+        ctr[0] = next_active
+        ctr[2] = spawned + 1
+    }
+    ret i64(next_active)
+}
+
+fn inflight_complete(ctr: mut<usize>) -> i64 {
+    if #ctr < 4 {
+        ret -1
+    }
+    var active: usize = 0
+    var done: usize = 0
+    if 3 < #ctr {
+        active = ctr[0]
+        done = ctr[3]
+    }
+    if active == 0 {
+        ret -1
+    }
+    let next_active = active - 1
+    if 3 < #ctr {
+        ctr[0] = next_active
+        ctr[3] = done + 1
+    }
+    ret i64(next_active)
+}
+
+fn inflight_begin_drain(ctr: mut<usize>) -> usize {
+    if #ctr < 4 {
+        ret 0
+    }
+    var active: usize = 0
+    if 3 < #ctr {
+        ctr[1] = 1
+        active = ctr[0]
+    }
+    ret active
+}
