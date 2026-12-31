@@ -865,3 +865,19 @@ pub fn compile_n2_zero_llvm_so(src: &str, out_path: &Path) -> Result<(usize, u64
     let report = compile_n2_zero_llvm_so_with_cache(src, out_path, None, !cache_disabled_by_env())?;
     Ok((report.so_bytes, report.compile_us))
 }
+
+/// Formally verifies `!N2` source `src` and compiles it directly into an x86_64 ELF64 `.so`
+/// byte vector via the zero-LLVM pure-`!N2` native compiler.
+pub fn compile_n2_zero_llvm_bytes(src: &str) -> Result<(Vec<u8>, u64), SelfHostError> {
+    verify_noesisc_source(src)?;
+    let (compiler, _) = shared_stage2_compiler_default()?;
+    compiler.compile_to_elf_so(src)
+}
+
+/// Formally verifies `!N2` source `src`, compiles it directly into an x86_64 ELF64 `.so` via
+/// the zero-LLVM pure-`!N2` native compiler, and loads it via `dlopen`.
+pub fn compile_and_load_n2_zero_llvm(src: &str) -> Result<LoadedNativeUserLib, SelfHostError> {
+    verify_noesisc_source(src)?;
+    let (compiler, _) = shared_stage2_compiler_default()?;
+    compiler.compile_and_load(src)
+}
