@@ -17,6 +17,7 @@ pub mod bind;
 pub mod concurrency;
 pub mod core_lib;
 pub mod data_std;
+pub mod eco_pkgs;
 pub mod incremental;
 pub mod io_pal;
 pub mod ir;
