@@ -1183,9 +1183,15 @@ fn tool_build(args: &BTreeMap<String, JsonValue>) -> Result<ToolOutput, ToolErro
             (nir, 0usize, None)
         }
         LoadedInput::Text { src, .. } => {
-            if is_sys_dialect(&src) {
+            if crate::sys::frontend::n3::is_n3_source(&src) || is_sys_dialect(&src) {
+                let n2 = if crate::sys::frontend::n3::is_n3_source(&src) {
+                    crate::sys::frontend::n3::lower_n3_to_n2(&src)
+                        .map_err(|e| ToolError::Execution(e.to_string()))?
+                } else {
+                    src
+                };
                 let sys_mod =
-                    parse_sys_noe(&src).map_err(|e| ToolError::Execution(e.to_string()))?;
+                    parse_sys_noe(&n2).map_err(|e| ToolError::Execution(e.to_string()))?;
                 let cert =
                     verify_sys_module(&sys_mod).map_err(|e| ToolError::Execution(e.to_string()))?;
                 let bcs = cert.total_eliminated_bounds_checks();
@@ -1479,9 +1485,15 @@ fn load_nir_from_input(input: LoadedInput) -> Result<NirModule, ToolError> {
     match input {
         LoadedInput::Binary { raw, .. } => load_nir_bytes(&raw).map_err(ToolError::Execution),
         LoadedInput::Text { src, .. } => {
-            if is_sys_dialect(&src) {
+            if crate::sys::frontend::n3::is_n3_source(&src) || is_sys_dialect(&src) {
+                let n2 = if crate::sys::frontend::n3::is_n3_source(&src) {
+                    crate::sys::frontend::n3::lower_n3_to_n2(&src)
+                        .map_err(|e| ToolError::Execution(e.to_string()))?
+                } else {
+                    src
+                };
                 let sys_mod =
-                    parse_sys_noe(&src).map_err(|e| ToolError::Execution(e.to_string()))?;
+                    parse_sys_noe(&n2).map_err(|e| ToolError::Execution(e.to_string()))?;
                 verify_sys_module(&sys_mod).map_err(|e| ToolError::Execution(e.to_string()))?;
                 lower_n2_module(&sys_mod).map_err(ToolError::Execution)
             } else {
@@ -1610,7 +1622,14 @@ fn tool_lens(args: &BTreeMap<String, JsonValue>) -> Result<ToolOutput, ToolError
             }
         }
         LoadedInput::Text { src, .. } => {
-            if is_sys_dialect(&src) {
+            if crate::sys::frontend::n3::is_n3_source(&src) {
+                let n2 = crate::sys::frontend::n3::lower_n3_to_n2(&src)
+                    .map_err(|e| ToolError::Execution(e.to_string()))?;
+                let sys_mod =
+                    parse_sys_noe(&n2).map_err(|e| ToolError::Execution(e.to_string()))?;
+                let rendered = render_sys_lens_report(&sys_mod).map_err(ToolError::Execution)?;
+                ("!N3", rendered)
+            } else if is_sys_dialect(&src) {
                 let sys_mod =
                     parse_sys_noe(&src).map_err(|e| ToolError::Execution(e.to_string()))?;
                 let rendered = render_sys_lens_report(&sys_mod).map_err(ToolError::Execution)?;

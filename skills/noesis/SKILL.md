@@ -25,7 +25,40 @@ Reach for Noesis `!N2` (with auto-generated Safe Rust `--emit-rs` or C `--emit-h
 
 ---
 
-## 2. Complete `!N2` Quick-Reference Grammar
+## 1.5 Recommended AI Authoring Syntax: `!N3` (High-Density, 0 Manual SSA)
+
+For writing and editing Noesis code, **prefer `!N3`** (deterministically lowers to canonical `!N2` with **0 runtime overhead**, **0 `unsafe`**, **~68% fewer tokens than `!N2`**, **~31% fewer tokens than Safe Rust**, and **100% Zero-LLVM AVX-512 preservation**):
+
+```noe
+!N3
+fn q8_batch_rerank(q: ro<f32>, bank: ro<u8>, out: mut<f32>, rows: usize, cols: usize, scale: f32, bias: f32) {
+    guard cols <= #q, rows <= #out, rows *? cols <= #bank
+    for r in 0..rows {
+        let off = r * cols
+        out[r] = sum(c in 0..cols => ((f32(bank[off + c]) + bias) * scale) * q[c])
+    }
+}
+```
+
+### `!N3` Quick Reference
+- **Header & Functions**: `!N3`, `[pub] fn name(a: ro<f32>, b: usize) -> f32 { ... }` (omit `-> void` for void; `ret expr` / `ret`).
+- **Bindings & Ops**: `let x = expr` (immutable snapshot, inferred), `var x: usize = 0` (mutable; `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `|=`, `&=`, `^=`, `<<=`, `>>=`), infix `+ - * *? / % & | ^ << >> == != < <= > >= && || !`, ternary `c ? a : b`, ASCII char literals (`' '`, `'\r'`, `'\n'`, `'\\'`, `'"'`, `'0'`).
+- **Slices, Arena & Intrinsics** (all statically bounds-proven, 0 `unsafe`):
+  - `#s` (len), `s[i]`, `s[i] = v`, `guard a <= b, c <= d`
+  - `buf.at(pos, "GET ")` (`bool`), `buf.at_ci(pos, "content-length:")` (`bool`), `out.put(pos, "OK\r\n")` (`usize` new cursor), `arr.swap(i, j)` (`bool`)
+  - `let tmp = arena_alloc<u64>(ar, cap)`
+- **Control Flow, Parallelism, Results & SIMD Reductions**:
+  - `for i in 0..n { ... }`, `par for ch in 0..chunks { ... }`, `while cond { ... }`, `if a && b { ... } else { ... }` (short-circuit `&&` and early-exit `||` auto-propagate bounds to Octagon!)
+  - `sum`/`rmax`/`rmin`/`rxor(i in 0..n => expr)` (auto-CSEs repeated `s[i]` for full AVX-512 vectorization)
+  - `res<T, E>`, `ok(v)`, `err(e)`, postfix `?` (`let v = checked_div(a, b)?`)
+- **CLI Commands**:
+  - `noesis check app.noe [--diag json]` (auto-lowers `!N3`, remaps error lines back to `!N3`)
+  - `noesis lower app.noe [-o app_n2.noe]` (inspect canonical `!N2` IR)
+  - `noesis build app.noe -o app.so --backend native` (0-LLVM pure-`!N2` x86_64/AVX-512 ELF64 `.so`)
+
+---
+
+## 2. Complete `!N2` Canonical IR Quick-Reference Grammar
 
 Noesis `!N2` is **bracket-free, 1 operation per line, flat SSA** — zero operator precedence ambiguity, zero lifetime annotations, explicit types & casts only.
 

@@ -3145,11 +3145,58 @@ impl CheckReport {
     }
 }
 
-/// Parses and verifies either a `!N2` systems module or a `!N1` reflex capsule,
+/// Parses and verifies a `!N3` high-density module, `!N2` systems module, or `!N1` reflex capsule,
 /// returning a machine-readable [`CheckReport`] (`--diag json v2`).
 pub fn check_source_report(path: impl Into<String>, src: &str) -> CheckReport {
     let path = path.into();
-    if is_sys_dialect(src) {
+    if crate::sys::frontend::n3::is_n3_source(src) {
+        match crate::sys::frontend::n3::lower_n3_to_n2_with_map(src) {
+            Ok(out) => match parse_sys_noe(&out.n2_source) {
+                Ok(sys_mod) => match verify_sys_module(&sys_mod) {
+                    Ok(cert) => {
+                        let mut rep = CheckReport::ok_n2(path, &cert);
+                        rep.dialect = "!N3";
+                        rep
+                    }
+                    Err(err) => {
+                        let mut diag = Diagnostic::from_proof_error_with_source(
+                            &err,
+                            &out.n2_source,
+                            &sys_mod,
+                        );
+                        if let Some(l) = diag.line {
+                            if l >= 1 && l <= out.line_map.len() {
+                                diag.line = Some(out.line_map[l - 1]);
+                            }
+                        }
+                        diag.message = crate::sys::frontend::n3::remap_n2_error_line(
+                            &diag.message,
+                            &out.line_map,
+                        );
+                        CheckReport::err("!N3", path, diag)
+                    }
+                },
+                Err(err) => {
+                    let mut diag = Diagnostic::from_sys_parse_error(&err);
+                    if let Some(l) = diag.line {
+                        if l >= 1 && l <= out.line_map.len() {
+                            diag.line = Some(out.line_map[l - 1]);
+                        }
+                    }
+                    diag.message =
+                        crate::sys::frontend::n3::remap_n2_error_line(&diag.message, &out.line_map);
+                    CheckReport::err("!N3", path, diag)
+                }
+            },
+            Err(fe) => {
+                let parse_err = SysParseError {
+                    line: fe.line.unwrap_or(1),
+                    message: fe.message,
+                };
+                CheckReport::err("!N3", path, Diagnostic::from_sys_parse_error(&parse_err))
+            }
+        }
+    } else if is_sys_dialect(src) {
         match parse_sys_noe(src) {
             Ok(sys_mod) => match verify_sys_module(&sys_mod) {
                 Ok(cert) => CheckReport::ok_n2(path, &cert),

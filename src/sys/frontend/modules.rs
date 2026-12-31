@@ -338,9 +338,19 @@ fn resolve_dfs(
         ));
     }
 
-    let raw_src = match inline_src {
+    let loaded_src = match inline_src {
         Some(s) => s.to_string(),
         None => loader.load_module(mod_path)?,
+    };
+    let raw_src = if super::n3::is_n3_source(&loaded_src) {
+        super::n3::lower_n3_to_n2(&loaded_src).map_err(|mut e| {
+            if e.module.is_none() {
+                e.module = Some(mod_path.to_string());
+            }
+            e
+        })?
+    } else {
+        loaded_src
     };
     let src = strip_cfg_blocks(&raw_src, cfg).map_err(|mut e| {
         if e.module.is_none() {

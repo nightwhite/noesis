@@ -30,6 +30,7 @@ pub mod closures;
 pub mod enums;
 pub mod generics;
 pub mod modules;
+pub mod n3;
 pub mod structs;
 pub mod trusted;
 pub mod utf8;
@@ -37,6 +38,9 @@ pub mod utf8;
 pub use cfg_const::CfgEnv;
 pub use generics::{mangle_generic_name, TypeConstraint};
 pub use modules::{FsModuleLoader, MemoryModuleLoader, ModuleLoader};
+pub use n3::{
+    is_n3_source, lower_n3_to_n2, lower_n3_to_n2_with_map, remap_n2_error_line, N3LowerOutput,
+};
 pub use trusted::{
     compile_trusted_shared_lib, compile_trusted_shared_lib_named, compute_repr_c_layouts,
     compute_source_blake3_hex, emit_trusted_c_source, emit_trusted_llvm_ir, enforce_app_iron_law,

@@ -45,9 +45,16 @@ use crate::is_sys_dialect;
 use crate::parser::parse_noe;
 use crate::sys::parse_sys_noe;
 
-/// Parses either `!N1` or `!N2` UTF-8 `.noe` source and lowers it into a unified [`NirModule`].
+/// Parses `!N3`, `!N2`, or `!N1` UTF-8 `.noe` source and lowers it into a unified [`NirModule`].
 pub fn lower_source_to_nir(src: &str) -> Result<NirModule, String> {
-    if is_sys_dialect(src) {
+    if crate::sys::frontend::n3::is_n3_source(src) {
+        let out =
+            crate::sys::frontend::n3::lower_n3_to_n2_with_map(src).map_err(|e| e.to_string())?;
+        let sys_mod = parse_sys_noe(&out.n2_source).map_err(|e| {
+            crate::sys::frontend::n3::remap_n2_error_line(&e.to_string(), &out.line_map)
+        })?;
+        lower_n2_module(&sys_mod)
+    } else if is_sys_dialect(src) {
         let sys_mod = parse_sys_noe(src).map_err(|e| e.to_string())?;
         lower_n2_module(&sys_mod)
     } else {

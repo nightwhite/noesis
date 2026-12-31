@@ -112,6 +112,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "mcp" => cmd_mcp(&args[1..]).map_err(CliError::from),
         "tune" => cmd_tune(&args[1..]).map_err(CliError::from),
         "check" => cmd_check(&args[1..]),
+        "lower" => cmd_lower(&args[1..]).map_err(CliError::from),
         "nir" => cmd_nir(&args[1..]).map_err(CliError::from),
         "mask" => cmd_mask(&args[1..]),
         "build" => cmd_build(&args[1..]).map_err(CliError::from),
@@ -128,6 +129,90 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
             "unknown subcommand `{other}` (try `noesis --help`)"
         ))),
     }
+}
+
+/// Lowers `!N3` source (including multi-file `use` imports when `in_path` is provided) into
+/// canonical `!N2`, returning `(n2_source, optional_line_map, was_n3)`.
+/// Non-`!N3` inputs pass through unchanged.
+fn prepare_sys_source(
+    src: &str,
+    in_path: Option<&str>,
+) -> Result<(String, Option<Vec<usize>>, bool), String> {
+    if !noesis::sys::frontend::n3::is_n3_source(src) {
+        return Ok((src.to_string(), None, false));
+    }
+    let has_use = src.lines().any(|raw_line| {
+        let code = raw_line.split("//").next().unwrap_or("").trim();
+        code.starts_with("use ") || code.starts_with("pub use ")
+    });
+    if has_use {
+        if let Some(p) = in_path {
+            let in_p = Path::new(p);
+            let root_dir = in_p
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let root_mod = in_p.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
+            let loader = noesis::sys::frontend::modules::FsModuleLoader::new(root_dir);
+            let resolved = noesis::sys::frontend::modules::resolve_modules(root_mod, src, &loader)
+                .map_err(|e| e.to_string())?;
+            return Ok((resolved, None, true));
+        }
+    }
+    let out = noesis::sys::frontend::n3::lower_n3_to_n2_with_map(src).map_err(|e| e.to_string())?;
+    Ok((out.n2_source, Some(out.line_map), true))
+}
+
+fn remap_err_if_n3(err_msg: String, line_map: Option<&[usize]>) -> String {
+    match line_map {
+        Some(map) => noesis::sys::frontend::n3::remap_n2_error_line(&err_msg, map),
+        None => err_msg,
+    }
+}
+
+fn cmd_lower(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("usage: noesis lower <input.noe> [-o <output.noe>]".to_string());
+    }
+    let mut in_path: Option<&str> = None;
+    let mut out_path: Option<&str> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--output" => {
+                i += 1;
+                out_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing path after -o/--output".to_string())?,
+                );
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unrecognized flag `{flag}`"));
+            }
+            pos => {
+                if in_path.is_some() {
+                    return Err(format!("unexpected argument `{pos}`"));
+                }
+                in_path = Some(pos);
+            }
+        }
+        i += 1;
+    }
+    let in_path =
+        in_path.ok_or_else(|| "usage: noesis lower <input.noe> [-o <output.noe>]".to_string())?;
+    let src =
+        fs::read_to_string(in_path).map_err(|e| format!("failed to read `{in_path}`: {e}"))?;
+    let (n2, _, _) = prepare_sys_source(&src, Some(in_path))?;
+    if let Some(op) = out_path {
+        fs::write(op, &n2).map_err(|e| format!("failed to write `{op}`: {e}"))?;
+        println!(
+            "lowered `{in_path}` -> `{op}` ({} bytes canonical !N2)",
+            n2.len()
+        );
+    } else {
+        print!("{n2}");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,11 +349,15 @@ fn cmd_check(args: &[String]) -> Result<(), CliError> {
     }
 
     let src = String::from_utf8(raw).map_err(|e| format!("invalid UTF-8 in `{path}`: {e}"))?;
-    if is_sys_dialect(&src) {
-        let sys_mod = parse_sys_noe(&src).map_err(|e| e.to_string())?;
-        let cert = verify_sys_module(&sys_mod).map_err(|e| e.to_string())?;
+    let (prepared, line_map, was_n3) = prepare_sys_source(&src, Some(path))?;
+    if is_sys_dialect(&prepared) {
+        let sys_mod = parse_sys_noe(&prepared)
+            .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
+        let cert = verify_sys_module(&sys_mod)
+            .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
+        let dialect = if was_n3 { "!N3 -> !N2" } else { "!N2" };
         println!(
-            "OK (`!N2` systems module `{path}`): {} function(s) verified, {} bounds check(s) statically eliminated, 0 `unsafe`.",
+            "OK (`{dialect}` systems module `{path}`): {} function(s) verified, {} bounds check(s) statically eliminated, 0 `unsafe`.",
             cert.functions.len(),
             cert.total_eliminated_bounds_checks()
         );
@@ -568,18 +657,19 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     if backend == BuildBackend::Native {
         if is_noeb_v2 || raw.starts_with(b"NOE\x01") {
             return Err(
-                "`--backend native` requires a `!N2` `.noe` source file (use `--backend llvm` for `.noeb` inputs)"
+                "`--backend native` requires a `!N3` or `!N2` `.noe` source file (use `--backend llvm` for `.noeb` inputs)"
                     .to_string(),
             );
         }
         let src =
             String::from_utf8(raw).map_err(|e| format!("invalid UTF-8 in `{in_path}`: {e}"))?;
-        if !is_sys_dialect(&src) {
+        let (prepared, line_map, _) = prepare_sys_source(&src, Some(in_path))?;
+        if !is_sys_dialect(&prepared) {
             return Err(format!(
-                "`{in_path}` is an `!N1` capsule (use `noesis pack` for `!N1`, or `!N2` header for native compilation)"
+                "`{in_path}` is an `!N1` capsule (use `noesis pack` for `!N1`, or `!N3`/`!N2` header for native compilation)"
             ));
         }
-        let has_use = src.lines().any(|raw_line| {
+        let has_use = prepared.lines().any(|raw_line| {
             let code = raw_line.split("//").next().unwrap_or("").trim();
             code.starts_with("use ") || code.starts_with("pub use ")
         });
@@ -591,10 +681,10 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                 .unwrap_or_else(|| Path::new("."));
             let root_mod = in_p.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
             let loader = noesis::sys::frontend::modules::FsModuleLoader::new(root_dir);
-            noesis::sys::frontend::modules::resolve_modules(root_mod, &src, &loader)
+            noesis::sys::frontend::modules::resolve_modules(root_mod, &prepared, &loader)
                 .map_err(|e| e.to_string())?
         } else {
-            src
+            prepared
         };
 
         let out_file = match out_path {
@@ -603,7 +693,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         };
         let (so_bytes, compile_us) =
             noesis::selfhost::native::compile_n2_zero_llvm_so(&resolved_src, &out_file)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
         println!(
             "compiled `{in_path}` -> `{}` ({so_bytes} B ELF64 .so in {compile_us} us, backend: zero-llvm pure-!N2 native x86_64, 0 clang/llvm invocations)",
             out_file.display()
@@ -614,18 +704,20 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     if backend == BuildBackend::C11 {
         if is_noeb_v2 {
             return Err(
-                "`--backend c` requires a `!N2` `.noe` source file (use `--backend llvm` for `.noeb` v2 inputs)"
+                "`--backend c` requires a `!N3` or `!N2` `.noe` source file (use `--backend llvm` for `.noeb` v2 inputs)"
                     .to_string(),
             );
         }
         let src =
             String::from_utf8(raw).map_err(|e| format!("invalid UTF-8 in `{in_path}`: {e}"))?;
-        if !is_sys_dialect(&src) {
+        let (prepared, line_map, _) = prepare_sys_source(&src, Some(in_path))?;
+        if !is_sys_dialect(&prepared) {
             return Err(format!(
-                "`{in_path}` is an `!N1` capsule (use `noesis pack` for `!N1`, or `!N2` header for native AOT compilation)"
+                "`{in_path}` is an `!N1` capsule (use `noesis pack` for `!N1`, or `!N3`/`!N2` header for native AOT compilation)"
             ));
         }
-        let sys_mod = parse_sys_noe(&src).map_err(|e| e.to_string())?;
+        let sys_mod = parse_sys_noe(&prepared)
+            .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
         let artifacts = if let Some(so_path) = out_path {
             compile_shared_lib(&sys_mod, prefix, Path::new(so_path))?
         } else {
@@ -673,9 +765,12 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     } else {
         let src =
             String::from_utf8(raw).map_err(|e| format!("invalid UTF-8 in `{in_path}`: {e}"))?;
-        if is_sys_dialect(&src) {
-            let sys_mod = parse_sys_noe(&src).map_err(|e| e.to_string())?;
-            let cert = verify_sys_module(&sys_mod).map_err(|e| e.to_string())?;
+        let (prepared, line_map, _) = prepare_sys_source(&src, Some(in_path))?;
+        if is_sys_dialect(&prepared) {
+            let sys_mod = parse_sys_noe(&prepared)
+                .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
+            let cert = verify_sys_module(&sys_mod)
+                .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
             let bcs = cert.total_eliminated_bounds_checks();
             let nir = lower_n2_module(&sys_mod)?;
             (nir, bcs, Some(sys_mod))
@@ -1037,9 +1132,12 @@ fn run_jit(path: &str, fn_name: Option<&str>, raw_args: &[String]) -> Result<(),
         lower_n1_module(&m)?
     } else {
         let src = String::from_utf8(raw).map_err(|e| format!("invalid UTF-8 in `{path}`: {e}"))?;
-        if is_sys_dialect(&src) {
-            let sys_mod = parse_sys_noe(&src).map_err(|e| e.to_string())?;
-            verify_sys_module(&sys_mod).map_err(|e| e.to_string())?;
+        let (prepared, line_map, _) = prepare_sys_source(&src, Some(path))?;
+        if is_sys_dialect(&prepared) {
+            let sys_mod = parse_sys_noe(&prepared)
+                .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
+            verify_sys_module(&sys_mod)
+                .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
             lower_n2_module(&sys_mod)?
         } else {
             let m = parse_noe(&src).map_err(|e| e.to_string())?;
@@ -1175,9 +1273,9 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         fs::read_to_string(in_path).map_err(|e| format!("failed to read `{in_path}`: {e}"))?;
 
     if use_v1 {
-        if is_sys_dialect(&src) {
+        if noesis::sys::frontend::n3::is_n3_source(&src) || is_sys_dialect(&src) {
             return Err(
-                "`--v1` (NOE\\x01) only supports `!N1` capsules; omit `--v1` or pass `--v2` for `!N2` modules"
+                "`--v1` (NOE\\x01) only supports `!N1` capsules; omit `--v1` or pass `--v2` for `!N3`/`!N2` modules"
                     .to_string(),
             );
         }
@@ -1376,8 +1474,10 @@ fn cmd_lens(args: &[String]) -> Result<(), String> {
     }
     if !raw.starts_with(b"NOE\x01") {
         if let Ok(text) = std::str::from_utf8(&raw) {
-            if is_sys_dialect(text) {
-                let sys_mod = parse_sys_noe(text).map_err(|e| e.to_string())?;
+            let (prepared, line_map, _) = prepare_sys_source(text, Some(path))?;
+            if is_sys_dialect(&prepared) {
+                let sys_mod = parse_sys_noe(&prepared)
+                    .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
                 print!("{}", render_sys_lens_report(&sys_mod)?);
                 return Ok(());
             }
@@ -1649,9 +1749,12 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
     } else {
         let src =
             String::from_utf8(raw).map_err(|e| format!("invalid UTF-8 in `{module_path}`: {e}"))?;
-        if is_sys_dialect(&src) {
-            let sys_mod = parse_sys_noe(&src).map_err(|e| e.to_string())?;
-            verify_sys_module(&sys_mod).map_err(|e| e.to_string())?;
+        let (prepared, line_map, _) = prepare_sys_source(&src, Some(module_path))?;
+        if is_sys_dialect(&prepared) {
+            let sys_mod = parse_sys_noe(&prepared)
+                .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
+            verify_sys_module(&sys_mod)
+                .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
             lower_n2_module(&sys_mod)?
         } else {
             let n1_mod = parse_noe(&src).map_err(|e| e.to_string())?;
