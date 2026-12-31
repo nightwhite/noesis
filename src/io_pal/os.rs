@@ -163,13 +163,14 @@ struct SockAddrIn {
 }
 
 impl SockAddrIn {
-    fn loopback(port: u16) -> Self {
+    fn from_v4(ip: [u8; 4], port: u16) -> Self {
+        let addr_u32 = u32::from_be_bytes(ip);
         #[cfg(target_os = "linux")]
         {
             Self {
                 sin_family: AF_INET as u16,
                 sin_port: port.to_be(),
-                sin_addr: 0x7f00_0001u32.to_be(),
+                sin_addr: addr_u32.to_be(),
                 sin_zero: [0; 8],
             }
         }
@@ -179,10 +180,14 @@ impl SockAddrIn {
                 sin_len: std::mem::size_of::<Self>() as u8,
                 sin_family: AF_INET as u8,
                 sin_port: port.to_be(),
-                sin_addr: 0x7f00_0001u32.to_be(),
+                sin_addr: addr_u32.to_be(),
                 sin_zero: [0; 8],
             }
         }
+    }
+
+    fn loopback(port: u16) -> Self {
+        Self::from_v4([127, 0, 0, 1], port)
     }
 }
 
@@ -666,10 +671,10 @@ pub fn pipe_nonblock() -> io::Result<(OwnedFd, OwnedFd)> {
     }
 }
 
-/// Creates a non-blocking IPv4 loopback TCP listener bound to `127.0.0.1:port`.
+/// Creates a non-blocking IPv4 TCP listener bound to `ip:port`.
 ///
 /// Passing `port == 0` binds an OS-chosen ephemeral port and returns `(listener, actual_port)`.
-pub fn tcp_listen_loopback(port: u16) -> io::Result<(OwnedFd, u16)> {
+pub fn tcp_listen_v4(ip: [u8; 4], port: u16) -> io::Result<(OwnedFd, u16)> {
     #[cfg(target_os = "linux")]
     let raw_fd = unsafe { socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) };
     #[cfg(not(target_os = "linux"))]
@@ -701,7 +706,7 @@ pub fn tcp_listen_loopback(port: u16) -> io::Result<(OwnedFd, u16)> {
     }
     set_tcp_nodelay(fd.as_raw_fd());
 
-    let addr = SockAddrIn::loopback(port);
+    let addr = SockAddrIn::from_v4(ip, port);
     if unsafe {
         bind(
             fd.as_raw_fd(),
@@ -717,13 +722,20 @@ pub fn tcp_listen_loopback(port: u16) -> io::Result<(OwnedFd, u16)> {
         return Err(io::Error::last_os_error());
     }
 
-    let mut bound = SockAddrIn::loopback(0);
+    let mut bound = SockAddrIn::from_v4(ip, 0);
     let mut len = std::mem::size_of::<SockAddrIn>() as u32;
     if unsafe { getsockname(fd.as_raw_fd(), &mut bound, &mut len) } != 0 {
         return Err(io::Error::last_os_error());
     }
 
     Ok((fd, u16::from_be(bound.sin_port)))
+}
+
+/// Creates a non-blocking IPv4 loopback TCP listener bound to `127.0.0.1:port`.
+///
+/// Passing `port == 0` binds an OS-chosen ephemeral port and returns `(listener, actual_port)`.
+pub fn tcp_listen_loopback(port: u16) -> io::Result<(OwnedFd, u16)> {
+    tcp_listen_v4([127, 0, 0, 1], port)
 }
 
 /// Connects a non-blocking IPv4 TCP socket to `127.0.0.1:port`.

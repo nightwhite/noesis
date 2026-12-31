@@ -34,6 +34,7 @@ pub mod sys;
 pub mod tune;
 pub mod ub_oracle;
 pub mod vm;
+pub mod web;
 pub mod workspace_tools;
 
 pub use binary::{decode_binary, encode_binary, BinaryError};

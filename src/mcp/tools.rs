@@ -241,6 +241,24 @@ pub fn tool_definitions() -> Vec<JsonValue> {
                 ),
             ]),
         ),
+        tool_def(
+            "noesis_web_build",
+            "Build a full-stack Noesis Web project (`web/` TS/TSX/JSX/CSS + `routes/` !N3 native routes) in sub-millisecond time without Node.js or Vite.",
+            JsonValue::object([
+                ("type", JsonValue::from("object")),
+                (
+                    "properties",
+                    JsonValue::object([
+                        ("project_dir", prop("string", "Path to the Noesis Web project directory.")),
+                        ("out_dir", prop("string", "Optional output directory (defaults to `<project_dir>/dist`).")),
+                        ("minify", prop("boolean", "Minify JS & CSS bundles (default true).")),
+                        ("gzip", prop("boolean", "Pre-compress assets with gzip (default true).")),
+                        ("emit_native_so", prop("boolean", "Emit standalone Zero-LLVM ELF64 `.so` libraries for `!N3` routes (default false).")),
+                    ]),
+                ),
+                ("required", JsonValue::Array(vec![JsonValue::from("project_dir")])),
+            ]),
+        ),
     ]
 }
 
@@ -259,7 +277,7 @@ fn prop(ty: &str, description: &str) -> JsonValue {
     ])
 }
 
-/// Dispatches an MCP `tools/call` invocation to one of the 7 built-in tools.
+/// Dispatches an MCP `tools/call` invocation to one of the 8 built-in tools.
 pub fn dispatch_tool(
     name: &str,
     args: &BTreeMap<String, JsonValue>,
@@ -272,6 +290,7 @@ pub fn dispatch_tool(
         "noesis_tune" => tool_tune(args),
         "noesis_lens" => tool_lens(args),
         "noesis_skills" => tool_skills(args),
+        "noesis_web_build" => tool_web_build(args),
         other => Err(ToolError::InvalidParams(format!("unknown tool `{other}`"))),
     }
 }
@@ -1662,4 +1681,74 @@ fn tool_skills(args: &BTreeMap<String, JsonValue>) -> Result<ToolOutput, ToolErr
         None => None,
     };
     Ok(ToolOutput::ok_text(render_skills(format, agent)))
+}
+
+// ---------------------------------------------------------------------------
+// Tool 8: `noesis_web_build`
+// ---------------------------------------------------------------------------
+
+fn tool_web_build(args: &BTreeMap<String, JsonValue>) -> Result<ToolOutput, ToolError> {
+    let project_dir = opt_str(args, "project_dir")?
+        .ok_or_else(|| ToolError::InvalidParams("missing required `project_dir`".to_string()))?;
+    let project_path = Path::new(project_dir).to_path_buf();
+    let out_dir = match opt_str(args, "out_dir")? {
+        Some(o) => Path::new(o).to_path_buf(),
+        None => project_path.join("dist"),
+    };
+    let minify = opt_bool(args, "minify")?.unwrap_or(true);
+    let gzip = opt_bool(args, "gzip")?.unwrap_or(true);
+    let emit_native_so = opt_bool(args, "emit_native_so")?.unwrap_or(false);
+
+    let rep = crate::web::build_web_project(&crate::web::WebBuildOptions {
+        project_dir: project_path,
+        out_dir,
+        minify,
+        gzip,
+        emit_native_so,
+    })
+    .map_err(ToolError::Execution)?;
+
+    let css_val = match rep.frontend.css_bundle_path {
+        Some(c) => JsonValue::from(c),
+        None => JsonValue::Null,
+    };
+
+    Ok(ToolOutput::ok_json(JsonValue::object([
+        ("ok", JsonValue::Bool(true)),
+        ("total_us", JsonValue::Int(rep.total_us as i64)),
+        ("frontend_us", JsonValue::Int(rep.frontend.total_us as i64)),
+        (
+            "routes_compile_us",
+            JsonValue::Int(rep.routes_compile_us as i64),
+        ),
+        (
+            "js_modules_bundled",
+            JsonValue::Int(rep.frontend.js_modules_bundled as i64),
+        ),
+        (
+            "css_files_bundled",
+            JsonValue::Int(rep.frontend.css_files_bundled as i64),
+        ),
+        (
+            "js_bundle_path",
+            JsonValue::from(rep.frontend.js_bundle_path),
+        ),
+        ("css_bundle_path", css_val),
+        (
+            "js_raw_bytes",
+            JsonValue::Int(rep.frontend.js_raw_bytes as i64),
+        ),
+        (
+            "js_gzip_bytes",
+            JsonValue::Int(rep.frontend.js_gzip_bytes as i64),
+        ),
+        (
+            "routes_compiled",
+            JsonValue::Int(rep.routes_compiled as i64),
+        ),
+        (
+            "native_so_count",
+            JsonValue::Int(rep.native_so_files.len() as i64),
+        ),
+    ])))
 }

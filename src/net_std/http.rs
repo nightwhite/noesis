@@ -267,6 +267,7 @@ impl HttpStatus {
     pub const OK: Self = Self::new(200, "OK");
     pub const CREATED: Self = Self::new(201, "Created");
     pub const NO_CONTENT: Self = Self::new(204, "No Content");
+    pub const NOT_MODIFIED: Self = Self::new(304, "Not Modified");
     pub const BAD_REQUEST: Self = Self::new(400, "Bad Request");
     pub const NOT_FOUND: Self = Self::new(404, "Not Found");
     pub const METHOD_NOT_ALLOWED: Self = Self::new(405, "Method Not Allowed");
@@ -283,6 +284,7 @@ impl HttpStatus {
             200 => Self::OK,
             201 => Self::CREATED,
             204 => Self::NO_CONTENT,
+            304 => Self::NOT_MODIFIED,
             400 => Self::BAD_REQUEST,
             404 => Self::NOT_FOUND,
             405 => Self::METHOD_NOT_ALLOWED,
@@ -1505,6 +1507,7 @@ struct RouteEntry {
 #[derive(Default)]
 pub struct HttpRouter {
     routes: Vec<RouteEntry>,
+    fallback: Option<RouteHandler>,
 }
 
 impl HttpRouter {
@@ -1559,7 +1562,17 @@ impl HttpRouter {
         self.route(HttpMethod::Head, path, handler)
     }
 
-    /// Dispatches `req` against registered routes, returning `404` or `405` on miss.
+    /// Registers a catch-all fallback handler invoked when no exact route matches.
+    pub fn fallback<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(&HttpRequestView<'_>) -> HttpResponse + Send + Sync + 'static,
+    {
+        self.fallback = Some(Box::new(handler));
+        self
+    }
+
+    /// Dispatches `req` against registered routes, invoking any registered fallback
+    /// handler on miss or returning `404` / `405`.
     pub fn dispatch(&self, req: &HttpRequestView<'_>) -> HttpResponse {
         let mut path_matched = false;
         for entry in &self.routes {
@@ -1580,6 +1593,8 @@ impl HttpRouter {
         }
         if path_matched {
             HttpResponse::error(HttpStatus::METHOD_NOT_ALLOWED, "method not allowed")
+        } else if let Some(fb) = &self.fallback {
+            (fb)(req)
         } else {
             HttpResponse::not_found(req.path())
         }
@@ -1607,7 +1622,7 @@ impl Default for HttpServerConfig {
     }
 }
 
-/// Live loopback HTTP/1.1 server built over [`AsyncTcpListener`], [`CompletionRing`], and
+/// Live HTTP/1.1 server built over [`AsyncTcpListener`], [`CompletionRing`], and
 /// reusable [`OwnedBuf`]s.
 pub struct HttpServer {
     listener: AsyncTcpListener,
@@ -1628,6 +1643,20 @@ impl HttpServer {
         config: HttpServerConfig,
     ) -> io::Result<Self> {
         let listener = AsyncTcpListener::bind_loopback(port)?;
+        Ok(Self {
+            listener,
+            router: Arc::new(router),
+            config,
+        })
+    }
+
+    /// Binds an HTTP/1.1 server on an explicit IPv4 socket address (`0.0.0.0:port`, `127.0.0.1:0`, etc.).
+    pub fn bind_addr(
+        addr: SocketAddrV4,
+        router: HttpRouter,
+        config: HttpServerConfig,
+    ) -> io::Result<Self> {
+        let listener = AsyncTcpListener::bind_addr(addr)?;
         Ok(Self {
             listener,
             router: Arc::new(router),

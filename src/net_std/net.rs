@@ -18,8 +18,8 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::io_pal::os::{
-    errno_to_io_error, read_fd, tcp_accept_nonblock, tcp_connect_loopback, tcp_listen_loopback,
-    write_fd, OwnedFd,
+    errno_to_io_error, read_fd, tcp_accept_nonblock, tcp_connect_loopback, tcp_listen_v4, write_fd,
+    OwnedFd,
 };
 #[cfg(not(target_os = "linux"))]
 use crate::io_pal::os::{set_cloexec, set_nonblocking};
@@ -523,15 +523,23 @@ fn ring_write_all_owned_fd(
 /// Non-blocking IPv4 TCP listener integrated with [`CompletionRing`] zero-copy I/O.
 pub struct AsyncTcpListener {
     fd: OwnedFd,
+    ip: Ipv4Addr,
     port: u16,
 }
 
 impl AsyncTcpListener {
     /// Binds and listens on `127.0.0.1:port`. Passing `0` allocates an ephemeral port.
     pub fn bind_loopback(port: u16) -> io::Result<Self> {
-        let (fd, actual_port) = tcp_listen_loopback(port)?;
+        Self::bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+    }
+
+    /// Binds and listens on an explicit IPv4 socket address (`0.0.0.0:port`, `127.0.0.1:0`, etc.).
+    pub fn bind_addr(addr: SocketAddrV4) -> io::Result<Self> {
+        let ip = *addr.ip();
+        let (fd, actual_port) = tcp_listen_v4(ip.octets(), addr.port())?;
         Ok(Self {
             fd,
+            ip,
             port: actual_port,
         })
     }
@@ -541,9 +549,9 @@ impl AsyncTcpListener {
         self.port
     }
 
-    /// Returns the bound loopback socket address (`127.0.0.1:<port>`).
+    /// Returns the bound IPv4 socket address.
     pub fn local_addr(&self) -> SocketAddrV4 {
-        SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.port)
+        SocketAddrV4::new(self.ip, self.port)
     }
 
     /// Returns the underlying raw POSIX file descriptor.

@@ -2086,6 +2086,10 @@
       {
         "name": "noesis_skills",
         "desc": "Retrieve the embedded universal Coding Agent SKILL.md in md, compact, or json format."
+      },
+      {
+        "name": "noesis_web_build",
+        "desc": "Build full-stack Noesis Web projects (!N3 native routes + sub-ms TS/TSX/CSS bundling, BLAKE3 hash & gzip) without Node.js or Vite."
       }
     ],
     "ecosystems": [

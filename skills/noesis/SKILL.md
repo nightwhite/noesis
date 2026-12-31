@@ -58,6 +58,37 @@ fn q8_batch_rerank(q: ro<f32>, bank: ro<u8>, out: mut<f32>, rows: usize, cols: u
 
 ---
 
+## 1.6 Full-Stack Web Apps (`noesis web` — Zero Node.js / Vite)
+
+Build full-stack web apps with **`!N3` native backend routes** + **sub-millisecond TS/TSX/JSX/CSS bundling, BLAKE3 fingerprinting, gzip pre-compression, and live hot-reloading** inside a single `noesis` binary:
+
+```noe
+!N3
+//@route GET /api/add/:a/:b
+fn api_add(a: i64, b: i64) -> i64 { ret a + b }
+
+//@route POST /api/uppercase
+//@content-type text/plain; charset=utf-8
+fn api_uppercase(req: ro<u8>, out: mut<u8>) -> usize {
+    var i: usize = 0
+    let n: usize = min(#req, #out)
+    while i < n {
+        let b: u8 = req[i]
+        out[i] = (b >= 'a' && b <= 'z') ? (b - 32) : b
+        i += 1
+    }
+    ret n
+}
+```
+
+- `noesis web init [dir]` — scaffold a zero-dependency `!N3` + TSX/CSS project
+- `noesis web dev [dir] [--port 3000]` — live hot-reloading dev server (`/__noesis_hmr`)
+- `noesis web build [dir] [--out dist] [--native-so] [--json]` — sub-ms production build + Zero-LLVM `.so`
+- `noesis web serve [dir] [--port 8080]` — single-process zero-copy HTTP/1.1 production server
+- `noesis web bench [dir] [--requests 2000] [--json]` — empirical build & live QPS/latency benchmark
+
+---
+
 ## 2. Complete `!N2` Canonical IR Quick-Reference Grammar
 
 Noesis `!N2` is **bracket-free, 1 operation per line, flat SSA** — zero operator precedence ambiguity, zero lifetime annotations, explicit types & casts only.

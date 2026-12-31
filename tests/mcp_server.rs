@@ -365,6 +365,7 @@ fn mcp_stdio_session_lifecycle_and_discovery_newline_framing() {
             "noesis_tune",
             "noesis_lens",
             "noesis_skills",
+            "noesis_web_build",
         ]
     );
     for t in tools {

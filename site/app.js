@@ -231,7 +231,8 @@
     noesis_build: "直出 Tier-2 LLVM 18 IR 与多平台原生产物（x86_64/aarch64/wasm32/no_std）及 Rust/C FFI。",
     noesis_tune: "混合前向 Dual64 自动微分 + Hansen CMA-ES 连续优化器（面向 @Q8/@Q4 反射单元）。",
     noesis_lens: "生成形式化越界消除、能力约束与 Ed25519 签名的可读安全审计证书。",
-    noesis_skills: "以 md、compact 或 json 格式获取内嵌通用 AI 编程代理 SKILL.md。"
+    noesis_skills: "以 md、compact 或 json 格式获取内嵌通用 AI 编程代理 SKILL.md。",
+    noesis_web_build: "脱离 Node.js / Vite，亚毫秒级构建全栈 Noesis Web 工程（!N3 原生路由 + TS/TSX/CSS 打包、BLAKE3 指纹与 Gzip 预压缩）。"
   };
 
   const INSTALL_TABS = {

@@ -80,7 +80,8 @@ fn print_usage() {
          \x20 noesis run    <capsule.noe|capsule.noeb> [--input f0,f1,...] [--trace] [--fuel N]\n\
          \x20 noesis run    --jit <module.noe|module.noeb> [--fn <name>] [--args a,b,...]\n\
          \x20 noesis pack   <input.noe> -o <output.noeb> [--v2|--v1]\n\
-         \x20 noesis unpack <input.noeb> [-o <output.noe>]\n"
+         \x20 noesis unpack <input.noeb> [-o <output.noe>]\n\
+         \x20 noesis web    <init|build|dev|serve|bench> [dir] [OPTIONS]   Full-stack !N3 backend & Vite-replacing frontend compiler\n"
         )
     );
 }
@@ -125,6 +126,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "run" => cmd_run(&args[1..]).map_err(CliError::from),
         "pack" => cmd_pack(&args[1..]).map_err(CliError::from),
         "unpack" => cmd_unpack(&args[1..]).map_err(CliError::from),
+        "web" => cmd_web(&args[1..]).map_err(CliError::from),
         other => Err(CliError::Message(format!(
             "unknown subcommand `{other}` (try `noesis --help`)"
         ))),
@@ -2201,5 +2203,326 @@ fn cmd_matrix(args: &[String]) -> Result<(), CliError> {
         Ok(())
     } else {
         Err(CliError::SilentExit(1))
+    }
+}
+
+fn cmd_web(args: &[String]) -> Result<(), String> {
+    use noesis::web::{
+        bench_web_project, build_web_project, init_web_project, WebBuildOptions, WebDevServer,
+        WebServer,
+    };
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        eprintln!(
+            "usage:\n  \
+             noesis web init  [dir]\n  \
+             noesis web build [dir] [--out dist] [--no-minify] [--no-gzip] [--native-so] [--json]\n  \
+             noesis web dev   [dir] [--host 127.0.0.1] [--port 3000]\n  \
+             noesis web serve [dir] [--dist dist] [--host 127.0.0.1] [--port 8080]\n  \
+             noesis web bench [dir] [--requests 2000] [--json]"
+        );
+        return Ok(());
+    }
+
+    match args[0].as_str() {
+        "init" => {
+            let dir = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            init_web_project(&dir)?;
+            println!(
+                "Initialized Noesis Web full-stack project in `{}`",
+                dir.display()
+            );
+            println!(
+                "  Next: noesis web dev {}  |  noesis web build {}",
+                dir.display(),
+                dir.display()
+            );
+            Ok(())
+        }
+        "build" => {
+            let mut project_dir = PathBuf::from(".");
+            let mut out_dir: Option<PathBuf> = None;
+            let mut minify = true;
+            let mut gzip = true;
+            let mut emit_native_so = false;
+            let mut emit_json = false;
+            let mut pos_seen = false;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--out" | "-o" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("--out requires a directory path".to_string());
+                        }
+                        out_dir = Some(PathBuf::from(&args[i]));
+                    }
+                    "--no-minify" => minify = false,
+                    "--no-gzip" => gzip = false,
+                    "--native-so" => emit_native_so = true,
+                    "--json" => emit_json = true,
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unrecognized flag `{flag}` for `noesis web build`"));
+                    }
+                    pos => {
+                        if pos_seen {
+                            return Err(format!("unexpected argument `{pos}`"));
+                        }
+                        project_dir = PathBuf::from(pos);
+                        pos_seen = true;
+                    }
+                }
+                i += 1;
+            }
+            let out_dir = out_dir.unwrap_or_else(|| project_dir.join("dist"));
+            let rep = build_web_project(&WebBuildOptions {
+                project_dir,
+                out_dir: out_dir.clone(),
+                minify,
+                gzip,
+                emit_native_so,
+            })?;
+            if emit_json {
+                let css_json = match &rep.frontend.css_bundle_path {
+                    Some(c) => format!("\"{}\"", escape_json_str(c)),
+                    None => "null".to_string(),
+                };
+                println!(
+                    "{{\"ok\":true,\"total_us\":{},\"frontend_us\":{},\"routes_compile_us\":{},\"js_modules\":{},\"css_files\":{},\"js_bundle_path\":\"{}\",\"css_bundle_path\":{},\"js_raw_bytes\":{},\"js_gzip_bytes\":{},\"routes_compiled\":{},\"native_so_count\":{}}}",
+                    rep.total_us,
+                    rep.frontend.total_us,
+                    rep.routes_compile_us,
+                    rep.frontend.js_modules_bundled,
+                    rep.frontend.css_files_bundled,
+                    escape_json_str(&rep.frontend.js_bundle_path),
+                    css_json,
+                    rep.frontend.js_raw_bytes,
+                    rep.frontend.js_gzip_bytes,
+                    rep.routes_compiled,
+                    rep.native_so_files.len(),
+                );
+            } else {
+                println!(
+                    "noesis web build complete in {:.3} ms ({} us)",
+                    rep.total_us as f64 / 1000.0,
+                    rep.total_us
+                );
+                println!(
+                    "  frontend : {} JS/TS modules -> /{} ({} B raw, {} B gzip)",
+                    rep.frontend.js_modules_bundled,
+                    rep.frontend.js_bundle_path,
+                    rep.frontend.js_raw_bytes,
+                    rep.frontend.js_gzip_bytes
+                );
+                if let Some(css) = &rep.frontend.css_bundle_path {
+                    println!(
+                        "  styles   : {} CSS files -> /{} ({} B raw, {} B gzip)",
+                        rep.frontend.css_files_bundled,
+                        css,
+                        rep.frontend.css_raw_bytes,
+                        rep.frontend.css_gzip_bytes
+                    );
+                }
+                println!(
+                    "  routes   : {} !N3 native routes compiled in {:.3} ms ({} Zero-LLVM .so emitted)",
+                    rep.routes_compiled,
+                    rep.routes_compile_us as f64 / 1000.0,
+                    rep.native_so_files.len()
+                );
+                println!("  output   : {}", out_dir.display());
+            }
+            Ok(())
+        }
+        "dev" => {
+            let mut project_dir = PathBuf::from(".");
+            let mut host = Ipv4Addr::LOCALHOST;
+            let mut port: u16 = 3000;
+            let mut pos_seen = false;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--host" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("--host requires an IPv4 address".to_string());
+                        }
+                        host = args[i]
+                            .parse::<Ipv4Addr>()
+                            .map_err(|e| format!("invalid --host `{}`: {e}", args[i]))?;
+                    }
+                    "--port" | "-p" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("--port requires a u16 port".to_string());
+                        }
+                        port = args[i]
+                            .parse::<u16>()
+                            .map_err(|e| format!("invalid --port `{}`: {e}", args[i]))?;
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unrecognized flag `{flag}` for `noesis web dev`"));
+                    }
+                    pos => {
+                        if pos_seen {
+                            return Err(format!("unexpected argument `{pos}`"));
+                        }
+                        project_dir = PathBuf::from(pos);
+                        pos_seen = true;
+                    }
+                }
+                i += 1;
+            }
+            let dev = WebDevServer::start(&project_dir, SocketAddrV4::new(host, port))?;
+            println!(
+                "noesis web dev listening on http://{} (live HMR + !N3 hot-reload active; Ctrl+C to stop)",
+                dev.local_addr()
+            );
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
+        }
+        "serve" => {
+            let mut project_dir = PathBuf::from(".");
+            let mut dist_dir: Option<PathBuf> = None;
+            let mut host = Ipv4Addr::LOCALHOST;
+            let mut port: u16 = 8080;
+            let mut pos_seen = false;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--dist" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("--dist requires a directory path".to_string());
+                        }
+                        dist_dir = Some(PathBuf::from(&args[i]));
+                    }
+                    "--host" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("--host requires an IPv4 address".to_string());
+                        }
+                        host = args[i]
+                            .parse::<Ipv4Addr>()
+                            .map_err(|e| format!("invalid --host `{}`: {e}", args[i]))?;
+                    }
+                    "--port" | "-p" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("--port requires a u16 port".to_string());
+                        }
+                        port = args[i]
+                            .parse::<u16>()
+                            .map_err(|e| format!("invalid --port `{}`: {e}", args[i]))?;
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unrecognized flag `{flag}` for `noesis web serve`"));
+                    }
+                    pos => {
+                        if pos_seen {
+                            return Err(format!("unexpected argument `{pos}`"));
+                        }
+                        project_dir = PathBuf::from(pos);
+                        pos_seen = true;
+                    }
+                }
+                i += 1;
+            }
+            let dist_dir = dist_dir.unwrap_or_else(|| project_dir.join("dist"));
+            let server =
+                WebServer::from_project(&project_dir, &dist_dir, SocketAddrV4::new(host, port))?;
+            let addr = server.local_addr();
+            let routes_loaded = server.routes_loaded;
+            let assets_loaded = server.assets_loaded;
+            let _handle = server.start().map_err(|e| e.to_string())?;
+            println!(
+                "noesis web serve listening on http://{addr} ({routes_loaded} !N3 routes, {assets_loaded} static assets)"
+            );
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
+        }
+        "bench" => {
+            let mut project_dir = PathBuf::from(".");
+            let mut requests: usize = 2000;
+            let mut emit_json = false;
+            let mut pos_seen = false;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--requests" | "-n" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("--requests requires an integer".to_string());
+                        }
+                        requests = args[i]
+                            .parse::<usize>()
+                            .map_err(|e| format!("invalid --requests `{}`: {e}", args[i]))?;
+                    }
+                    "--json" => emit_json = true,
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unrecognized flag `{flag}` for `noesis web bench`"));
+                    }
+                    pos => {
+                        if pos_seen {
+                            return Err(format!("unexpected argument `{pos}`"));
+                        }
+                        project_dir = PathBuf::from(pos);
+                        pos_seen = true;
+                    }
+                }
+                i += 1;
+            }
+            let r = bench_web_project(&project_dir, requests)?;
+            if emit_json {
+                println!(
+                    "{{\"cold_build_us\":{},\"frontend_build_us\":{},\"routes_compile_us\":{},\"js_raw_bytes\":{},\"js_gzip_bytes\":{},\"requests\":{},\"n3_api_qps\":{:.1},\"n3_api_p50_us\":{},\"n3_api_p99_us\":{},\"static_gzip_qps\":{:.1},\"static_gzip_p50_us\":{},\"static_gzip_p99_us\":{}}}",
+                    r.cold_build_us,
+                    r.frontend_build_us,
+                    r.routes_compile_us,
+                    r.js_raw_bytes,
+                    r.js_gzip_bytes,
+                    r.requests_per_bench,
+                    r.n3_api_qps,
+                    r.n3_api_p50_us,
+                    r.n3_api_p99_us,
+                    r.static_gzip_qps,
+                    r.static_gzip_p50_us,
+                    r.static_gzip_p99_us,
+                );
+            } else {
+                println!(
+                    "Noesis Web Empirical Benchmark ({} requests/workload)",
+                    r.requests_per_bench
+                );
+                println!(
+                    "  Cold Full-Stack Build : {:.3} ms ({} us | frontend {} us, !N3 routes {} us)",
+                    r.cold_build_us as f64 / 1000.0,
+                    r.cold_build_us,
+                    r.frontend_build_us,
+                    r.routes_compile_us
+                );
+                println!(
+                    "  JS Bundle Size        : {} B raw -> {} B gzip",
+                    r.js_raw_bytes, r.js_gzip_bytes
+                );
+                println!(
+                    "  !N3 Native API Route  : {:.0} req/s (p50 {} us, p99 {} us)",
+                    r.n3_api_qps, r.n3_api_p50_us, r.n3_api_p99_us
+                );
+                println!(
+                    "  Gzip Static Asset     : {:.0} req/s (p50 {} us, p99 {} us)",
+                    r.static_gzip_qps, r.static_gzip_p50_us, r.static_gzip_p99_us
+                );
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `noesis web` subcommand `{other}` (expected init|build|dev|serve|bench)"
+        )),
     }
 }
