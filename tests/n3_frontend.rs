@@ -923,56 +923,37 @@ fn m13_scalar_match_arm_origins() {
 
 #[test]
 fn m13_scalar_match_recursive_origins() {
+    use scalar_match_cases::recursive_cases;
     let mut wrong = Vec::new();
-    for (label, src, line, functions, bad_golden, good_golden, public_golden) in [
-        (
-            "nested",
-            include_str!("fixtures/m13_scalar_match/nested.noe"),
-            11,
-            3,
-            include_str!("fixtures/m13_scalar_match/nested_bad.n2"),
-            include_str!("fixtures/m13_scalar_match/nested_ok.n2"),
-            include_str!("fixtures/m13_scalar_match/nested.desugared.n3"),
-        ),
-        (
-            "cleanup",
-            include_str!("fixtures/m13_scalar_match/cleanup.noe"),
-            7,
-            2,
-            include_str!("fixtures/m13_scalar_match/cleanup_bad.n2"),
-            include_str!("fixtures/m13_scalar_match/cleanup_ok.n2"),
-            include_str!("fixtures/m13_scalar_match/cleanup.desugared.n3"),
-        ),
-        (
-            "wrapped",
-            include_str!("fixtures/m13_scalar_match/wrapped.noe"),
-            10,
-            3,
-            include_str!("fixtures/m13_scalar_match/wrapped_bad.n2"),
-            include_str!("fixtures/m13_scalar_match/wrapped_ok.n2"),
-            include_str!("fixtures/m13_scalar_match/wrapped.desugared.n3"),
-        ),
-    ] {
-        let bad = lower_n3_to_n2_with_map(src).unwrap();
-        assert_eq!(bad.n2_source, bad_golden, "{label}");
-        let public = noesis::sys::frontend::n3_std_raii::desugar_n3_std_raii(src).unwrap();
-        assert_eq!(public, public_golden, "{label}");
-        assert_eq!(src.lines().nth(line - 1).unwrap().trim(), "a[i],");
-        let err = verify_sys_module(&parse_sys_noe(&bad.n2_source).unwrap()).unwrap_err();
-        assert!(err.to_string().contains("UNPROVEN BOUNDS"));
-        let load = bad.n2_source.lines().position(|s| s.contains(":u64 = ld ")).unwrap();
-        let actual = bad.line_map[load];
-        if actual != line {
-            wrong.push((label, actual, line));
+    for case in recursive_cases() {
+        let out = lower_n3_to_n2_with_map(&case.source).unwrap();
+        assert_eq!(out.n2_source, case.snapshot.unwrap(), "{}", case.name);
+        let module = parse_sys_noe(&out.n2_source).unwrap();
+        if case.fault.is_some() {
+            let public_golden = match case.name.split_once('/').unwrap().0 {
+                "nested" => include_str!("fixtures/m13_scalar_match/nested.desugared.n3"),
+                "cleanup" => include_str!("fixtures/m13_scalar_match/cleanup.desugared.n3"),
+                "wrapped" => include_str!("fixtures/m13_scalar_match/wrapped.desugared.n3"),
+                _ => unreachable!(),
+            };
+            let public = noesis::sys::frontend::n3_std_raii::desugar_n3_std_raii(&case.source).unwrap();
+            assert_eq!(public, public_golden, "{}", case.name);
+            assert_eq!(case.source.lines().nth(case.line - 1).unwrap().trim(), case.target);
+            let err = verify_sys_module(&module).unwrap_err();
+            assert!(err.to_string().contains("UNPROVEN BOUNDS"));
+            let load = out.n2_source.lines().position(|s| s.contains(":u64 = ld ")).unwrap();
+            let actual = out.line_map[load];
+            println!("{} source line {actual} expected {}", case.name, case.line);
+            if actual != case.line {
+                wrong.push((case.name, actual, case.line));
+            }
+        } else {
+            let cert = verify_sys_module(&module).unwrap();
+            assert_eq!(
+                (cert.functions.len(), cert.total_eliminated_bounds_checks()),
+                (case.functions, case.checks)
+            );
         }
-        let good = lower_n3_to_n2_with_map(&src.replace("a[i]", "0")).unwrap();
-        assert_eq!(good.n2_source, good_golden, "{label}");
-        let cert = verify_sys_module(&parse_sys_noe(&good.n2_source).unwrap()).unwrap();
-        assert_eq!(
-            (cert.functions.len(), cert.total_eliminated_bounds_checks()),
-            (functions, 1)
-        );
-        println!("{label} source line {actual} expected {line}");
     }
     assert!(wrong.is_empty(), "wrong recursive scalar-arm coordinates: {wrong:?}");
 }

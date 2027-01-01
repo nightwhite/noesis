@@ -91,3 +91,47 @@ pub fn cases() -> Vec<Case> {
     }
     cases
 }
+
+pub fn recursive_cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    for (name, src, line, functions, bad, good) in [
+        (
+            "nested",
+            include_str!("nested.noe"),
+            11,
+            3,
+            include_str!("nested_bad.n2"),
+            include_str!("nested_ok.n2"),
+        ),
+        (
+            "cleanup",
+            include_str!("cleanup.noe"),
+            7,
+            2,
+            include_str!("cleanup_bad.n2"),
+            include_str!("cleanup_ok.n2"),
+        ),
+        (
+            "wrapped",
+            include_str!("wrapped.noe"),
+            10,
+            3,
+            include_str!("wrapped_bad.n2"),
+            include_str!("wrapped_ok.n2"),
+        ),
+    ] {
+        for valid in [true, false] {
+            cases.push(Case {
+                name: format!("{name}/valid={valid}"),
+                source: if valid { src.replace("a[i]", "0") } else { src.to_owned() },
+                fault: (!valid).then_some(Fault::Bounds),
+                line,
+                target: if valid { "0," } else { "a[i]," },
+                functions,
+                checks: 1,
+                snapshot: Some(if valid { good } else { bad }),
+            });
+        }
+    }
+    cases
+}

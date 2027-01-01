@@ -82,6 +82,16 @@ fn lower_n3(
     {
         return Err(inconsistent_raii_map());
     }
+    // Scalar arm coordinates are finer-grained than canonical RAII physical
+    // lines. Only the ordinary composite path consumes their projected view;
+    // the async bridge and all public text keep the original canonical input.
+    let rewritten = if !crate::async_rt::has_async_or_defer_syntax(&rewritten.text)
+        && super::n3_types::needs_composite_desugaring(&rewritten.text)
+    {
+        rewritten.into_composite_view(count)?
+    } else {
+        rewritten
+    };
     let result = lower_after_raii(&rewritten.text);
     if let (Some(generated), Ok(out)) = (generated, &result) {
         // Project the emission marks BEFORE composition. Several generated and user

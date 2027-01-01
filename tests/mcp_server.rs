@@ -2319,7 +2319,7 @@ mod scalar_match_cases;
 
 #[test]
 fn m13_scalar_match_arm_entrypoints() {
-    use scalar_match_cases::{cases, Fault};
+    use scalar_match_cases::{cases, recursive_cases, Fault};
 
     let dir = unique_tmp_dir("m13_scalar_match");
     let entry = dir.join("main.noe");
@@ -2332,7 +2332,7 @@ fn m13_scalar_match_arm_entrypoints() {
         tool_json(&client.call_tool(id, "noesis_check", JsonValue::object(args)))
     };
     let mut wrong = Vec::new();
-    for case in cases() {
+    for case in cases().into_iter().chain(recursive_cases()) {
         let bytes = case.source.as_bytes();
         fs::write(&entry, bytes).unwrap();
         let h = cli_check(&entry, false);
