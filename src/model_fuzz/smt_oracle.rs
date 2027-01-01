@@ -1130,7 +1130,7 @@ pub fn exact_int_find_counterexample(
         let mut pick: Option<(usize, i128)> = None;
         for i in 0..vars.len() {
             let span = ubs[i].saturating_sub(lbs[i]);
-            if span > 0 && pick.map_or(true, |(_, best)| span < best) {
+            if span > 0 && pick.is_none_or(|(_, best)| span < best) {
                 pick = Some((i, span));
             }
         }
