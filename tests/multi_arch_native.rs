@@ -222,7 +222,7 @@ fn f32_dot(a: ro<f32>, b: ro<f32>, n: usize) -> f32 {
         "unexpected file(1) for Mach-O x64: {f_macho_x64}"
     );
 
-    // 4. Windows x86_64 PE32+ .dll & .exe
+    // 4. Windows x86_64 PE32+ .dll only
     let pe_x64_dll = tmp.join("demo_x64.dll");
     let _r_pe_x64 = compile_zero_llvm_target(
         n3_src,
@@ -251,18 +251,15 @@ fn f32_dot(a: ro<f32>, b: ro<f32>, n: usize) -> f32 {
     );
 
     let pe_x64_exe = tmp.join("demo_x64.exe");
-    compile_zero_llvm_target(
+    let error = compile_zero_llvm_target(
         n3_src,
         NativeTarget::WindowsX64,
         NativeOutputKind::Executable,
         &pe_x64_exe,
     )
-    .expect("compile WindowsX64 PE32+ .exe");
-    let f_pe_exe = run_file_cmd(&pe_x64_exe);
-    assert!(
-        f_pe_exe.contains("PE32+ executable") && !f_pe_exe.contains("(DLL)"),
-        "unexpected file(1) for PE32+ x64 EXE: {f_pe_exe}"
-    );
+    .expect_err("the PE entry stub does not call main");
+    assert!(error.contains("bin") && error.contains(NativeTarget::WindowsX64.name()));
+    assert!(!pe_x64_exe.exists());
 
     // 5. Windows ARM64 NEON PE32+ .dll
     let pe_arm_dll = tmp.join("demo_arm64.dll");

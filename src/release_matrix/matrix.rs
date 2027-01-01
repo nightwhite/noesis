@@ -182,7 +182,7 @@ impl MatrixReport {
     pub fn all_passed(&self) -> bool {
         self.targets.iter().all(|t| t.passed)
             && self.lto_results.iter().all(|l| l.passed)
-            && self.pgo_result.as_ref().map_or(true, |p| p.passed)
+            && self.pgo_result.as_ref().is_none_or(|p| p.passed)
     }
 
     /// Number of Tier-1 targets that passed binary & `no_std` verification.

@@ -731,9 +731,8 @@ fn cli_build_native_cache_isolates_targets_and_output_kinds() {
 
     let src_path = work_dir.join("kernel.noe");
     let src = r#"!N2
-fn add_seven %0:u64 -> u64
-  %1:u64 = add %0 7
-  ret %1
+fn main -> i64
+  ret 7
 end
 "#;
     fs::write(&src_path, src).unwrap();
@@ -741,14 +740,14 @@ end
     let out_x64 = work_dir.join("k_x64.so");
     let out_arm64 = work_dir.join("k_arm64.so");
     let out_win_dll = work_dir.join("k_win.dll");
-    let out_win_exe = work_dir.join("k_win.exe");
+    let out_arm_exe = work_dir.join("k_arm64");
 
     // Compile same source for 4 distinct (target, kind) pairs into the SAME --cache-dir.
-    for (target, out_file) in [
-        ("x86_64", &out_x64),
-        ("aarch64", &out_arm64),
-        ("x86_64-windows", &out_win_dll),
-        ("x86_64-windows", &out_win_exe),
+    for (target, kind, out_file) in [
+        ("x86_64", "cdylib", &out_x64),
+        ("aarch64", "cdylib", &out_arm64),
+        ("x86_64-windows", "cdylib", &out_win_dll),
+        ("aarch64", "bin", &out_arm_exe),
     ] {
         let cold = Command::new(bin)
             .env("PATH", "")
@@ -759,6 +758,8 @@ end
                 "native",
                 "--target",
                 target,
+                "--crate-type",
+                kind,
                 "--cache-dir",
                 cache_dir.to_str().unwrap(),
                 "-o",
@@ -791,8 +792,9 @@ end
 
     let dll_info = parse_pe_exports(&fs::read(&out_win_dll).unwrap()).unwrap();
     assert!(dll_info.is_dll);
-    let exe_info = parse_pe_exports(&fs::read(&out_win_exe).unwrap()).unwrap();
-    assert!(!exe_info.is_dll);
+    let exe = fs::read(&out_arm_exe).unwrap();
+    assert_eq!(inspect_object(&exe).unwrap().arch, TargetArch::Aarch64);
+    assert_eq!(u16::from_le_bytes([exe[16], exe[17]]), 2); // ET_EXEC
 
     // Warm rebuild for aarch64 hits artifact cache; --no-cache reports cache=off.
     let warm_arm = Command::new(bin)
