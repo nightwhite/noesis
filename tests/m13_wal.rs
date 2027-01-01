@@ -15,18 +15,48 @@ fn suite(name: &str) {
     let shim = dir.join("io_fault.so");
     let obj = dir.join("rt.o");
     let exe = dir.join("wal_abi");
-    checked(Command::new(&cc).args(flags).args(["-fPIC","-shared"]).arg(fixtures.join("io_fault.c")).arg("-o").arg(&shim));
-    checked(Command::new(&cc).args(flags).args(["-Dmalloc=m13_test_malloc","-c","src/rt_c/libnoesis_rt.c","-o"]).arg(&obj));
-    checked(Command::new(&cc).args(flags).arg(&obj).arg(fixtures.join("abi.c")).arg("-o").arg(&exe));
+    checked(
+        Command::new(&cc)
+            .args(flags)
+            .args(["-fPIC", "-shared"])
+            .arg(fixtures.join("io_fault.c"))
+            .arg("-o")
+            .arg(&shim),
+    );
+    checked(
+        Command::new(&cc)
+            .args(flags)
+            .args([
+                "-Dmalloc=m13_test_malloc",
+                "-c",
+                "src/rt_c/libnoesis_rt.c",
+                "-o",
+            ])
+            .arg(&obj),
+    );
+    checked(
+        Command::new(&cc)
+            .args(flags)
+            .arg(&obj)
+            .arg(fixtures.join("abi.c"))
+            .arg("-o")
+            .arg(&exe),
+    );
     checked(Command::new(exe).arg(name).arg(&dir).arg(shim));
     fs::remove_dir_all(dir).unwrap();
 }
 #[test]
-fn wal_abi_commit_results() { suite("commit-results"); }
+fn wal_abi_commit_results() {
+    suite("commit-results");
+}
 #[test]
-fn wal_recovery_prefix() { suite("recovery"); }
+fn wal_recovery_prefix() {
+    suite("recovery");
+}
 #[test]
-fn wal_allocation_before_commit_and_during_replay() { suite("allocation"); }
+fn wal_allocation_before_commit_and_during_replay() {
+    suite("allocation");
+}
 
 #[test]
 fn wal_read_allocation_results_are_ambiguous() {
