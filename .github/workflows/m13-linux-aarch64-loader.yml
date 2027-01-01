@@ -1,0 +1,243 @@
+name: Linux AArch64 native shared-library loader
+
+# Pin the QEMU/glibc ABI exercised by the RED and GREEN receipts. Update
+# versions/digests together when changing this reference environment.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/m13-linux-aarch64-loader.yml'
+      - 'src/native_multi/**'
+      - 'src/selfhost/**'
+      - 'src/main.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'tests/m13_native_artifacts.rs'
+      - 'tests/multi_arch_native.rs'
+      - 'tests/zero_llvm_native.rs'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/m13-linux-aarch64-loader.yml'
+      - 'src/native_multi/**'
+      - 'src/selfhost/**'
+      - 'src/main.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+
+permissions:
+  contents: read
+
+jobs:
+  guest-loader:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      RUSTUP_TOOLCHAIN: '1.101.0'
+      GUEST_GLIBC_VERSION: '2.39-0ubuntu8cross1'
+      GUEST_QEMU_VERSION: '1:8.2.2+ds-0ubuntu1.20'
+      GUEST_GCC_VERSION: '13.3.0-6ubuntu2~24.04.2cross1'
+      LEGACY_SHA: '931aa7d6d68a8d50908fd508e4d6d8265355787a'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify host, install authenticated cross sysroot and compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(uname -m)" = x86_64
+          grep -Fx 'VERSION_ID="24.04"' /etc/os-release
+          printf 'ImageVersion=%s SHA=%s\n' "${ImageVersion:-unreported}" "$EXPECTED_SHA"
+          uname -srm
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustc --version
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            "qemu-user=$GUEST_QEMU_VERSION" gcc-aarch64-linux-gnu=4:13.2.0-7ubuntu1 \
+            "gcc-13-aarch64-linux-gnu=$GUEST_GCC_VERSION" \
+            "libc6-arm64-cross=$GUEST_GLIBC_VERSION" "libc6-dev-arm64-cross=$GUEST_GLIBC_VERSION"
+          dpkg-query -W qemu-user gcc-aarch64-linux-gnu gcc-13-aarch64-linux-gnu libc6-arm64-cross libc6-dev-arm64-cross
+          aarch64-linux-gnu-gcc --version
+          qemu-aarch64 --version
+          if ! command -v strace >/dev/null; then sudo apt-get install --no-install-recommends -y strace; fi
+          strace --version
+          # Pin the exact guest loader and libc from the authenticated RED receipt.
+          printf '%s\n' \
+            '142f02374792bf5f62293efc3500d472dbbe280dc658cc60480eff73ad46f33c  /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1' \
+            '101106b8ae66601234e0b61f6ba21bcf0fed952ed8ceaa22fb2ada993c25ec3c  /usr/aarch64-linux-gnu/lib/libc.so.6' | sha256sum -c -
+          qemu-aarch64 -L /usr/aarch64-linux-gnu /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 --version
+      - name: Build the exact CLI
+        run: cargo build --locked --bin noesis
+      - name: Controlled guest dlopen, lookup, call, and layout regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          cli="$GITHUB_WORKSPACE/target/debug/noesis"
+          dir=$(mktemp -d "$RUNNER_TEMP/m13-arm-loader.XXXXXX")
+          cd "$dir"
+          guest=/usr/aarch64-linux-gnu
+          printf '!N3\nfn main() -> i64 {\n    ret 7\n}\n' > tiny.noe
+          sha256sum tiny.noe
+          cat > consumer.c <<'C'
+          #include <dlfcn.h>
+          #include <inttypes.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <unistd.h>
+
+          int main(int argc, char **argv) {
+              if (argc != 3) return 90;
+              setvbuf(stdout, NULL, _IONBF, 0);
+              printf("page_size=%ld OPEN %s\n", sysconf(_SC_PAGESIZE), argv[1]);
+              void *handle = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+              if (!handle) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 10; }
+              puts("OPEN_OK");
+              dlerror();
+              int64_t (*function)(void) = (int64_t (*)(void))dlsym(handle, argv[2]);
+              const char *error = dlerror();
+              if (error || !function) { fprintf(stderr, "dlsym: %s\n", error ? error : "null"); return 11; }
+              puts("LOOKUP_OK");
+              int64_t result = function();
+              printf("CALL_RESULT=%" PRId64 "\n", result);
+              if (result != INT64_C(7)) return 12;
+              if (dlclose(handle)) return 13;
+              return 0;
+          }
+          C
+          printf '#include <stdint.h>\nint64_t noesis_main(void) { return 7; }\n' > good.c
+          printf '#include <stdint.h>\nint64_t noesis_main(void) { return 8; }\n' > wrong.c
+          aarch64-linux-gnu-gcc -Wall -Wextra -Werror -O2 consumer.c -ldl -o consumer-arm
+          aarch64-linux-gnu-gcc -shared -fPIC -O2 good.c -o good-arm.so
+          aarch64-linux-gnu-gcc -shared -fPIC -O2 wrong.c -o wrong-arm.so
+          cc -Wall -Wextra -Werror -O2 consumer.c -ldl -o consumer-x64
+          readelf -h -l -d -S -r --dyn-syms good-arm.so
+          readelf -l consumer-arm
+          run_expect() {
+            local expected=$1 label=$2 status=0
+            shift 2
+            "$@" || status=$?
+            printf '%s: status=%s expected=%s\n' "$label" "$status" "$expected"
+            test "$status" -eq "$expected"
+          }
+          run_expect 0 good_arm qemu-aarch64 -L "$guest" ./consumer-arm "$dir/good-arm.so" noesis_main
+          run_expect 11 missing_export qemu-aarch64 -L "$guest" ./consumer-arm "$dir/good-arm.so" not_exported
+          run_expect 12 wrong_value qemu-aarch64 -L "$guest" ./consumer-arm "$dir/wrong-arm.so" noesis_main
+
+          mkdir cache
+          test -z "$(find cache -mindepth 1 -print -quit)"
+          native_build() {
+            env PATH='' "$cli" build tiny.noe --backend native "$@" --cache-dir "$dir/cache"
+          }
+          native_build --target aarch64 --crate-type bin --no-cache -o app-arm
+          run_expect 7 arm_executable qemu-aarch64 -L "$guest" ./app-arm
+          native_build --target x86_64 --crate-type bin --no-cache -o app-x64
+          run_expect 7 x64_executable ./app-x64
+          native_build --target x86_64 --crate-type cdylib --no-cache -o noesis-x64.so
+          run_expect 0 x64_dlopen ./consumer-x64 "$dir/noesis-x64.so" noesis_main
+
+          native_build --target aarch64 --crate-type cdylib -o cold-arm.so | tee cold.txt
+          grep -F 'cache=cold-populated' cold.txt
+          native_build --target aarch64 --crate-type cdylib -o warm-arm.so | tee warm.txt
+          grep -F 'cache=artifact-hit' warm.txt
+          # Trace the actual independent-native shared build, without relying on
+          # empty PATH or the CLI's summary to rule out compiler/linker fallback.
+          strace -f -qq -s 4096 -e trace=execve,execveat -e signal=none -o producer.trace \
+            "$cli" build tiny.noe --backend native --target aarch64 --crate-type cdylib \
+            --cache-dir "$dir/cache" --no-cache -o uncached-arm.so | tee uncached.txt
+          cat producer.trace
+          python3 - "$cli" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+          lines = Path("producer.trace").read_text().splitlines()
+          entry = r'\s*(?:\d+\s+)?execve\("' + re.escape(sys.argv[1]) + r'", \[.*\], .*\)\s+= 0'
+          assert len(lines) == 1 and re.fullmatch(entry, lines[0]), "expected exactly the initial Noesis exec"
+          PY
+          grep -F 'cache=off' uncached.txt
+          sha256sum cold-arm.so warm-arm.so uncached-arm.so
+          cmp cold-arm.so warm-arm.so
+          cmp cold-arm.so uncached-arm.so
+          readelf -h -l -d -S -r --dyn-syms cold-arm.so
+          failed=0
+          for artifact in cold-arm.so warm-arm.so uncached-arm.so; do
+            if ! run_expect 0 "$artifact" qemu-aarch64 -L "$guest" ./consumer-arm "$dir/$artifact" noesis_main; then
+              failed=1
+            fi
+          done
+          # Fail on the original artifact itself; never patch an artifact to pass.
+          # Producer invariant: PT_DYNAMIC must not advertise writable memory
+          # unless its entire virtual range is backed by a writable PT_LOAD.
+          layout_status=0
+          python3 - <<'PY' || layout_status=$?
+          import struct
+          from pathlib import Path
+          b = Path("cold-arm.so").read_bytes()
+          assert b[:6] == b"\x7fELF\x02\x01"
+          assert struct.unpack_from("<HH", b, 16) == (3, 183)
+          phoff = struct.unpack_from("<Q", b, 32)[0]
+          phentsize, phnum = struct.unpack_from("<HH", b, 54)
+          rows = [struct.unpack_from("<IIQQQQQQ", b, phoff + i * phentsize) for i in range(phnum)]
+          dynamic, = [row for row in rows if row[0] == 2]
+          start, end = dynamic[3], dynamic[3] + dynamic[6]
+          loads = [row for row in rows if row[0] == 1 and row[3] <= start and end <= row[3] + row[6]]
+          assert loads, "PT_DYNAMIC isn't covered by a PT_LOAD"
+          assert all(row[1] & 3 != 3 for row in rows if row[0] == 1), "writable executable PT_LOAD"
+          assert not dynamic[1] & 2 or any(load[1] & 2 for load in loads), "PT_DYNAMIC PF_W contradicts its loaded range"
+          shoff = struct.unpack_from("<Q", b, 40)[0]
+          shentsize, shnum = struct.unpack_from("<HH", b, 58)
+          sections = [struct.unpack_from("<IIQQQQIIQQ", b, shoff + i * shentsize) for i in range(shnum)]
+          section, = [row for row in sections if row[1] == 6]  # SHT_DYNAMIC
+          assert section[3] == dynamic[3] and section[5] == dynamic[5], "section/segment dynamic table mismatch"
+          assert bool(section[2] & 1) == bool(dynamic[1] & 2), "SHF_WRITE contradicts PT_DYNAMIC PF_W"
+          print("PT_DYNAMIC and SHT_DYNAMIC mapped permissions agree; no writable executable PT_LOAD")
+          PY
+          # Replay a real previous-version artifact cache, not a synthetic corrupt
+          # entry: same source, host, target, kind and valid digest/metadata.
+          git -C "$GITHUB_WORKSPACE" fetch --depth=1 origin "$LEGACY_SHA"
+          git -C "$GITHUB_WORKSPACE" worktree add --detach "$dir/legacy-source" "$LEGACY_SHA"
+          test "$(git -C "$dir/legacy-source" rev-parse HEAD)" = "$LEGACY_SHA"
+          (cd "$dir/legacy-source" && cargo build --locked --bin noesis --target-dir "$dir/legacy-target")
+          legacy="$dir/legacy-target/debug/noesis"
+          upgrade_cache="$dir/upgrade-cache"
+          mkdir "$upgrade_cache"
+          env PATH='' "$legacy" build tiny.noe --backend native --target aarch64 --crate-type cdylib \
+            --cache-dir "$upgrade_cache" -o legacy-cold.so | tee legacy-cold.txt
+          grep -F 'cache=cold-populated' legacy-cold.txt
+          env PATH='' "$legacy" build tiny.noe --backend native --target aarch64 --crate-type cdylib \
+            --cache-dir "$upgrade_cache" -o legacy-warm.so | tee legacy-warm.txt
+          grep -F 'cache=artifact-hit' legacy-warm.txt
+          cmp legacy-cold.so legacy-warm.so
+          sha256sum legacy-cold.so legacy-warm.so
+          run_expect 139 legacy_cached_loader qemu-aarch64 -L "$guest" ./consumer-arm "$dir/legacy-warm.so" noesis_main
+          find "$upgrade_cache" -type f -print0 | sort -z | xargs -0 sha256sum > old-cache.txt
+          test -s old-cache.txt
+          cat old-cache.txt
+          upgrade_failed=0
+          env PATH='' "$cli" build tiny.noe --backend native --target aarch64 --crate-type cdylib \
+            --cache-dir "$upgrade_cache" -o upgraded.so | tee upgrade.txt
+          grep -F 'cache=cold-populated' upgrade.txt || upgrade_failed=1
+          sha256sum -c old-cache.txt
+          if cmp --silent legacy-warm.so upgraded.so; then
+            echo 'Upgrade returned the exact legacy artifact'
+            upgrade_failed=1
+          fi
+          run_expect 0 upgraded_loader qemu-aarch64 -L "$guest" ./consumer-arm "$dir/upgraded.so" noesis_main || upgrade_failed=1
+          env PATH='' "$cli" build tiny.noe --backend native --target aarch64 --crate-type cdylib \
+            --cache-dir "$upgrade_cache" -o upgraded-warm.so | tee upgrade-warm.txt
+          grep -F 'cache=artifact-hit' upgrade-warm.txt
+          cmp upgraded.so upgraded-warm.so
+          cmp cold-arm.so upgraded.so
+          sha256sum upgraded.so upgraded-warm.so
+          run_expect 0 upgraded_warm_loader qemu-aarch64 -L "$guest" ./consumer-arm "$dir/upgraded-warm.so" noesis_main || upgrade_failed=1
+          printf 'functional status=%s; layout status=%s; legacy upgrade status=%s\n' "$failed" "$layout_status" "$upgrade_failed"
+          test "$failed" = 0
+          test "$layout_status" = 0
+          test "$upgrade_failed" = 0
+      - name: Locked artifact contracts and direct portable ELF emitter tests
+        run: |
+          cargo test --locked --lib shared_elf_dynamic_metadata_matches_load_for_both_arches -- --nocapture
+          cargo test --locked --test m13_native_artifacts --test multi_arch_native --test zero_llvm_native

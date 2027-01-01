@@ -160,10 +160,11 @@ pub fn emit_elf64_shared_lib(
     put_u64(&mut buf, phoff + 40, load_end as u64);
     put_u64(&mut buf, phoff + 48, 0x1000);
 
-    // Program Header 1: PT_DYNAMIC (PF_R | PF_W = 6)
+    // Keep PT_DYNAMIC read-only, matching the RX PT_LOAD. glibc uses PF_W
+    // to decide whether it may relocate dynamic-table pointers in place.
     let ph1 = phoff + 56;
     put_u32(&mut buf, ph1, 2); // PT_DYNAMIC
-    put_u32(&mut buf, ph1 + 4, 6); // PF_R | PF_W
+    put_u32(&mut buf, ph1 + 4, 4); // PF_R
     put_u64(&mut buf, ph1 + 8, dynamic_off as u64);
     put_u64(&mut buf, ph1 + 16, dynamic_off as u64);
     put_u64(&mut buf, ph1 + 24, dynamic_off as u64);
@@ -286,13 +287,13 @@ pub fn emit_elf64_shared_lib(
         16,
         0,
     );
-    // 6: .dynamic  (SHT_DYNAMIC=6, SHF_WRITE|SHF_ALLOC=3, link=3, entsize=16)
+    // 6: .dynamic  (SHT_DYNAMIC=6, SHF_ALLOC=2, link=3, entsize=16)
     write_shdr(
         &mut buf,
         shoff + 6 * 64,
         sh_dynamic,
         6,
-        3,
+        2,
         dynamic_off,
         dynamic_off,
         dynamic_size,
@@ -654,6 +655,60 @@ fn put_u64(buf: &mut [u8], off: usize, v: u64) {
 mod tests {
     use super::*;
     use crate::release_matrix::inspect::{inspect_object, BinaryFormat, TargetArch};
+
+    // Validate both users of the portable ELF shared-object emitter directly.
+    // The Linux x86_64 host CLI uses a separate self-hosted emitter.
+    #[test]
+    fn shared_elf_dynamic_metadata_matches_load_for_both_arches() {
+        let arm_code = [0xe0, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6];
+        let x64_code = [0xb8, 0x07, 0x00, 0x00, 0x00, 0xc3];
+        for (machine, code) in [
+            (EM_AARCH64, arm_code.as_slice()),
+            (EM_X86_64, x64_code.as_slice()),
+        ] {
+            let sym = CompiledSymbol {
+                name: "main".to_string(),
+                offset: 0,
+                size: code.len(),
+            };
+            let emitted = emit_elf64_shared_lib(machine, code, &[], &[sym], "noesis");
+            let b = &emitted.bytes;
+            let u16_at = |i: usize| u16::from_le_bytes(b[i..i + 2].try_into().unwrap());
+            let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+            let u64_at = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+            assert_eq!(u16_at(16), 3);
+            assert_eq!(u16_at(18), machine);
+            let phoff = u64_at(32) as usize;
+            let phentsize = usize::from(u16_at(54));
+            let phnum = usize::from(u16_at(56));
+            let phdrs = (0..phnum).map(|i| phoff + i * phentsize);
+            let load = phdrs.clone().find(|&i| u32_at(i) == 1).unwrap();
+            let dynamic = phdrs.clone().find(|&i| u32_at(i) == 2).unwrap();
+            for i in phdrs.filter(|&i| u32_at(i) == 1) {
+                assert_ne!(u32_at(i + 4) & 3, 3, "writable executable mapping");
+            }
+            assert_eq!(u32_at(load + 4), 5);
+            assert_eq!(u32_at(dynamic + 4), 4, "PT_DYNAMIC must be read-only");
+            let start = u64_at(dynamic + 16);
+            let size = u64_at(dynamic + 32);
+            assert!(start >= u64_at(load + 16));
+            assert!(start + size <= u64_at(load + 16) + u64_at(load + 40));
+            let shoff = u64_at(40) as usize;
+            let shentsize = usize::from(u16_at(58));
+            let shnum = usize::from(u16_at(60));
+            let dynsh = (0..shnum)
+                .map(|i| shoff + i * shentsize)
+                .find(|&i| u32_at(i + 4) == 6)
+                .unwrap();
+            assert_eq!(u64_at(dynsh + 8), 2, "SHT_DYNAMIC flags");
+            assert_eq!(u64_at(dynsh + 16), start);
+            assert_eq!(u64_at(dynsh + 32), size);
+            assert_eq!(
+                emitted.exported_symbols,
+                vec![("noesis_main".to_string(), 0)]
+            );
+        }
+    }
 
     #[test]
     fn emit_elf64_executable_with_rodata_and_error_paths() {

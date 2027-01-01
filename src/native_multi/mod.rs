@@ -414,8 +414,18 @@ pub fn compile_zero_llvm_target_with_cache(
             .unwrap_or_else(default_cache_dir);
         let art_dir = resolved_root.join("native_artifacts");
         let canon_src = normalize_source_for_early_cutoff(&n2_src);
-        let art_key =
-            native_artifact_cache_key("native-multi-v1", target, kind, embed_name, &canon_src);
+        // The portable ELF shared emitter now advertises its dynamic table as
+        // read-only. Old digest-valid objects from that emitter must not be
+        // replayed. Other targets/kinds and the early Linux x64 self-host path
+        // retain their independent cache recipes.
+        let compiler_key = if kind == NativeOutputKind::SharedLib
+            && matches!(target, NativeTarget::LinuxAarch64 | NativeTarget::LinuxX64)
+        {
+            "native-multi-elf64-shared-v2"
+        } else {
+            "native-multi-v1"
+        };
+        let art_key = native_artifact_cache_key(compiler_key, target, kind, embed_name, &canon_src);
         if let Some((cached_bytes, meta)) = read_cached_multi_verified(&art_dir, &art_key, target) {
             write_output_bytes(out_path, &cached_bytes, target, kind)?;
             return Ok(NativeBuildReport {
