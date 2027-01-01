@@ -40,6 +40,49 @@ jobs:
             -o "$guest/libc6.deb"
           echo "7da449937f888e93ff88cdd94a0025b6093a635fe0ff3627a16cf76c1e907754  $guest/libc6.deb" | sha256sum --check
           dpkg-deb --extract "$guest/libc6.deb" "$guest"
+          # C compiler flags alone do not change the host CRT's GNU ISA note.
+          # Extract matching normal-amd64 startup objects from libc6-dev too.
+          index_sha=ed1bd94c89b0fd9f1e978606d92fefd682cba79382663e619eeb32c7ad5c2411
+          index_path=dists/resolute-updates/main/binary-amd64
+          snapshot=https://snapshot.ubuntu.com/ubuntu/20270101T160000Z
+          archive=https://archive.ubuntu.com/ubuntu
+          verified=0
+          # Every permitted mirror must deliver the SAME signed-index digest.
+          for url in \
+            "$snapshot/$index_path/by-hash/SHA256/$index_sha" \
+            "$snapshot/$index_path/Packages.xz" \
+            "$archive/$index_path/by-hash/SHA256/$index_sha"; do
+            if curl --fail --silent --show-error --location --retry 2 --max-time 60 "$url" -o "$guest/Packages.xz" \
+              && echo "$index_sha  $guest/Packages.xz" | sha256sum --check; then
+              verified=1
+              break
+            fi
+          done
+          test "$verified" = 1
+          manifest=$(python3 - "$guest/Packages.xz" <<'PY'
+          import lzma
+          import re
+          import sys
+          with lzma.open(sys.argv[1], "rt") as index:
+              matches = []
+              for stanza in index.read().split("\n\n"):
+                  fields = dict(line.split(": ", 1) for line in stanza.splitlines()
+                                if ": " in line and not line.startswith((" ", "\t")))
+                  if fields.get("Package") == "libc6-dev" and fields.get("Version") == "2.43-2ubuntu2.9":
+                      matches.append(fields)
+          assert len(matches) == 1, "matching baseline CRT package not found in signed index"
+          fields = matches[0]
+          assert fields["Filename"] == "pool/main/g/glibc/libc6-dev_2.43-2ubuntu2.9_amd64.deb"
+          assert re.fullmatch(r"[0-9a-f]{64}", fields["SHA256"])
+          print(fields["SHA256"], fields["Filename"])
+          PY
+          )
+          read -r dev_sha dev_path <<< "$manifest"
+          curl --fail --silent --show-error --location --retry 3 --max-time 90 \
+            "https://snapshot.ubuntu.com/ubuntu/20270101T033709Z/$dev_path" -o "$guest/libc6-dev.deb"
+          echo "$dev_sha  $guest/libc6-dev.deb" | sha256sum --check
+          dpkg-deb --extract "$guest/libc6-dev.deb" "$guest"
+          readelf -n "$guest/usr/lib/x86_64-linux-gnu/Scrt1.o"
           qemu-x86_64 --version
           "$guest/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" --version
           readelf -n "$guest/usr/lib/x86_64-linux-gnu/libc.so.6"
