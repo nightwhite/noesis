@@ -104,7 +104,8 @@ fn m12_5_pure_noe_standalone_backend_service_persistence_benchmark_and_ts_contra
     let db_path = work.join("orders.nkv");
     let ts_out = work.join("ts_contract");
 
-    // 1. Compile 100% pure-`.noe` server into a standalone native executable via `noesis build`!
+    // 1. Compile a fresh standalone native executable from the candidate compiler.
+    // Runtime regressions must not reuse linked artifacts from another compiler build.
     let t_build = Instant::now();
     let build = Command::new(bin)
         .args([
@@ -114,6 +115,7 @@ fn m12_5_pure_noe_standalone_backend_service_persistence_benchmark_and_ts_contra
             "llvm",
             "--crate-type",
             "bin",
+            "--no-cache",
             "-o",
             exe.to_str().unwrap(),
         ])
@@ -297,6 +299,8 @@ impl WalServer {
 
 #[cfg(target_os = "linux")]
 fn build_wal_http_fixture(exe: &Path, shim: &Path) {
+    // The persistent executable cache can outlive the embedded C runtime.
+    // Exercise this compiler's linked runtime, not a previously cached executable.
     let build = Command::new(env!("CARGO_BIN_EXE_noesis"))
         .args([
             "build",
@@ -305,6 +309,7 @@ fn build_wal_http_fixture(exe: &Path, shim: &Path) {
             "llvm",
             "--crate-type",
             "bin",
+            "--no-cache",
             "-o",
         ])
         .arg(exe)
