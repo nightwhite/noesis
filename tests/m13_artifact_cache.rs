@@ -701,3 +701,194 @@ fn equivalent_platform_library_directory_alias_is_not_a_custom_search_path() {
     );
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("library search directory"));
 }
+
+#[test]
+fn transitive_runtime_header_change_revalidates_executable() {
+    let tmp = Temp::new("nested_header");
+    let dir = &tmp.0;
+    let clang = path_tool(&noesis::nir::llvm::detect_llvm_clang().unwrap());
+    let forced = "#include \"nested/child.h\"\n";
+    let a = "long long noesis_m13_runtime_marker(void) { return 17; }\n";
+    let b = "long long noesis_m13_runtime_marker(void) { return 29; }\n";
+    fs::create_dir(dir.join("nested")).unwrap();
+    fs::write(dir.join("forced.h"), forced).unwrap();
+    let child = dir.join("nested/child.h");
+    fs::write(&child, a).unwrap();
+    let driver = dir.join("clang-18");
+    let body = r#"#!/bin/sh
+case " $* " in
+  *' -x c '*) exec "$TEST_CLANG" "$@" -include forced.h;;
+  *) exec "$TEST_CLANG" "$@";;
+esac
+"#;
+    wrapper(&driver, body);
+    let source = include_str!("fixtures/m13_artifact_cache/probe.noe");
+    fs::write(dir.join("probe.noe"), source).unwrap();
+    let mut paths = vec![dir.clone()];
+    paths.extend(env::split_paths(&env::var_os("PATH").unwrap()));
+    let path = env::join_paths(paths).unwrap();
+    let run = |off: bool| {
+        let dest = dir.join("out");
+        if dest.exists() {
+            fs::remove_file(&dest).unwrap();
+        }
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_noesis"));
+        cmd.current_dir(dir)
+            .env("PATH", &path)
+            .env("TMPDIR", dir)
+            .env("TEST_CLANG", &clang)
+            .args([
+                "build",
+                "probe.noe",
+                "--backend",
+                "llvm",
+                "--crate-type",
+                "bin",
+                "--cache-dir",
+                "cache",
+                "-o",
+                "out",
+            ]);
+        if off {
+            cmd.arg("--no-cache");
+        }
+        let build = cmd.output().unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let status = String::from_utf8(build.stdout)
+            .unwrap()
+            .split("cache=")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap()
+            .to_owned();
+        let output = Command::new(&dest).output().unwrap();
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+        (status, output.status.code().unwrap())
+    };
+    let before = [run(false), run(false)];
+    eprintln!("nested header before: {before:?}");
+    assert_eq!(before, [("miss".into(), 17), ("hit".into(), 17)]);
+    // Only the already-existing nested child changes. Keep its size/mtime,
+    // the forced parent, C driver and Noesis input identical.
+    let mtime = fs::metadata(&child).unwrap().modified().unwrap();
+    assert_eq!(a.len(), b.len());
+    fs::write(&child, b).unwrap();
+    let child_file = fs::File::open(&child).unwrap();
+    child_file.set_modified(mtime).unwrap();
+    assert_eq!(fs::metadata(&child).unwrap().modified().unwrap(), mtime);
+    assert_eq!(fs::read_to_string(dir.join("forced.h")).unwrap(), forced);
+    assert_eq!(fs::read_to_string(&driver).unwrap(), body);
+    assert_eq!(fs::read_to_string(dir.join("probe.noe")).unwrap(), source);
+    let after = [run(false), run(false), run(true)];
+    eprintln!("nested header after: {after:?}");
+    assert_eq!(
+        after,
+        [("miss".into(), 29), ("hit".into(), 29), ("off".into(), 29)]
+    );
+}
+
+#[test]
+fn memory_only_query_revalidates_changed_driver_in_live_db() {
+    use noesis::incremental::{CompiledModuleArtifact, QueryDb};
+
+    const CHILD_ENV: &str = "NOESIS_TEST_M13_LIVE_QUERY_CHILD";
+    const DRIVER_A: &str = r#"#!/bin/sh
+case " $* " in
+  *' -x c '*) exec "$TEST_CLANG" "$@" -include marker.h -DM13_MARK=17;;
+  *) exec "$TEST_CLANG" "$@";;
+esac
+"#;
+    let driver_b = DRIVER_A.replace("-DM13_MARK=17", "-DM13_MARK=29");
+    if let Some(dir) = env::var_os(CHILD_ENV) {
+        let dir = PathBuf::from(dir);
+        let driver = dir.join("clang-18");
+        assert_eq!(fs::read_to_string(&driver).unwrap(), DRIVER_A);
+        let mut db = QueryDb::new().with_build_options(LlvmBuildOptions::for_target(
+            TargetTriple::X86_64Linux,
+            CrateType::Bin,
+        ));
+        assert!(db.disk_cache().is_none());
+        let source = include_str!("fixtures/m13_artifact_cache/probe.noe");
+        db.set_module_source("probe", source);
+        let revision = db.current_revision();
+        let execute = |name: &str, artifact: &CompiledModuleArtifact, expected: i32| {
+            assert!(!artifact.from_disk_cache);
+            let path = dir.join(name);
+            fs::write(&path, &artifact.object_bytes).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            let output = Command::new(&path).output().unwrap();
+            assert!(output.stdout.is_empty() && output.stderr.is_empty());
+            assert_eq!(output.status.code(), Some(expected), "{name}");
+        };
+        let a1 = db.compile_obj("probe").unwrap();
+        execute("a1", &a1, 17);
+        let a2 = db.compile_obj("probe").unwrap();
+        execute("a2", &a2, 17);
+        assert_eq!(a1.cache_key, a2.cache_key);
+        assert_eq!(db.llvm_compile_count(), 1);
+        assert_eq!(db.current_revision(), revision);
+        // Mutate the same driver path between identical live-DB queries.
+        // Neither the source/options nor the database revision is changed.
+        let mtime = fs::metadata(&driver).unwrap().modified().unwrap();
+        assert_eq!(driver_b.len(), DRIVER_A.len());
+        wrapper(&driver, &driver_b);
+        let driver_file = fs::File::open(&driver).unwrap();
+        driver_file.set_modified(mtime).unwrap();
+        assert_eq!(fs::metadata(&driver).unwrap().modified().unwrap(), mtime);
+        let b1 = db.compile_obj("probe").unwrap();
+        execute("b1", &b1, 29);
+        let b2 = db.compile_obj("probe").unwrap();
+        execute("b2", &b2, 29);
+        assert_eq!(a1.semantic_hash, b1.semantic_hash);
+        assert_eq!(a1.llvm_ir, b1.llvm_ir);
+        assert_ne!(a1.cache_key, b1.cache_key);
+        assert_eq!(b1.cache_key, b2.cache_key);
+        assert_eq!(db.llvm_compile_count(), 2);
+        assert_eq!(db.current_revision(), revision);
+        fs::write(dir.join("verified.txt"), "17/17/29/29\n").unwrap();
+        return;
+    }
+    // Private child test process with its own PATH, cwd and TMPDIR avoids any
+    // process-global environment mutation in the parallel integration suite.
+    let tmp = Temp::new("live_query");
+    let dir = &tmp.0;
+    let clang = path_tool(&noesis::nir::llvm::detect_llvm_clang().unwrap());
+    fs::write(
+        dir.join("marker.h"),
+        "long long noesis_m13_runtime_marker(void) { return M13_MARK; }\n",
+    )
+    .unwrap();
+    wrapper(&dir.join("clang-18"), DRIVER_A);
+    let mut paths = vec![dir.clone()];
+    paths.extend(env::split_paths(&env::var_os("PATH").unwrap()));
+    let result = Command::new(env::current_exe().unwrap())
+        .current_dir(dir)
+        .env("PATH", env::join_paths(paths).unwrap())
+        .env("TMPDIR", dir)
+        .env("TEST_CLANG", &clang)
+        .env(CHILD_ENV, dir)
+        .args([
+            "--exact",
+            "memory_only_query_revalidates_changed_driver_in_live_db",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    // A mistyped child test selector (zero tests run) cannot pass.
+    let verified = fs::read_to_string(dir.join("verified.txt")).unwrap();
+    assert_eq!(verified, "17/17/29/29\n");
+    eprintln!("live memory-only QueryDb A/A/B/B: {}", verified.trim());
+}
