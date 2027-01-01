@@ -1,12 +1,14 @@
 name: M13 digest read TDD (RED baseline)
 on:
-  push:
-    branches: [dot/m13-131-digest]
+  pull_request:
+    types: [opened]
+    branches: [dot/m13-120]
     paths: ['.github/workflows/m13-digest-red.yml']
 permissions:
   contents: read
 jobs:
   duplicate-content-red:
+    if: github.head_ref == 'dot/m13-131-digest' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
