@@ -188,7 +188,7 @@ In keeping with open systems engineering standards, we explicitly document the t
 
 ## 6. Reproducibility Guide
 
-Clone the repository and reproduce every single measurement, safety certificate, and test gate on your own hardware (requires Rust 1.75+, `clang-18` or `clang`, `python3` for Python dogfooding, and `sh` + `node` for launch-kit tests):
+Clone the repository and reproduce every single measurement, safety certificate, and test gate on your own hardware (requires the [Rust source-build toolchain](BUILDING.md), `clang-18` or `clang`, `python3` for Python dogfooding, and `sh` + `node` for launch-kit tests):
 
 ```bash
 git clone https://github.com/nightwhite/noesis.git
