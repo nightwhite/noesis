@@ -31,6 +31,13 @@ import time
 REG_FILE = Path(__file__).with_name("cache_latency_v1.json")
 REG = json.loads(REG_FILE.read_bytes())
 SIDES = {"C": "candidate", "R": "reference"}
+IR_DRIVER_ARGS = ["-x","ir","-","--target=x86_64-pc-linux-gnu","-O3","-fno-unwind-tables",
+                  "-fno-asynchronous-unwind-tables","-march=native","-mprefer-vector-width=512"]
+# Identical at both pinned revisions. These are source facts, not measured data.
+CARGO_HASHES = {
+    "cargo_toml_sha256":"50b041a2f2805d206dc5879ee5392ea7415a0be3c43740a38de3a4a1d919fbc0",
+    "cargo_lock_sha256":"a2e18f4f5a12f42eb34c7b21dcd1dc2790bd52b19e81f39e170561a0a4a85d96",
+}
 
 
 def digest(data):
@@ -117,13 +124,16 @@ def elf_x86_exec(path):
 
 
 def attempt(cli, root, case, value, expected_status, timeout):
-    src = source(case, value)
-    (root/"main.noe").write_bytes(src)
+    srcpath = root/"main.noe"
+    src = srcpath.read_bytes()
+    mtime = srcpath.stat().st_mtime_ns
+    if src != source(case,value):
+        return dict(ok=False,reason="wrong_source")
     out = root/"out"
     out.unlink(missing_ok=True)
     env = dict(PATH=REG["runtime_path"], TMPDIR=str(root/"tmp"), HOME=str(root/"home"), LC_ALL="C")
     args = REG["build_argv"] + (["--no-cache"] if expected_status == "off" else [])
-    row = dict(ok=False, source_sha256=digest(src), expected_exit=value,
+    row = dict(ok=False, source_sha256=digest(src), source_mtime_ns=mtime, expected_exit=value,
                expected_cache=expected_status, cache_before=cache_state(root))
     state, rc, stdout, stderr, start, built = command([cli, *args], root, env, timeout)
     row.update(build=streams(rc, stdout, stderr), build_wall_ns=built-start)
@@ -147,6 +157,12 @@ def attempt(cli, root, case, value, expected_status, timeout):
         elif status != expected_status:
             row["reason"] = "cache_status"
     row["cache_after"] = cache_state(root)
+    if srcpath.is_file():
+        row["source_after_sha256"] = file_hash(srcpath)
+        row["source_after_mtime_ns"] = srcpath.stat().st_mtime_ns
+    if "reason" not in row and (row.get("source_after_sha256") != row["source_sha256"]
+                                or row.get("source_after_mtime_ns") != mtime):
+        row["reason"] = "source_changed_during_build"
     if "reason" not in row:
         after = row["cache_after"]
         if bool(after["runtime_objects"]) != (case == "runtime") or not after["final_entries"]:
@@ -162,15 +178,22 @@ def member(cli, case, scenario, scratch, timeout=REG["timeout_s"]):
         root = Path(d).resolve()
         for name in ("tmp", "home", "cache"):
             (root/name).mkdir()
+        srcpath = root/"main.noe"
+        srcpath.write_bytes(source(case,17))
         prime = None
         if scenario != "cold":
             prime = attempt(cli, root, case, 17, "miss", timeout)
             if not prime["ok"]:
                 return dict(ok=False, reason="prime_" + prime["reason"], prime=prime)
+        if scenario == "edit":
+            srcpath.write_bytes(source(case,29))
         row = attempt(cli, root, case, 29 if scenario == "edit" else 17,
                       REG["scenarios"][scenario], timeout)
         if prime is not None:
             row["prime"] = prime
+            if row["ok"] and scenario in ("noop","off") and (
+                    row["source_mtime_ns"] != prime["source_after_mtime_ns"]):
+                row.update(ok=False,reason="source_rewritten")
         return row
 
 
@@ -243,7 +266,9 @@ def oracle(row, case, scenario):
             and build.get("exit") == 0 and program.get("exit") == expect
             and program.get("stdout_bytes") == program.get("stderr_bytes") == 0
             and program.get("stdout_sha256") == program.get("stderr_sha256") == digest(b"")
-            and row.get("source_sha256") == digest(source(case, expect))
+            and row.get("source_sha256") == row.get("source_after_sha256") == digest(source(case, expect))
+            and type(row.get("source_mtime_ns")) is int and row["source_mtime_ns"] >= 0
+            and row["source_mtime_ns"] == row.get("source_after_mtime_ns")
             and re.fullmatch("[0-9a-f]{64}", row.get("artifact_sha256",""))
             and row.get("cache_status") == row.get("expected_cache") == status
             and row.get("expected_exit") == expect
@@ -252,7 +277,11 @@ def oracle(row, case, scenario):
             and after.get("final_entries") == (2 if scenario=="edit" else 1)
             and after.get("runtime_objects") == int(case=="runtime")):
         return False
-    return oracle(row.get("prime",{}),case,"cold") if primed else "prime" not in row
+    if not primed:
+        return "prime" not in row
+    prime = row.get("prime",{})
+    return (oracle(prime,case,"cold") and
+            (scenario=="edit" or row["source_mtime_ns"]==prime["source_after_mtime_ns"]))
 
 
 def capture(argv, **kwargs):
@@ -273,7 +302,8 @@ def tool(path, env):
 def host_info():
     env = {"PATH":REG["runtime_path"], "LC_ALL":"C"}
     info = dict(os=platform.system(), arch=platform.machine(), kernel=platform.release(),
-                python=platform.python_version(), affinity=sorted(os.sched_getaffinity(0)))
+                python=platform.python_version(), affinity=sorted(os.sched_getaffinity(0)),
+                ci=bool(os.environ.get("CI")))
     if info["os"] != "Linux" or info["arch"] != "x86_64" or len(info["affinity"]) != 1:
         raise ValueError("ineligible_platform_or_affinity")
     cpu = Path("/proc/cpuinfo").read_text().split("\n\n")
@@ -298,8 +328,7 @@ def host_info():
         raise ValueError("missing_clang")
     # Same host-target options as the registered Noesis drivers. Use clang's
     # expanded jobs to identify the selected linker, not whichever 'ld' is first.
-    args = ["-x","ir","-","--target=x86_64-pc-linux-gnu","-O3","-fno-unwind-tables",
-            "-fno-asynchronous-unwind-tables","-march=native","-mprefer-vector-width=512"]
+    args = IR_DRIVER_ARGS
     trace = subprocess.run([driver,*args,"-###","-o","out"],stdin=subprocess.DEVNULL,
                            capture_output=True,env=env,timeout=30,check=True).stderr.decode()
     jobs = [shlex.split(line) for line in trace.splitlines() if line.lstrip().startswith('"')]
@@ -353,12 +382,15 @@ def build_release(tree, revision, work, paths, _unused=None):
                          cargo_toml_sha256=file_hash(root/"Cargo.toml"))
 
 
+def fixture_fingerprints():
+    return {c:{str(n):digest(source(c,n)) for n in (17,29)} for c in REG["fixtures"]}
+
+
 def freeze(mode, host_class, host, builds, problems):
     return dict(registration=REG, registration_sha256=file_hash(REG_FILE),
                 runner_sha256=file_hash(Path(__file__)), mode=mode, host_class=host_class,
                 host=host, builds=builds, preparation_failures=problems,
-                fixture_sha256={c:{str(n):digest(source(c,n)) for n in (17,29)}
-                                for c in REG["fixtures"]})
+                fixture_sha256=fixture_fingerprints())
 
 
 def preflight(bins, scratch):
@@ -396,6 +428,55 @@ def collect(manifest, bins, scratch, out):
                 log.write(json.dumps(row, sort_keys=True)+"\n")
 
 
+def is_hash(value):
+    return isinstance(value,str) and re.fullmatch(r"[0-9a-f]{64}",value) is not None
+
+
+def nonempty(value):
+    return isinstance(value,str) and bool(value.strip())
+
+
+def tool_facts_ok(facts):
+    return (isinstance(facts,dict) and nonempty(facts.get("name"))
+            and isinstance(facts.get("version"),str)
+            and re.fullmatch(r"\d+\.\d+(?:\.\d+)*",facts["version"]) is not None
+            and is_hash(facts.get("sha256")) and is_hash(facts.get("version_banner_sha256")))
+
+
+def host_metadata_ok(host, classification):
+    if not isinstance(host,dict) or classification not in ("shared","dedicated"):
+        return False
+    affinity,isa,libc,limit = (host.get(k) for k in ("affinity","isa","libc","as_limit"))
+    if not (host.get("os")=="Linux" and host.get("arch")=="x86_64"
+            and all(nonempty(host.get(k)) for k in ("kernel","python","cpu","effective_cpu"))
+            and isinstance(affinity,list) and len(affinity)==1
+            and type(affinity[0]) is int and affinity[0]>=0
+            and isinstance(isa,list) and "lm" in isa and all(nonempty(flag) for flag in isa)
+            and "microcode" in host and (host["microcode"] is None or nonempty(host["microcode"]))
+            and isinstance(libc,list) and len(libc)==2 and all(nonempty(v) for v in libc)
+            and isinstance(limit,list) and len(limit)==2
+            and all(type(v) is int and v>=-1 for v in limit)
+            and (limit[1]==-1 or (0<=limit[0]<=limit[1] and
+                                  limit[1]>=REG["per_process_address_limit_bytes"]))
+            and type(host.get("ci")) is bool and host.get("ir_driver_args")==IR_DRIVER_ARGS
+            and all(tool_facts_ok(host.get(k)) for k in ("clang","linker","codegen"))):
+        return False
+    if classification=="dedicated" and (host["ci"] or "hypervisor" in isa):
+        return False
+    release = host.get("release_tools")
+    return (isinstance(release,dict) and set(release)=={"cargo","rustc","cc"}
+            and all(tool_facts_ok(t) for t in release.values()))
+
+
+def build_metadata_ok(builds):
+    return (isinstance(builds,dict) and set(builds)==set(REG["refs"]) and all(
+        isinstance(builds[r],dict) and builds[r].get("revision")==revision
+        and is_hash(builds[r].get("binary_sha256"))
+        and all(builds[r].get(k)==h for k,h in CARGO_HASHES.items())
+        for r,revision in REG["refs"].items())
+        and builds["candidate"]==builds["correct"])
+
+
 def replay(out):
     m = json.loads((out/"manifest.json").read_bytes())
     mh = file_hash(out/"manifest.json")
@@ -404,6 +485,12 @@ def replay(out):
     reasons = list(m["preparation_failures"])
     if not checks_ok(checks):
         reasons.append("preflight")
+    if not host_metadata_ok(m.get("host"),m.get("host_class")):
+        reasons.append("invalid_host_metadata")
+    if not build_metadata_ok(m.get("builds")):
+        reasons.append("invalid_build_metadata")
+    if m.get("fixture_sha256") != fixture_fingerprints():
+        reasons.append("invalid_fixture_metadata")
     if (m["registration"] != REG or m["registration_sha256"] != file_hash(REG_FILE)
             or m["runner_sha256"] != file_hash(Path(__file__))):
         reasons.append("protocol_drift")
@@ -471,13 +558,15 @@ def main():
         try:
             os.sched_setaffinity(0,{min(os.sched_getaffinity(0))})
             host = host_info()
-            if args.host_class=="dedicated" and (os.environ.get("CI") or "hypervisor" in host["isa"]):
+            if args.host_class=="dedicated" and (host["ci"] or "hypervisor" in host["isa"]):
                 raise ValueError("shared_host_cannot_attest_dedicated")
             paths,host["release_tools"] = rust_tools()
             for ref in ("historical","correct"):
                 bins[ref],builds[ref] = build_release(getattr(args,ref+"_tree"),REG["refs"][ref],
                                                       work,paths)
             bins["candidate"],builds["candidate"] = bins["correct"],builds["correct"]
+            if not host_metadata_ok(host,args.host_class) or not build_metadata_ok(builds):
+                raise ValueError("invalid_provenance_metadata")
         except (OSError,ValueError,subprocess.SubprocessError,AttributeError) as exc:
             # Never publish raw paths, commands or environment from an exception.
             errors.append(str(exc) if type(exc) is ValueError and re.fullmatch("[a-z_]+",str(exc))

@@ -32,6 +32,14 @@ from pathlib import Path
 fault = %r
 p = Path('main.noe').read_text()
 n = 29 if 'const 29' in p else 17
+if fault == 'mtime':
+    stamp = Path('original-mtime')
+    mtime = str(Path('main.noe').stat().st_mtime_ns)
+    if stamp.exists():
+        if stamp.read_text() != mtime:
+            sys.exit(7)
+    else:
+        stamp.write_text(mtime)
 if fault == 'timeout':
     time.sleep(5)
 if fault == 'reject':
@@ -157,6 +165,81 @@ print('compiled ' + 'backend=llvm, cache=' + status + ', 0 bounds checks statica
         with self.assertRaisesRegex(ValueError, 'source_revision'):
             self.m.build_release(Path.cwd(), '1'*40, self.root, {}, None)
 
+
+    def test_noop_and_off_never_rewrite_source_between_cli_processes(self):
+        self.driver('mtime')
+        for case in CASES:
+            for scenario in ('noop','off'):
+                with self.subTest(case=case, scenario=scenario):
+                    row = self.member(case, scenario)
+                    self.assertTrue(row['ok'],row)
+                    self.assertEqual(row['prime']['source_mtime_ns'],row['source_mtime_ns'])
+
+    def test_full_sealed_replay_checks_host_and_build_identity(self):
+        import copy
+        out = self.root / "evidence"
+        out.mkdir()
+        sha = "1"*64
+        def tool(name, version):
+            return dict(name=name,version=version,sha256=sha,version_banner_sha256=sha)
+        host = dict(os="Linux",arch="x86_64",kernel="6.8.0",python="3.12.1",affinity=[2],
+                    cpu="Example CPU model",isa=["lm","sse2"],microcode="0x1",libc=["glibc","2.39"],
+                    as_limit=[-1,-1],ci=False,clang=tool("clang-18","18.1.8"),
+                    linker=tool("ld","2.42"),codegen=tool("clang","18.1.8"),effective_cpu="skylake",
+                    ir_driver_args=["-x","ir","-","--target=x86_64-pc-linux-gnu","-O3",
+                                    "-fno-unwind-tables","-fno-asynchronous-unwind-tables",
+                                    "-march=native","-mprefer-vector-width=512"],
+                    release_tools={n:tool(n,"1.90.0") for n in ("rustc","cargo","cc")})
+        builds = {role:dict(revision=revision,binary_sha256=("2" if role=="historical" else "3")*64,
+                           cargo_toml_sha256="50b041a2f2805d206dc5879ee5392ea7415a0be3c43740a38de3a4a1d919fbc0",
+                           cargo_lock_sha256="a2e18f4f5a12f42eb34c7b21dcd1dc2790bd52b19e81f39e170561a0a4a85d96")
+                  for role,revision in self.m.REG["refs"].items()}
+        manifest = self.m.freeze("full","dedicated",host,builds,[])
+        # Deliberately synthetic full-size cohort; no production speed claim.
+        # Its oracle observations come from actual fake-CLI processes.
+        observations = {(c,s):self.member(c,s) for c in CASES for s in self.m.REG["scenarios"]}
+        checks = {r:{c:observations[(c,"edit")] for c in CASES} for r in builds}
+        self.m.write_json(out/"preflight.json",checks)
+        def run_replay(m):
+            self.m.write_json(out/"manifest.json",m)
+            mh = self.m.file_hash(out/"manifest.json")
+            with (out/"samples.jsonl").open("w") as f:
+                for ref,c,s in self.m.group_keys():
+                    for phase,pair,pos,side in self.m.schedule("full"):
+                        role = ref if side=="R" else "candidate"
+                        row = dict(observations[(c,s)],reference=ref,fixture=c,scenario=s,pair=pair,
+                                   phase=phase,position=pos,side=side,revision=self.m.REG["refs"][role],
+                                   manifest_sha256=mh)
+                        f.write(json.dumps(row)+"\n")
+            self.m.seal(out, True)
+            return self.m.replay(out)
+        valid = run_replay(manifest)
+        self.assertTrue(valid["valid"])
+        self.assertTrue(valid["gate_eligible"])
+        self.assertEqual(16,len(valid["cohorts"]))
+        self.assertEqual(1056,sum(g["observed_members"] for g in valid["cohorts"].values()))
+        self.assertTrue(all(g["performance_evidence"] for g in valid["cohorts"].values()))
+        # Missing, implausible or mismatched evidence cannot get into the gate.
+        for path, value in [
+            (("host",), {}), (("host","arch"),"aarch64"), (("host","affinity"),[0,1]),
+            (("host","isa"),[]), (("host","isa"),["lm","hypervisor"]),
+            (("host","ci"),True), (("host","release_tools"),{}),
+            (("host","linker","sha256"),"bad"), (("host","ir_driver_args"),["-O0"]),
+            (("builds",),{}), (("builds","historical","revision"),"f"*40),
+            (("builds","correct","cargo_lock_sha256"),"f"*64),
+            (("builds","candidate","binary_sha256"),"f"*64),
+            (("fixture_sha256",),{}),
+        ]:
+            with self.subTest(path=path,value=value):
+                invalid = copy.deepcopy(manifest)
+                target = invalid
+                for k in path[:-1]:
+                    target = target[k]
+                target[path[-1]] = value
+                result = run_replay(invalid)
+                self.assertFalse(result["valid"])
+                self.assertFalse(result["gate_eligible"])
+                self.assertFalse(any("build_wall_ns" in g for g in result["cohorts"].values()))
 
 if __name__ == "__main__":
     unittest.main()
