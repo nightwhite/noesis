@@ -1,0 +1,89 @@
+name: Offline paired AI pilot
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/ai-eval.yml'
+      - 'bench/ai_eval/**'
+      - 'bench/noesis_bench/harness.rs'
+      - 'examples/ai_eval_noesis_worker.rs'
+      - 'examples/noesis_bench.rs'
+      - 'tests/noesis_bench.rs'
+      - 'src/jit/**'
+      - 'src/nir/**'
+      - 'src/sys/**'
+
+permissions:
+  contents: read
+
+jobs:
+  behavior:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      CARGO_NET_OFFLINE: 'true'
+      CARGO_BUILD_JOBS: '2'
+      RUST_TEST_THREADS: '1'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUSTUP_TOOLCHAIN: 1.101.0
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Provision pinned toolchain and rootless isolation helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
+          echo "AI_EVAL_RUST_SYSROOT=$(rustc --print sysroot)" >> "$GITHUB_ENV"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends meson ninja-build libcap-dev
+          # Jammy's bwrap is too old for --disable-userns and bounded tmpfs.
+          # Build the pinned upstream 0.12.0 release; never change host kernel security knobs.
+          src="$RUNNER_TEMP/bwrap-src"
+          git init -q "$src"
+          pin=2a76602a8c71f36c1527cf9fc3417d9149822e0c
+          git -C "$src" fetch --quiet --depth=1 https://github.com/containers/bubblewrap.git "$pin"
+          test "$(git -C "$src" rev-parse FETCH_HEAD)" = "$pin"
+          git -C "$src" checkout --quiet --detach FETCH_HEAD
+          meson setup "$RUNNER_TEMP/bwrap-build" "$src" --wrap-mode=nodownload -Dtests=false -Dman=disabled
+          ninja -C "$RUNNER_TEMP/bwrap-build" bwrap
+          sudo install -m 0755 "$RUNNER_TEMP/bwrap-build/bwrap" /usr/bin/bwrap
+          /usr/bin/bwrap --version
+          rustc -vV
+          # Jammy also ships a modern LLVM driver with its preinstalled Swift toolchain.
+          swift_bin="$(dirname "$(realpath "$(command -v swiftc)")")"
+          test -x "$swift_bin/clang"
+          "$swift_bin/clang" --version
+          echo "$swift_bin" >> "$GITHUB_PATH"
+      - name: Require the frozen legacy regression to fail on its historical baseline
+        if: github.head_ref == 'dot/m13-107'
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=bench/noesis_bench/harness.rs
+          cp "$file" "$RUNNER_TEMP/pr-harness.rs"
+          trap 'cp "$RUNNER_TEMP/pr-harness.rs" "$file"' EXIT
+          git show "f355b280d8d1e2618ce0884a8791224009fdbb82:$file" > "$file"
+          log="$RUNNER_TEMP/legacy-red.txt"
+          # No provider credentials in the child; isolate network before even invoking Cargo.
+          if unshare --user --map-current-user --net -- cargo test --locked --test noesis_bench \
+              legacy_live_requires_behavior_protocol -- --exact > "$log" 2>&1; then
+            echo 'unexpected: old harness passed the regression'; exit 1
+          fi
+          cat "$log"
+          grep -F 'legacy_live_requires_behavior_protocol ... FAILED' "$log"
+          grep -E 'llvm .ray_sphere.|must reject --live' "$log"
+      - name: Check formatting and build the real Noesis adapter
+        run: |
+          cargo fmt --all -- --check
+          cargo build --locked --example ai_eval_noesis_worker
+      - name: Require both real language arms with public calibration only
+        run: |
+          python3 -m unittest discover -s bench/ai_eval -p test_corpus.py -v
+          python3 -m unittest discover -s bench/ai_eval -p test_score.py -v
+      - name: Reject legacy live mode before any benchmark or provider
+        run: |
+          unshare --user --map-current-user --net -- cargo test --locked --test noesis_bench legacy_live_requires_behavior_protocol -- --exact
+          cargo test --locked --test noesis_bench

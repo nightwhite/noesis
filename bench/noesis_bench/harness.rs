@@ -9,16 +9,12 @@
 //!      (`check_source_report` + `apply_diagnostic_patch`) across a 50-case corpus (10 tasks × 5 LLM
 //!      defect profiles: GPT, Claude, Gemini, DeepSeek, Qwen)
 //!    - Real native execution & throughput speedup vs. `rustc -O3 -C target-cpu=native`
-//! 2. **`EvalMode::LiveApi`** (`"live-api"`):
-//!    Pluggable live zero-shot + 1-turn `--diag json v2` feedback runner targeting real
-//!    OpenAI (`OPENAI_API_KEY`), Anthropic (`ANTHROPIC_API_KEY`), Google Gemini (`GEMINI_API_KEY`),
-//!    DeepSeek (`DEEPSEEK_API_KEY`), and Qwen / DashScope (`DASHSCOPE_API_KEY`) endpoints via `curl`
-//!    with zero external Cargo dependencies. Unconfigured providers are explicitly reported as skipped.
+//! The legacy live flag is rejected: only paired behavioral evaluation may score model trials.
 
 use std::env;
 use std::process::Command;
 
-use noesis::sys::diag::{apply_diagnostic_patch, check_source_report, escape_json_str};
+use noesis::sys::diag::{apply_diagnostic_patch, check_source_report};
 use noesis::sys::mask::{emit_llm_prompt_card, AdvanceStatus, MaskEngine};
 use noesis::sys::{parse_sys_noe, verify_sys_module};
 
@@ -1371,10 +1367,10 @@ pub fn run_self_heal_case(case: &DefectCase) -> SelfHealOutcome {
 }
 
 // ============================================================================
-// Pluggable Live 5-LLM Zero-Shot API Runner (`--live` Mode)
+// Historical prompt formatting (no API or scoring path)
 // ============================================================================
 
-/// Builds the exact zero-shot prompt sent to live LLMs in `--live` mode.
+/// Formats the historical zero-shot prompt. This helper does not contact a model.
 pub fn build_live_zero_shot_prompt(task: &TaskSpec) -> String {
     format!(
         "{}\n\nTASK (`{}` — {}):\n{}\n\nRespond with ONLY valid Noesis `!N2` code starting with `!N2`.",
@@ -1383,260 +1379,6 @@ pub fn build_live_zero_shot_prompt(task: &TaskSpec) -> String {
         task.title,
         task.zero_shot_prompt
     )
-}
-
-fn extract_n2_code_block(raw: &str) -> String {
-    if let Some(idx) = raw.find("!N2") {
-        let slice = &raw[idx..];
-        let trimmed = match slice.find("```") {
-            Some(end) => &slice[..end],
-            None => slice,
-        };
-        let mut s = trimmed.trim().to_string();
-        if !s.ends_with('\n') {
-            s.push('\n');
-        }
-        return s;
-    }
-    raw.trim().to_string()
-}
-
-/// Minimal zero-dependency JSON string field extractor for live API responses.
-fn extract_first_json_string_field(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let start = json.find(&needle)? + needle.len();
-    let rest = &json[start..];
-    let colon = rest.find(':')?;
-    let after_colon = rest[colon + 1..].trim_start();
-    if !after_colon.starts_with('"') {
-        return None;
-    }
-    let bytes = after_colon.as_bytes();
-    let mut i = 1usize;
-    let mut out = String::new();
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' {
-            return Some(out);
-        }
-        if b == b'\\' && i + 1 < bytes.len() {
-            i += 1;
-            match bytes[i] {
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                other => out.push(other as char),
-            }
-        } else {
-            out.push(b as char);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn invoke_live_llm_api(
-    family: LlmFamily,
-    api_key: &str,
-    model: &str,
-    prompt: &str,
-) -> Result<String, String> {
-    let escaped_prompt = escape_json_str(prompt);
-    let escaped_model = escape_json_str(model);
-
-    let (url, auth_header, extra_header, body, response_field) = match family {
-        LlmFamily::Gpt => (
-            "https://api.openai.com/v1/chat/completions".to_string(),
-            format!("Authorization: Bearer {api_key}"),
-            None,
-            format!(
-                "{{\"model\":\"{escaped_model}\",\"temperature\":0,\"messages\":[{{\"role\":\"user\",\"content\":\"{escaped_prompt}\"}}]}}"
-            ),
-            "content",
-        ),
-        LlmFamily::Claude => (
-            "https://api.anthropic.com/v1/messages".to_string(),
-            format!("x-api-key: {api_key}"),
-            Some("anthropic-version: 2023-06-01".to_string()),
-            format!(
-                "{{\"model\":\"{escaped_model}\",\"max_tokens\":4096,\"temperature\":0,\"messages\":[{{\"role\":\"user\",\"content\":\"{escaped_prompt}\"}}]}}"
-            ),
-            "text",
-        ),
-        LlmFamily::Gemini => (
-            format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-            ),
-            String::new(),
-            None,
-            format!(
-                "{{\"contents\":[{{\"parts\":[{{\"text\":\"{escaped_prompt}\"}}]}}],\"generationConfig\":{{\"temperature\":0}}}}"
-            ),
-            "text",
-        ),
-        LlmFamily::DeepSeek => (
-            "https://api.deepseek.com/chat/completions".to_string(),
-            format!("Authorization: Bearer {api_key}"),
-            None,
-            format!(
-                "{{\"model\":\"{escaped_model}\",\"temperature\":0,\"messages\":[{{\"role\":\"user\",\"content\":\"{escaped_prompt}\"}}]}}"
-            ),
-            "content",
-        ),
-        LlmFamily::Qwen => (
-            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions".to_string(),
-            format!("Authorization: Bearer {api_key}"),
-            None,
-            format!(
-                "{{\"model\":\"{escaped_model}\",\"temperature\":0,\"messages\":[{{\"role\":\"user\",\"content\":\"{escaped_prompt}\"}}]}}"
-            ),
-            "content",
-        ),
-    };
-
-    let mut cmd = Command::new("curl");
-    cmd.arg("-sS")
-        .arg("--max-time")
-        .arg("90")
-        .arg("-X")
-        .arg("POST")
-        .arg("-H")
-        .arg("Content-Type: application/json");
-    if !auth_header.is_empty() {
-        cmd.arg("-H").arg(auth_header);
-    }
-    if let Some(h) = extra_header {
-        cmd.arg("-H").arg(h);
-    }
-    cmd.arg("-d").arg(body).arg(url);
-
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to invoke `curl`: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "curl exited with {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    let resp = String::from_utf8_lossy(&out.stdout).into_owned();
-    extract_first_json_string_field(&resp, response_field)
-        .ok_or_else(|| format!("could not extract `{response_field}` from API response"))
-}
-
-/// Runs optional live zero-shot + 1-turn `--diag json v2` API trials across all 5 LLM families.
-/// Providers without configured API keys are explicitly recorded as `SkippedMissingKey`.
-pub fn run_live_5llm_trials(tasks: &[TaskSpec]) -> Vec<LiveTrialResult> {
-    let mut results = Vec::new();
-    for family in LlmFamily::ALL {
-        let model = family.default_model().to_string();
-        let Ok(api_key) = env::var(family.api_key_env()) else {
-            for t in tasks {
-                results.push(LiveTrialResult {
-                    family,
-                    model: model.clone(),
-                    task_id: t.id,
-                    status: LiveTrialStatus::SkippedMissingKey,
-                    pass_at_1: false,
-                    pass_after_1_repair: false,
-                    generated_code_tokens: None,
-                    detail: format!("set {} to enable live API evaluation", family.api_key_env()),
-                });
-            }
-            continue;
-        };
-        if api_key.trim().is_empty() {
-            for t in tasks {
-                results.push(LiveTrialResult {
-                    family,
-                    model: model.clone(),
-                    task_id: t.id,
-                    status: LiveTrialStatus::SkippedMissingKey,
-                    pass_at_1: false,
-                    pass_after_1_repair: false,
-                    generated_code_tokens: None,
-                    detail: format!("{} is empty", family.api_key_env()),
-                });
-            }
-            continue;
-        }
-
-        for t in tasks {
-            let prompt = build_live_zero_shot_prompt(t);
-            match invoke_live_llm_api(family, &api_key, &model, &prompt) {
-                Ok(raw_reply) => {
-                    let candidate = extract_n2_code_block(&raw_reply);
-                    let tokens = tokenize_cl100k_calibrated(&candidate).len();
-                    let rep1 = check_source_report("live_turn1.noe", &candidate);
-                    if rep1.ok {
-                        results.push(LiveTrialResult {
-                            family,
-                            model: model.clone(),
-                            task_id: t.id,
-                            status: LiveTrialStatus::Executed,
-                            pass_at_1: true,
-                            pass_after_1_repair: true,
-                            generated_code_tokens: Some(tokens),
-                            detail: format!(
-                                "pass@1 verified ({} eliminated bounds checks)",
-                                rep1.eliminated_bounds_checks
-                            ),
-                        });
-                    } else {
-                        let repair_prompt = format!(
-                            "Your Noesis !N2 code failed verification with `--diag json v2`:\n{}\n\nOriginal code:\n{}\n\nFix the diagnostic and output ONLY corrected `!N2` code.",
-                            rep1.to_json(),
-                            candidate
-                        );
-                        match invoke_live_llm_api(family, &api_key, &model, &repair_prompt) {
-                            Ok(reply2) => {
-                                let cand2 = extract_n2_code_block(&reply2);
-                                let rep2 = check_source_report("live_turn2.noe", &cand2);
-                                results.push(LiveTrialResult {
-                                    family,
-                                    model: model.clone(),
-                                    task_id: t.id,
-                                    status: LiveTrialStatus::Executed,
-                                    pass_at_1: false,
-                                    pass_after_1_repair: rep2.ok,
-                                    generated_code_tokens: Some(tokens),
-                                    detail: if rep2.ok {
-                                        "repaired cleanly in 1 turn via --diag json v2".to_string()
-                                    } else {
-                                        format!("failed after 1 repair turn: {}", rep2.to_json())
-                                    },
-                                });
-                            }
-                            Err(e) => results.push(LiveTrialResult {
-                                family,
-                                model: model.clone(),
-                                task_id: t.id,
-                                status: LiveTrialStatus::ApiError,
-                                pass_at_1: false,
-                                pass_after_1_repair: false,
-                                generated_code_tokens: Some(tokens),
-                                detail: format!("repair turn API error: {e}"),
-                            }),
-                        }
-                    }
-                }
-                Err(e) => results.push(LiveTrialResult {
-                    family,
-                    model: model.clone(),
-                    task_id: t.id,
-                    status: LiveTrialStatus::ApiError,
-                    pass_at_1: false,
-                    pass_after_1_repair: false,
-                    generated_code_tokens: None,
-                    detail: e,
-                }),
-            }
-        }
-    }
-    results
 }
 
 // ============================================================================
@@ -1707,6 +1449,9 @@ pub struct HarnessConfig {
 
 /// Executes the full `Noesis-Bench` suite across all selected tasks and all 5 LLM defect profiles.
 pub fn run_full_harness(cfg: &HarnessConfig) -> Result<HarnessReport, String> {
+    if cfg.live_api {
+        return Err("legacy --live is disabled: use the paired behavioral evaluation protocol (bench/ai_eval); no provider or benchmark was started".into());
+    }
     let specs: Vec<TaskSpec> = match cfg.task_filter {
         Some(id) => vec![all_tasks()
             .into_iter()
@@ -1794,21 +1539,8 @@ pub fn run_full_harness(cfg: &HarnessConfig) -> Result<HarnessReport, String> {
         });
     }
 
-    let live_trials = if cfg.live_api {
-        run_live_5llm_trials(&specs)
-    } else {
-        Vec::new()
-    };
-
-    let mode = if cfg.live_api
-        && live_trials
-            .iter()
-            .any(|t| t.status == LiveTrialStatus::Executed)
-    {
-        EvalMode::LiveApi
-    } else {
-        EvalMode::OfflineDeterministicSimulation
-    };
+    let live_trials = Vec::new();
+    let mode = EvalMode::OfflineDeterministicSimulation;
 
     let mut speedups: Vec<f64> = task_results
         .iter()
