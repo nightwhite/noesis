@@ -1,0 +1,31 @@
+{
+  "schema": "ai-pair-policy-v1",
+  "public_prompt": "ai-tasks-v1/public_task: identical semantics, examples and capabilities; substitute only the frozen language entry declaration",
+  "syntax_templates": {
+    "rust": "rust/public-entry-v1",
+    "noesis": "noesis/n2-entry-v1"
+  },
+  "context": "fresh per arm; repair in that arm's context",
+  "tools": [],
+  "feedback": "coarse-status-and-diagnostics-state-v1",
+  "turns": [
+    "initial",
+    "one optional repair for static_reject/entry_mismatch/wrong_output/invalid_output"
+  ],
+  "stops": [
+    "first pass",
+    "terminal failure",
+    "second scored turn",
+    "request or time or token cap",
+    "unknown usage: do not dispatch further"
+  ],
+  "usage": "provider-accounted-v1",
+  "report": "ai-pair-report-v1",
+  "bootstrap": {
+    "unit": "task",
+    "draws": 10000,
+    "seed": 13,
+    "confidence": 0.95,
+    "min_clusters": 5
+  }
+}
