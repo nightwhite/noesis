@@ -813,6 +813,7 @@ end
     let ast_bad_reduce = SysModule {
         schemas: vec![],
         cells: vec![],
+        extern_fns: vec![],
         functions: vec![Function {
             name: "direct_reduce_break".to_string(),
             params: vec![Param {

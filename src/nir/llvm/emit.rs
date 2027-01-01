@@ -18,8 +18,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use crate::nir::ir::{
-    BlockId, NirBinOp, NirConst, NirFunction, NirInst, NirLoopKind, NirModule, NirOperand,
-    NirSchema, NirTerminator, NirType, NirUnaryOp, SlotId, ValueId,
+    BlockId, NirBinOp, NirConst, NirExternFn, NirFunction, NirInst, NirLoopKind, NirModule,
+    NirOperand, NirSchema, NirTerminator, NirType, NirUnaryOp, SlotId, ValueId,
 };
 use crate::nir::llvm::abi::{
     classify_own_abi, classify_res_abi, llvm_f32_const, llvm_f64_const,
@@ -177,11 +177,17 @@ pub fn emit_llvm_ir_detailed(
     let target = options.target.triple;
     let want_main = options.crate_type == CrateType::Bin || options.emit_main_entrypoint;
     let has_user_main = opt_mod.function("main").is_some();
+    let init_rt_args = options.crate_type == CrateType::Bin && !opt_mod.extern_fns.is_empty();
 
     let mut decls = ModuleDecls::default();
     let mut md_pool = MetadataPool::default();
     let mut fn_defs = String::with_capacity(8192);
     let mut narrow_simd_loops_emitted = 0usize;
+
+    // Emit unmangled C-ABI `declare` statements for all `extern fn` declarations.
+    for ext in &opt_mod.extern_fns {
+        decls.add_extern(format_extern_fn_decl(ext, target)?);
+    }
 
     // Pre-build lookup maps for schemas, cells, and functions.
     let schema_map: HashMap<&str, &NirSchema> = opt_mod
@@ -230,10 +236,13 @@ pub fn emit_llvm_ir_detailed(
         fn_defs.push('\n');
     }
 
-    // Emit standalone C-compatible `@main() -> i32` entrypoint if requested and `fn main` exists.
+    // Emit standalone C-compatible `@main(...) -> i32` entrypoint if requested and `fn main` exists.
     if want_main && has_user_main {
+        if init_rt_args {
+            decls.add_extern("declare void @noesis_rt_init_args(i32, ptr) nounwind");
+        }
         let main_fn = opt_mod.function("main").unwrap();
-        emit_main_wrapper(&mut fn_defs, main_fn, options)?;
+        emit_main_wrapper(&mut fn_defs, main_fn, options, init_rt_args)?;
     }
 
     // Assemble final LLVM 18 IR translation unit in canonical order.
@@ -286,11 +295,69 @@ pub fn emit_llvm_ir_detailed(
     })
 }
 
+/// Formats an unmangled C-ABI LLVM `declare` line for a [`NirExternFn`].
+fn format_extern_fn_decl(ext: &NirExternFn, target: TargetTriple) -> Result<String, LlvmError> {
+    let u_ty = target.usize_llvm_ty();
+    let ret_sig = match &ext.ret_type {
+        NirType::Void => "void".to_string(),
+        NirType::Scalar(s) => format!("{}{}", scalar_ext_attr(*s), llvm_ssa_scalar_ty(*s, target)),
+        other => {
+            return Err(LlvmError::Unsupported(format!(
+                "extern fn `{}` has unsupported return type `{}`",
+                ext.name,
+                other.display_name()
+            )));
+        }
+    };
+    let mut param_sigs = Vec::with_capacity(ext.params.len() * 2);
+    for p in &ext.params {
+        match p {
+            NirType::Scalar(s) => {
+                let ty = llvm_ssa_scalar_ty(*s, target);
+                let attr = scalar_ext_attr(*s).trim();
+                if attr.is_empty() {
+                    param_sigs.push(ty.to_string());
+                } else {
+                    param_sigs.push(format!("{ty} {attr}"));
+                }
+            }
+            NirType::RoSlice(_) => {
+                param_sigs.push("ptr readonly".to_string());
+                param_sigs.push(u_ty.to_string());
+            }
+            NirType::MutSlice(_) => {
+                param_sigs.push("ptr".to_string());
+                param_sigs.push(u_ty.to_string());
+            }
+            other => {
+                return Err(LlvmError::Unsupported(format!(
+                    "extern fn `{}` has unsupported parameter type `{}`",
+                    ext.name,
+                    other.display_name()
+                )));
+            }
+        }
+    }
+    Ok(format!(
+        "declare {ret_sig} @{}({}) nounwind",
+        ext.name,
+        param_sigs.join(", ")
+    ))
+}
+
 /// Resolves the LLVM global symbol name for a NIR function `name`.
-fn resolve_fn_symbol(name: &str, func: &NirFunction, options: &LlvmBuildOptions) -> String {
+fn resolve_fn_symbol(
+    name: &str,
+    func: &NirFunction,
+    options: &LlvmBuildOptions,
+    init_rt_args: bool,
+) -> String {
     let want_main = options.crate_type == CrateType::Bin || options.emit_main_entrypoint;
     if want_main && options.symbol_prefix.is_empty() && name == "main" {
-        if func.params.is_empty() && func.ret_type == NirType::Scalar(ScalarType::I32) {
+        if !init_rt_args
+            && func.params.is_empty()
+            && func.ret_type == NirType::Scalar(ScalarType::I32)
+        {
             return "main".to_string();
         }
         return "__noesis_user_main".to_string();
@@ -306,6 +373,7 @@ fn emit_main_wrapper(
     out: &mut String,
     main_fn: &NirFunction,
     options: &LlvmBuildOptions,
+    init_rt_args: bool,
 ) -> Result<(), LlvmError> {
     if !main_fn.params.is_empty() {
         return Err(LlvmError::Unsupported(format!(
@@ -313,14 +381,19 @@ fn emit_main_wrapper(
             main_fn.params.len()
         )));
     }
-    let user_sym = resolve_fn_symbol("main", main_fn, options);
+    let user_sym = resolve_fn_symbol("main", main_fn, options, init_rt_args);
     if user_sym == "main" {
         // Already emitted directly as `define i32 @main()`.
         return Ok(());
     }
 
     let target = options.target.triple;
-    out.push_str("define i32 @main() #0 {\nentry:\n");
+    if init_rt_args {
+        out.push_str("define i32 @main(i32 %argc, ptr %argv) #0 {\nentry:\n");
+        out.push_str("  call void @noesis_rt_init_args(i32 %argc, ptr %argv)\n");
+    } else {
+        out.push_str("define i32 @main() #0 {\nentry:\n");
+    }
     match &main_fn.ret_type {
         NirType::Void => {
             out.push_str(&format!("  call void @{user_sym}()\n  ret i32 0\n"));
@@ -989,7 +1062,9 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn emit(mut self) -> Result<(String, usize), LlvmError> {
-        let sym = resolve_fn_symbol(&self.func.name, self.func, self.options);
+        let init_rt_args =
+            self.options.crate_type == CrateType::Bin && !self.module.extern_fns.is_empty();
+        let sym = resolve_fn_symbol(&self.func.name, self.func, self.options, init_rt_args);
         let (ret_sig, sret_param) = self.format_ret_abi(&self.func.ret_type);
         let mut param_sigs = Vec::new();
         if let Some(sp) = sret_param {
@@ -4135,11 +4210,77 @@ impl<'a> FnEmitter<'a> {
         callee_name: &str,
         args: &[NirOperand],
     ) -> Result<(), LlvmError> {
+        let u_ty = self.target.usize_llvm_ty();
+        if let Some(ext) = self.module.extern_fn(callee_name) {
+            let ret_sig = match &ext.ret_type {
+                NirType::Void => "void".to_string(),
+                NirType::Scalar(s) => format!(
+                    "{}{}",
+                    scalar_ext_attr(*s),
+                    llvm_ssa_scalar_ty(*s, self.target)
+                ),
+                other => {
+                    return Err(LlvmError::Unsupported(format!(
+                        "extern fn `{callee_name}` unsupported return type `{}`",
+                        other.display_name()
+                    )));
+                }
+            };
+            let mut call_args = Vec::with_capacity(args.len() * 2);
+            for (arg, param_ty) in args.iter().zip(ext.params.iter()) {
+                match param_ty {
+                    NirType::Scalar(s) => {
+                        let ty = llvm_ssa_scalar_ty(*s, self.target);
+                        let ext_attr = scalar_ext_attr(*s);
+                        let v = self.fmt_operand(*arg);
+                        call_args.push(format!("{ty} {ext_attr}{v}"));
+                    }
+                    NirType::RoSlice(_) | NirType::MutSlice(_) => {
+                        let NirOperand::Value(av) = *arg else {
+                            return Err(LlvmError::Unsupported(
+                                "slice call arg must be value".to_string(),
+                            ));
+                        };
+                        let (p, l) = self.slice_ptr_len(av)?;
+                        call_args.push(format!("ptr {p}"));
+                        call_args.push(format!("{u_ty} {l}"));
+                    }
+                    other => {
+                        return Err(LlvmError::Unsupported(format!(
+                            "extern fn `{callee_name}` unsupported parameter type `{}`",
+                            other.display_name()
+                        )));
+                    }
+                }
+            }
+            let args_str = call_args.join(", ");
+            let sym = &ext.name;
+            match (dst, &ext.ret_type) {
+                (None, _) | (_, NirType::Void) => {
+                    self.body_ir
+                        .push_str(&format!("  call {ret_sig} @{sym}({args_str})\n"));
+                }
+                (Some(d), NirType::Scalar(_)) => {
+                    let dst_s = self.val_name(d);
+                    self.body_ir
+                        .push_str(&format!("  {dst_s} = call {ret_sig} @{sym}({args_str})\n"));
+                }
+                (Some(_), other) => {
+                    return Err(LlvmError::Unsupported(format!(
+                        "extern fn `{callee_name}` unsupported return type `{}`",
+                        other.display_name()
+                    )));
+                }
+            }
+            return Ok(());
+        }
+
         let callee = *self.fn_map.get(callee_name).ok_or_else(|| {
             LlvmError::Unsupported(format!("call to undefined function `{callee_name}`"))
         })?;
-        let sym = resolve_fn_symbol(callee_name, callee, self.options);
-        let u_ty = self.target.usize_llvm_ty();
+        let init_rt_args =
+            self.options.crate_type == CrateType::Bin && !self.module.extern_fns.is_empty();
+        let sym = resolve_fn_symbol(callee_name, callee, self.options, init_rt_args);
         let ptr_align = self.target.pointer_width_bytes();
 
         let (ret_sig, sret_slot) = match &callee.ret_type {

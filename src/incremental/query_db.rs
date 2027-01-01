@@ -1355,6 +1355,7 @@ pub fn compute_function_semantic_hash(module: &NirModule, func: &NirFunction) ->
         dialect: module.dialect,
         schemas: module.schemas.clone(),
         cells: module.cells.clone(),
+        extern_fns: module.extern_fns.clone(),
         functions: vec![func.clone()],
         entry: Some(0),
     };

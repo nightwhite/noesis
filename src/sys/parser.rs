@@ -8,8 +8,9 @@ use crate::base85;
 use crate::ir::ReflexCell;
 use crate::sys::ast::{
     is_valid_align, is_valid_ident, is_valid_simd_spec, BinAluOp, CmpOp, ContractClause,
-    ContractCmp, ContractExpr, Function, Operand, Param, ReduceKind, Rhs, ScalarType, SchemaDef,
-    SchemaField, SimdBinOp, SimdCmpOp, SimdReduceOp, Stmt, SysModule, SysType, UnaryAluOp,
+    ContractCmp, ContractExpr, ExternFnDecl, Function, Operand, Param, ReduceKind, Rhs, ScalarType,
+    SchemaDef, SchemaField, SimdBinOp, SimdCmpOp, SimdReduceOp, Stmt, SysModule, SysType,
+    UnaryAluOp,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +168,7 @@ pub fn parse_sys_noe(src: &str) -> Result<SysModule, SysParseError> {
     let mut pos = 1usize;
     let mut schemas = Vec::new();
     let mut cells = Vec::new();
+    let mut extern_fns = Vec::new();
     let mut functions = Vec::new();
 
     while pos < lines.len() {
@@ -183,13 +185,16 @@ pub fn parse_sys_noe(src: &str) -> Result<SysModule, SysParseError> {
             pos += 1;
         } else if toks[0] == "schema" {
             schemas.push(parse_schema(&lines, &mut pos, &schemas)?);
+        } else if toks[0] == "extern" {
+            extern_fns.push(parse_extern_fn(line_no, toks, &extern_fns)?);
+            pos += 1;
         } else if toks[0] == "fn" {
             functions.push(parse_function(&lines, &mut pos)?);
         } else {
             return Err(SysParseError {
                 line: line_no,
                 message: format!(
-                    "unexpected top-level token `{}` (expected `~...`, `schema`, or `fn`)",
+                    "unexpected top-level token `{}` (expected `~...`, `schema`, `extern fn`, or `fn`)",
                     toks[0]
                 ),
             });
@@ -206,7 +211,105 @@ pub fn parse_sys_noe(src: &str) -> Result<SysModule, SysParseError> {
     Ok(SysModule {
         schemas,
         cells,
+        extern_fns,
         functions,
+    })
+}
+
+/// Syntax: `extern fn <name> [<T0> <T1> ...] -> <RetTy>`
+fn parse_extern_fn(
+    line_no: usize,
+    toks: &[&str],
+    existing: &[ExternFnDecl],
+) -> Result<ExternFnDecl, SysParseError> {
+    if toks.len() < 5 || toks[1] != "fn" {
+        return Err(SysParseError {
+            line: line_no,
+            message: "invalid `extern fn` declaration: expected `extern fn <name> [<T0> ...] -> <ret_ty>`"
+                .to_string(),
+        });
+    }
+    let name = toks[2].to_string();
+    if !is_valid_ident(&name) {
+        return Err(SysParseError {
+            line: line_no,
+            message: format!("invalid extern function identifier `{name}`"),
+        });
+    }
+    if existing.iter().any(|e| e.name == name) {
+        return Err(SysParseError {
+            line: line_no,
+            message: format!("duplicate extern function declaration `{name}`"),
+        });
+    }
+
+    let arrow_idx = toks[3..]
+        .iter()
+        .position(|&t| t == "->")
+        .map(|i| i + 3)
+        .ok_or_else(|| SysParseError {
+            line: line_no,
+            message: format!("extern function `{name}` missing `-> <ret_type>`"),
+        })?;
+    if arrow_idx + 2 != toks.len() {
+        return Err(SysParseError {
+            line: line_no,
+            message: "expected exactly one return type token after `->` in `extern fn`".to_string(),
+        });
+    }
+
+    let mut params = Vec::with_capacity(arrow_idx - 3);
+    for &p_tok in &toks[3..arrow_idx] {
+        let ty_part = if let Some((label, ty_s)) = p_tok.split_once(':') {
+            if let Some(reg_s) = label.strip_prefix('%') {
+                let _ = reg_s.parse::<u32>().map_err(|_| SysParseError {
+                    line: line_no,
+                    message: format!("invalid extern parameter register `{label}` in `{p_tok}`"),
+                })?;
+            } else if !is_valid_ident(label) {
+                return Err(SysParseError {
+                    line: line_no,
+                    message: format!("invalid extern parameter name `{label}` in `{p_tok}`"),
+                });
+            }
+            ty_s
+        } else {
+            p_tok
+        };
+        let ty = parse_sys_type_checked(line_no, ty_part, "extern fn parameter")?;
+        if !matches!(
+            ty,
+            SysType::Scalar(_) | SysType::RoSlice(_) | SysType::MutSlice(_)
+        ) {
+            return Err(SysParseError {
+                line: line_no,
+                message: format!(
+                    "unsupported `extern fn` parameter type `{}` (expected scalar, `ro<T>`, or `mut<T>`)",
+                    ty.display_name()
+                ),
+            });
+        }
+        params.push(ty);
+    }
+
+    let ret_tok = toks[arrow_idx + 1];
+    let ret_ty = if ret_tok == "void" {
+        None
+    } else if let Some(s) = ScalarType::parse(ret_tok) {
+        Some(s)
+    } else {
+        return Err(SysParseError {
+            line: line_no,
+            message: format!(
+                "unsupported `extern fn` return type `{ret_tok}` (expected `void` or scalar type)"
+            ),
+        });
+    };
+
+    Ok(ExternFnDecl {
+        name,
+        params,
+        ret_ty,
     })
 }
 

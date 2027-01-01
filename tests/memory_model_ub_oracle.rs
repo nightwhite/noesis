@@ -1223,6 +1223,7 @@ fn single_fn_nir(func: NirFunction) -> NirModule {
         dialect: NirDialect::SystemsN2,
         schemas: Vec::new(),
         cells: Vec::new(),
+        extern_fns: Vec::new(),
         functions: vec![func],
         entry: Some(0),
     }
@@ -1380,6 +1381,7 @@ fn ub_detects_out_of_bounds_scalar_and_simd_and_q8() {
             bias: 0.0,
             weights: vec![1, 2, 3, 4],
         }],
+        extern_fns: vec![],
         functions: vec![NirFunction {
             name: "oob_q8".to_string(),
             params: vec![],
@@ -1736,6 +1738,7 @@ fn ub_detects_aliasing_violation_split_parent_call_and_stacked_borrows() {
         dialect: NirDialect::SystemsN2,
         schemas: vec![],
         cells: vec![],
+        extern_fns: vec![],
         functions: vec![
             NirFunction {
                 name: "callee".to_string(),
@@ -2001,6 +2004,7 @@ fn ub_detects_readonly_write_slice_vstore_split_and_soa() {
             }],
         }],
         cells: vec![],
+        extern_fns: vec![],
         functions: vec![NirFunction {
             name: "bad_col_mut".to_string(),
             params: vec![NirParam {

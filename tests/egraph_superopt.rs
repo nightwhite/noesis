@@ -879,6 +879,7 @@ fn redundant_guard_elimination_dom_tree_scoped() {
         dialect: NirDialect::SystemsN2,
         schemas: Vec::new(),
         cells: Vec::new(),
+        extern_fns: Vec::new(),
         functions: vec![func],
         entry: Some(0),
     };

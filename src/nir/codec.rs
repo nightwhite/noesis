@@ -21,8 +21,8 @@ use std::fmt;
 use crate::ir::ReflexCell;
 use crate::nir::hash::{blake3_256, digest_to_hex};
 use crate::nir::ir::{
-    BlockId, NirBinOp, NirBlock, NirConst, NirDialect, NirFunction, NirInst, NirLoopHint,
-    NirLoopKind, NirModule, NirOperand, NirParam, NirSchema, NirSchemaField, NirSlot,
+    BlockId, NirBinOp, NirBlock, NirConst, NirDialect, NirExternFn, NirFunction, NirInst,
+    NirLoopHint, NirLoopKind, NirModule, NirOperand, NirParam, NirSchema, NirSchemaField, NirSlot,
     NirTerminator, NirType, NirUnaryOp, SlotId, ValueId,
 };
 use crate::sys::ast::{
@@ -37,6 +37,7 @@ const HEADER_LEN: usize = 4 + 32;
 const FLAG_TOTAL_ARITH: u8 = 0x01;
 const FLAG_CANONICAL_PARAMS: u8 = 0x02;
 const OP_IMPLICIT_DST: u8 = 0x80;
+const EXTERN_FNS_TAG: u8 = 0xEE;
 
 /// Error returned when decoding or verifying a `.noeb` v2 binary capsule fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,6 +221,20 @@ pub fn encode_canonical_payload(module: &NirModule) -> Vec<u8> {
                 encode_inst(&mut buf, inst, &strings, &mut next_val);
             }
             encode_terminator(&mut buf, &block.terminator);
+        }
+    }
+
+    // 6. Optional External C-ABI Declarations (omitted when empty for .noeb v2 compat)
+    if !module.extern_fns.is_empty() {
+        buf.push(EXTERN_FNS_TAG);
+        write_uleb128_u32(&mut buf, module.extern_fns.len() as u32);
+        for ext in &module.extern_fns {
+            write_uleb128_u32(&mut buf, strings.idx(&ext.name));
+            write_uleb128_u32(&mut buf, ext.params.len() as u32);
+            for p in &ext.params {
+                encode_nir_type(&mut buf, p, &strings);
+            }
+            encode_nir_type(&mut buf, &ext.ret_type, &strings);
         }
     }
 
@@ -418,6 +433,32 @@ fn decode_canonical_payload(bytes: &[u8]) -> Result<NirModule, NoebV2Error> {
         });
     }
 
+    let mut extern_fns = Vec::new();
+    if r.remaining() > 0 && r.peek_u8() == Some(EXTERN_FNS_TAG) {
+        let _ = r.read_u8()?;
+        let ext_count = r.read_uleb128_u32()? as usize;
+        if ext_count == 0 {
+            return Err(NoebV2Error(
+                "non-canonical empty extern_fns section in .noeb v2".to_string(),
+            ));
+        }
+        extern_fns.reserve(ext_count.min(r.remaining()));
+        for _ in 0..ext_count {
+            let name = resolve_str(&strings, r.read_uleb128_u32()?)?;
+            let param_count = r.read_uleb128_u32()? as usize;
+            let mut params = Vec::with_capacity(param_count.min(r.remaining()));
+            for _ in 0..param_count {
+                params.push(decode_nir_type(&mut r, &strings)?);
+            }
+            let ret_type = decode_nir_type(&mut r, &strings)?;
+            extern_fns.push(NirExternFn {
+                name,
+                params,
+                ret_type,
+            });
+        }
+    }
+
     if r.remaining() != 0 {
         return Err(NoebV2Error(format!(
             "unexpected {} trailing bytes in .noeb v2 payload",
@@ -429,6 +470,7 @@ fn decode_canonical_payload(bytes: &[u8]) -> Result<NirModule, NoebV2Error> {
         dialect,
         schemas,
         cells,
+        extern_fns,
         functions,
         entry,
     })
@@ -479,6 +521,13 @@ impl StringInterner {
                         _ => {}
                     }
                 }
+            }
+        }
+        for ext in &module.extern_fns {
+            interner.intern(&ext.name);
+            interner.intern_type(&ext.ret_type);
+            for p in &ext.params {
+                interner.intern_type(p);
             }
         }
         interner
@@ -1992,6 +2041,10 @@ impl<'a> Reader<'a> {
 
     fn remaining(&self) -> usize {
         self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn peek_u8(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
     }
 
     fn read_u8(&mut self) -> Result<u8, NoebV2Error> {

@@ -28,6 +28,7 @@ pub fn lower_n1_module(module: &Module) -> Result<NirModule, String> {
         dialect: NirDialect::ReflexN1,
         schemas: Vec::new(),
         cells: module.cells.clone(),
+        extern_fns: Vec::new(),
         functions: vec![func],
         entry: Some(0),
     };

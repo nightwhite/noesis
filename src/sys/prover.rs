@@ -269,8 +269,8 @@ impl ProofCertificate {
 
 #[derive(Clone)]
 struct FnSig<'a> {
-    params: &'a [Param],
-    ret_type: &'a SysType,
+    params: Vec<Param>,
+    ret_type: SysType,
     requires: Vec<&'a ContractClause>,
     ensures: Vec<&'a ContractClause>,
 }
@@ -500,10 +500,57 @@ pub fn verify_sys_module(module: &SysModule) -> Result<ProofCertificate, ProofEr
         fn_sigs.insert(
             f.name.as_str(),
             FnSig {
-                params: &f.params,
-                ret_type: &f.ret_type,
+                params: f.params.clone(),
+                ret_type: f.ret_type.clone(),
                 requires,
                 ensures,
+            },
+        );
+    }
+
+    for ext in &module.extern_fns {
+        if !is_valid_ident(&ext.name) {
+            return Err(ProofError::new(
+                format!("extern fn {}", ext.name),
+                format!("invalid extern function identifier `{}`", ext.name),
+            ));
+        }
+        if fn_sigs.contains_key(ext.name.as_str()) {
+            return Err(ProofError::new(
+                ext.name.clone(),
+                format!("duplicate function or extern declaration `{}`", ext.name),
+            ));
+        }
+        let mut params = Vec::with_capacity(ext.params.len());
+        for (idx, ty) in ext.params.iter().enumerate() {
+            if !matches!(
+                ty,
+                SysType::Scalar(_) | SysType::RoSlice(_) | SysType::MutSlice(_)
+            ) {
+                return Err(ProofError::new(
+                    ext.name.clone(),
+                    format!(
+                        "unsupported extern fn parameter type `{}` (expected scalar, `ro<T>`, or `mut<T>`)",
+                        ty.display_name()
+                    ),
+                ));
+            }
+            params.push(Param {
+                reg: idx as u32,
+                ty: ty.clone(),
+            });
+        }
+        let ret_type = match ext.ret_ty {
+            Some(s) => SysType::Scalar(s),
+            None => SysType::Void,
+        };
+        fn_sigs.insert(
+            ext.name.as_str(),
+            FnSig {
+                params,
+                ret_type,
+                requires: Vec::new(),
+                ensures: Vec::new(),
             },
         );
     }
@@ -4930,7 +4977,7 @@ impl<'a> FnVerifier<'a> {
             .get(callee)
             .ok_or_else(|| self.err(format!("call to undefined function `{callee}`")))?
             .clone();
-        if sig.ret_type != expected_ret {
+        if sig.ret_type != *expected_ret {
             return Err(self.err(format!(
                 "callee `{callee}` returns `{}`, expected `{}`",
                 sig.ret_type.display_name(),
@@ -5254,7 +5301,7 @@ impl<'a> FnVerifier<'a> {
             }
             // Inject every `ensures` postcondition of `callee` into caller's Octagon domain!
             let ret_val_atom =
-                (*sig.ret_type == SysType::Scalar(ScalarType::Usize)).then_some(Atom::Reg(reg));
+                (sig.ret_type == SysType::Scalar(ScalarType::Usize)).then_some(Atom::Reg(reg));
             let ret_len_atom =
                 matches!(sig.ret_type, SysType::Own(_)).then_some(Atom::SliceLen(reg));
             for clause in &sig.ensures {

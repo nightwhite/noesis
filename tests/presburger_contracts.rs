@@ -776,6 +776,7 @@ end
     let ast_misplaced = SysModule {
         schemas: vec![],
         cells: vec![],
+        extern_fns: vec![],
         functions: vec![Function {
             name: "direct_misplaced".to_string(),
             params: vec![Param {

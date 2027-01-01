@@ -123,6 +123,7 @@ pub fn compile_nir_llvm(
             &options.target,
             CrateType::Obj,
             emitted.uses_libm,
+            &[],
             &obj_path,
         );
         if let Err(err) = clang_res {
@@ -148,12 +149,22 @@ pub fn compile_nir_llvm(
             });
         }
     } else {
+        let rt_obj = if options.crate_type == CrateType::Bin && !module.extern_fns.is_empty() {
+            Some(crate::rt_c::compile_cached_rt_object(
+                &compiler,
+                &options.target,
+            )?)
+        } else {
+            None
+        };
+        let extra_objects: Vec<&Path> = rt_obj.as_deref().into_iter().collect();
         invoke_clang_ir(
             &compiler,
             &emitted.llvm_ir,
             &options.target,
             options.crate_type,
             emitted.uses_libm,
+            &extra_objects,
             out_path,
         )?;
     }
@@ -185,14 +196,20 @@ fn invoke_clang_ir(
     target: &TargetSpec,
     crate_type: CrateType,
     needs_libm: bool,
+    extra_objects: &[&Path],
     out_path: &Path,
 ) -> Result<(), LlvmError> {
     let args = target.clang_args(crate_type, needs_libm);
     let mut cmd = Command::new(compiler);
-    cmd.arg("-x")
-        .arg("ir")
-        .arg("-")
-        .args(&args)
+    cmd.arg("-x").arg("ir").arg("-");
+    if !extra_objects.is_empty() {
+        // Reset input language after `-x ir -` so `.o` object files are linked cleanly.
+        cmd.arg("-x").arg("none");
+        for obj in extra_objects {
+            cmd.arg(obj);
+        }
+    }
+    cmd.args(&args)
         .arg("-o")
         .arg(out_path)
         .stdin(Stdio::piped())

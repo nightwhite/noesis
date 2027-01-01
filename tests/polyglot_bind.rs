@@ -1795,6 +1795,7 @@ fn error_handling_invalid_options_empty_module_and_unverified_source() {
         dialect: NirDialect::SystemsN2,
         schemas: Vec::new(),
         cells: Vec::new(),
+        extern_fns: Vec::new(),
         functions: Vec::new(),
         entry: None,
     };
@@ -1810,6 +1811,7 @@ fn error_handling_invalid_options_empty_module_and_unverified_source() {
         dialect: NirDialect::SystemsN2,
         schemas: Vec::new(),
         cells: Vec::new(),
+        extern_fns: Vec::new(),
         functions: vec![NirFunction {
             name: "bad_vec_fn".to_string(),
             params: vec![NirParam {

@@ -720,12 +720,21 @@ impl NirFunction {
     }
 }
 
+/// External C-ABI function declaration carried on a [`NirModule`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NirExternFn {
+    pub name: String,
+    pub params: Vec<NirType>,
+    pub ret_type: NirType,
+}
+
 /// Complete unified Noesis Intermediate Representation (`NIR`) module.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NirModule {
     pub dialect: NirDialect,
     pub schemas: Vec<NirSchema>,
     pub cells: Vec<ReflexCell>,
+    pub extern_fns: Vec<NirExternFn>,
     pub functions: Vec<NirFunction>,
     /// Optional entry function index (`Some(0)` for `!N1` reflex capsules).
     pub entry: Option<u32>,
@@ -740,6 +749,11 @@ impl NirModule {
     /// Finds a `NirSchema` by name.
     pub fn schema(&self, name: &str) -> Option<&NirSchema> {
         self.schemas.iter().find(|s| s.name == name)
+    }
+
+    /// Finds a `NirExternFn` by name.
+    pub fn extern_fn(&self, name: &str) -> Option<&NirExternFn> {
+        self.extern_fns.iter().find(|f| f.name == name)
     }
 
     /// Finds a `NirFunction` by name.
@@ -820,6 +834,41 @@ impl NirModule {
             }
             if self.schemas[..i].iter().any(|s| s.name == schema.name) {
                 return Err(format!("duplicate schema `{}`", schema.name));
+            }
+        }
+
+        // Validate External C-ABI Declarations
+        for (i, ext) in self.extern_fns.iter().enumerate() {
+            if self.extern_fns[..i]
+                .iter()
+                .any(|prev| prev.name == ext.name)
+            {
+                return Err(format!("duplicate extern function `{}`", ext.name));
+            }
+            if self.functions.iter().any(|f| f.name == ext.name) {
+                return Err(format!(
+                    "extern function `{}` collides with defined function",
+                    ext.name
+                ));
+            }
+            for p in &ext.params {
+                if !matches!(
+                    p,
+                    NirType::Scalar(_) | NirType::RoSlice(_) | NirType::MutSlice(_)
+                ) {
+                    return Err(format!(
+                        "extern function `{}` has unsupported parameter type `{}`",
+                        ext.name,
+                        p.display_name()
+                    ));
+                }
+            }
+            if !matches!(ext.ret_type, NirType::Void | NirType::Scalar(_)) {
+                return Err(format!(
+                    "extern function `{}` has unsupported return type `{}`",
+                    ext.name,
+                    ext.ret_type.display_name()
+                ));
             }
         }
 
@@ -1098,18 +1147,22 @@ impl NirModule {
                         | NirInst::ResUnwrapOk { res, .. }
                         | NirInst::ResUnwrapErr { res, .. } => check_val(*res, "res")?,
                         NirInst::Call { callee, args, .. } => {
-                            let target = self.function(callee).ok_or_else(|| {
-                                format!(
+                            let expected_params = if let Some(target) = self.function(callee) {
+                                target.params.len()
+                            } else if let Some(ext) = self.extern_fn(callee) {
+                                ext.params.len()
+                            } else {
+                                return Err(format!(
                                     "function `{}` calls undefined function `{callee}`",
                                     func.name
-                                )
-                            })?;
-                            if args.len() != target.params.len() {
+                                ));
+                            };
+                            if args.len() != expected_params {
                                 return Err(format!(
                                     "function `{}` call to `{callee}` arity mismatch: got {}, expected {}",
                                     func.name,
                                     args.len(),
-                                    target.params.len()
+                                    expected_params
                                 ));
                             }
                             for arg in args {
@@ -1240,6 +1293,16 @@ impl NirModule {
                 cell.scale,
                 cell.bias,
                 cell.weights.len()
+            ));
+        }
+
+        for ext in &self.extern_fns {
+            let params: Vec<String> = ext.params.iter().map(NirType::display_name).collect();
+            out.push_str(&format!(
+                "\nextern fn {}({}) -> {}\n",
+                ext.name,
+                params.join(", "),
+                ext.ret_type.display_name()
             ));
         }
 

@@ -972,9 +972,18 @@ impl Function {
     }
 }
 
+/// External C-ABI function declaration (`extern fn <name> [<T0> <T1> ...] -> <RetTy>`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ExternFnDecl {
+    pub name: String,
+    pub params: Vec<SysType>,
+    pub ret_ty: Option<ScalarType>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SysModule {
     pub schemas: Vec<SchemaDef>,
     pub cells: Vec<ReflexCell>,
+    pub extern_fns: Vec<ExternFnDecl>,
     pub functions: Vec<Function>,
 }

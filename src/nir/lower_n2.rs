@@ -13,12 +13,12 @@
 use std::collections::HashMap;
 
 use crate::nir::ir::{
-    BlockId, NirBinOp, NirBlock, NirConst, NirDialect, NirFunction, NirInst, NirLoopHint,
-    NirLoopKind, NirModule, NirOperand, NirParam, NirSchema, NirSchemaField, NirSlot,
+    BlockId, NirBinOp, NirBlock, NirConst, NirDialect, NirExternFn, NirFunction, NirInst,
+    NirLoopHint, NirLoopKind, NirModule, NirOperand, NirParam, NirSchema, NirSchemaField, NirSlot,
     NirTerminator, NirType, NirUnaryOp, SlotId, ValueId,
 };
 use crate::sys::ast::{
-    f32_to_bf16_bits, f32_to_f16_bits, BinAluOp, CmpOp, Function, Operand, Param, ReduceKind, Rhs,
+    f32_to_bf16_bits, f32_to_f16_bits, BinAluOp, CmpOp, Function, Operand, ReduceKind, Rhs,
     ScalarType, Stmt, SysModule, SysType, UnaryAluOp,
 };
 
@@ -41,11 +41,42 @@ pub fn lower_n2_module(module: &SysModule) -> Result<NirModule, String> {
         })
         .collect();
 
-    let fn_sigs: HashMap<&str, (&[Param], &SysType)> = module
-        .functions
+    let extern_fns: Vec<NirExternFn> = module
+        .extern_fns
         .iter()
-        .map(|f| (f.name.as_str(), (f.params.as_slice(), &f.ret_type)))
+        .map(|e| NirExternFn {
+            name: e.name.clone(),
+            params: e.params.iter().map(lower_sys_type).collect(),
+            ret_type: match e.ret_ty {
+                Some(s) => NirType::Scalar(s),
+                None => NirType::Void,
+            },
+        })
         .collect();
+
+    let mut fn_sigs: HashMap<&str, (Vec<SysType>, SysType)> =
+        HashMap::with_capacity(module.functions.len() + module.extern_fns.len());
+    for f in &module.functions {
+        fn_sigs.insert(
+            f.name.as_str(),
+            (
+                f.params.iter().map(|p| p.ty.clone()).collect(),
+                f.ret_type.clone(),
+            ),
+        );
+    }
+    for e in &module.extern_fns {
+        fn_sigs.insert(
+            e.name.as_str(),
+            (
+                e.params.clone(),
+                match e.ret_ty {
+                    Some(s) => SysType::Scalar(s),
+                    None => SysType::Void,
+                },
+            ),
+        );
+    }
 
     let mut functions = Vec::with_capacity(module.functions.len());
     for func in &module.functions {
@@ -59,6 +90,7 @@ pub fn lower_n2_module(module: &SysModule) -> Result<NirModule, String> {
         dialect: NirDialect::SystemsN2,
         schemas,
         cells: module.cells.clone(),
+        extern_fns,
         functions,
         entry,
     };
@@ -164,11 +196,11 @@ struct N2FnBuilder<'a> {
     terminated: bool,
     bindings: HashMap<u32, RegBinding>,
     loop_stack: Vec<LoopTargets>,
-    fn_sigs: &'a HashMap<&'a str, (&'a [Param], &'a SysType)>,
+    fn_sigs: &'a HashMap<&'a str, (Vec<SysType>, SysType)>,
 }
 
 impl<'a> N2FnBuilder<'a> {
-    fn new(func: &Function, fn_sigs: &'a HashMap<&'a str, (&'a [Param], &'a SysType)>) -> Self {
+    fn new(func: &Function, fn_sigs: &'a HashMap<&'a str, (Vec<SysType>, SysType)>) -> Self {
         let mut params = Vec::with_capacity(func.params.len());
         let mut value_types = Vec::with_capacity(func.params.len());
         let mut bindings = HashMap::with_capacity(func.params.len() * 2);
@@ -618,7 +650,7 @@ impl<'a> N2FnBuilder<'a> {
                     .insert(*dst_reg, RegBinding::Value(ok_val, ok_ty));
             }
             Stmt::CallVoid { callee, args } => {
-                let (callee_params, _) = *self.fn_sigs.get(callee.as_str()).ok_or_else(|| {
+                let (callee_params, _) = self.fn_sigs.get(callee.as_str()).ok_or_else(|| {
                     format!(
                         "!N2 lowering error in `{}`: call to undefined function `{callee}`",
                         self.name
@@ -633,8 +665,8 @@ impl<'a> N2FnBuilder<'a> {
                     ));
                 }
                 let mut nir_args = Vec::with_capacity(args.len());
-                for (arg, param) in args.iter().zip(callee_params.iter()) {
-                    let p_ty = lower_sys_type(&param.ty);
+                for (arg, param_ty) in args.iter().zip(callee_params.iter()) {
+                    let p_ty = lower_sys_type(param_ty);
                     nir_args.push(self.lower_operand_typed(arg, &p_ty)?);
                 }
                 self.emit(NirInst::Call {
@@ -1286,7 +1318,7 @@ impl<'a> N2FnBuilder<'a> {
                 self.bindings.insert(reg, RegBinding::Value(dst, dst_ty));
             }
             Rhs::Call { callee, args } => {
-                let (callee_params, _) = *self.fn_sigs.get(callee.as_str()).ok_or_else(|| {
+                let (callee_params, _) = self.fn_sigs.get(callee.as_str()).ok_or_else(|| {
                     format!(
                         "!N2 lowering error in `{}`: call to undefined function `{callee}`",
                         self.name
@@ -1301,8 +1333,8 @@ impl<'a> N2FnBuilder<'a> {
                     ));
                 }
                 let mut nir_args = Vec::with_capacity(args.len());
-                for (arg, param) in args.iter().zip(callee_params.iter()) {
-                    let p_ty = lower_sys_type(&param.ty);
+                for (arg, param_ty) in args.iter().zip(callee_params.iter()) {
+                    let p_ty = lower_sys_type(param_ty);
                     nir_args.push(self.lower_operand_typed(arg, &p_ty)?);
                 }
                 if dst_ty == NirType::Void {

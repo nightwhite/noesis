@@ -912,6 +912,7 @@ fn noeb_v2_preserves_all_scalar_const_variants_and_high_value_ids_losslessly() {
         dialect: NirDialect::SystemsN2,
         schemas: Vec::new(),
         cells: Vec::new(),
+        extern_fns: Vec::new(),
         functions: vec![func],
         entry: Some(0),
     };

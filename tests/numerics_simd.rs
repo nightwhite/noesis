@@ -648,6 +648,7 @@ fn invalid_alignment_rejected_at_parse_and_prover() {
             }],
         }],
         cells: vec![],
+        extern_fns: vec![],
         functions: vec![Function {
             name: "f".to_string(),
             params: vec![],

@@ -15,6 +15,7 @@ pub struct ModuleDecls {
     intrinsics: BTreeSet<String>,
     libm_decls: BTreeSet<String>,
     libc_alloc_decls: BTreeSet<String>,
+    extern_decls: BTreeSet<String>,
     pub uses_libm: bool,
     pub uses_libc_alloc: bool,
     pub need_f16: bool,
@@ -45,6 +46,11 @@ impl ModuleDecls {
     pub fn add_libc_alloc(&mut self, decl: impl Into<String>) {
         self.uses_libc_alloc = true;
         self.libc_alloc_decls.insert(decl.into());
+    }
+
+    /// Registers an unmangled C-ABI `extern fn` or runtime declaration.
+    pub fn add_extern(&mut self, decl: impl Into<String>) {
+        self.extern_decls.insert(decl.into());
     }
 
     pub fn require_f16(&mut self) {
@@ -83,7 +89,8 @@ impl ModuleDecls {
     pub fn emit_into(&self, out: &mut String, target: TargetTriple) {
         let has_decls = !self.intrinsics.is_empty()
             || !self.libm_decls.is_empty()
-            || !self.libc_alloc_decls.is_empty();
+            || !self.libc_alloc_decls.is_empty()
+            || !self.extern_decls.is_empty();
 
         if has_decls {
             out.push_str("; --- External & Intrinsic Declarations ---\n");
@@ -96,6 +103,10 @@ impl ModuleDecls {
                 out.push('\n');
             }
             for d in &self.libc_alloc_decls {
+                out.push_str(d);
+                out.push('\n');
+            }
+            for d in &self.extern_decls {
                 out.push_str(d);
                 out.push('\n');
             }
