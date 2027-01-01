@@ -31,8 +31,30 @@ jobs:
   verify:
     name: Pre-Release Quality & Launch Kit Gate
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        env:
+          REQUEST_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$REQUEST_TAG" ]; then
+            TAG="$REQUEST_TAG"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="v$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
+          case "$TAG" in
+            v|*[!A-Za-z0-9._-]*) echo "Invalid release tag" >&2; exit 1 ;;
+            v*) ;;
+            *) echo "Expected a v-prefixed tag" >&2; exit 1 ;;
+          esac
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -43,22 +65,18 @@ jobs:
       - name: Verify embedded SKILL.md and launch kit tests
         run: |
           test -f skills/noesis/SKILL.md
-          cargo test --test launch_kit --verbose
+          cargo test --locked --test launch_kit --test installer_startup --verbose
 
   build:
     name: Build (${{ matrix.target }})
     needs: verify
     runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            archive_ext: tar.gz
-            bin_ext: ""
-            cross_linux_arm64: false
-            can_run_native: true
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             archive_ext: tar.gz
@@ -85,19 +103,6 @@ jobs:
             can_run_native: true
     steps:
       - uses: actions/checkout@v4
-
-      - name: Resolve release tag
-        id: meta
-        shell: bash
-        run: |
-          if [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
-          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-          else
-            TAG="v$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-          fi
-          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
 
       - name: Install Rust target (${{ matrix.target }})
         uses: dtolnay/rust-toolchain@stable
@@ -130,7 +135,6 @@ jobs:
         if: matrix.archive_ext == 'tar.gz'
         shell: bash
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           STAGE="dist/noesis-${TAG}-${{ matrix.target }}"
           mkdir -p "${STAGE}/skills/noesis"
           cp "target/${{ matrix.target }}/release/noesis" "${STAGE}/noesis"
@@ -144,7 +148,7 @@ jobs:
         if: matrix.archive_ext == 'zip'
         shell: pwsh
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
+          $tag = $env:TAG
           $name = "noesis-$tag-${{ matrix.target }}"
           $stage = "dist\$name"
           New-Item -ItemType Directory -Force -Path "$stage\skills\noesis" | Out-Null
@@ -161,10 +165,19 @@ jobs:
           path: release-assets/*
           if-no-files-found: error
 
+  linux-package:
+    name: Gate the x86_64-unknown-linux-gnu release mirror
+    needs: [verify, build]
+    uses: ./.github/workflows/linux-package-pr.yml
+    with:
+      tag: ${{ needs.verify.outputs.tag }}
+
   release:
     name: Checksums, Provenance Attestation & GitHub Release
-    needs: build
+    needs: [verify, build, linux-package]
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
     permissions:
       contents: write
       id-token: write
@@ -172,34 +185,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve release tag
-        id: meta
-        run: |
-          if [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
-          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-          else
-            TAG="v$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-          fi
-          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
-
-      - name: Download all 5 target archives
+      - name: Download other target archives
         uses: actions/download-artifact@v4
         with:
           pattern: release-*
           path: release-assets
           merge-multiple: true
 
-      - name: Include POSIX cross-platform installer
-        run: |
-          cp scripts/install.sh release-assets/install.sh
-          chmod 755 release-assets/install.sh
+      - name: Download the exact installer, GNU x64 archive and manifest both distros consumed
+        uses: actions/download-artifact@v4
+        with:
+          name: gated-linux-x64-mirror
+          path: release-assets
 
-      - name: Generate SHA256SUMS.txt
-        run: |
-          cd release-assets
-          sha256sum noesis-*.tar.gz noesis-*.zip install.sh | tee SHA256SUMS.txt
+      - name: Verify all staged bytes against the gated SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum --check --strict SHA256SUMS.txt
 
       - name: Install Cosign for keyless OIDC artifact signing
         uses: sigstore/cosign-installer@v3
@@ -225,7 +226,6 @@ jobs:
 
       - name: Generate release notes
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           cat > release-notes.md <<EOF
           ## Noesis (\`Νόησις\`) ${TAG}
 
@@ -261,7 +261,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           PRERELEASE_FLAG=""
           if [ "${{ inputs.prerelease }}" = "true" ] || echo "${TAG}" | grep -qE -- '-(alpha|beta|rc)'; then
             PRERELEASE_FLAG="--prerelease"
