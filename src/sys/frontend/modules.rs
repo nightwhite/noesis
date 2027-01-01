@@ -2394,6 +2394,7 @@ mod linked_raii_tests {
         let linked = p.resolve(root).unwrap_or_else(|e| panic!("{}", e.error));
         let module = parse_sys_noe(&linked.text).unwrap();
         let e = verify_sys_module(&module).unwrap_err().to_string();
-        assert!(e.contains("noesis_str_len"), "{e}");
+        let wrong_arity = "callee `noesis_str_len` expects 1 args, got 0";
+        assert!(e.contains(wrong_arity), "{e}");
     }
 }

@@ -2239,6 +2239,20 @@ fn m13_linked_raii_extern_entrypoints() {
         fs::create_dir_all(dep.parent().unwrap()).unwrap();
         fs::write(&entry, main).unwrap();
         let path = JsonValue::from(entry.to_str().unwrap());
+        // A display path is not file authority. Establish the inline-only result
+        // before the dependency exists, then compare it after every dependency edit.
+        let inline_args = vec![("source", main.into()), ("path", path.clone())];
+        let inline = call(inline_args.clone());
+        assert_eq!(inline.get("ok").unwrap().as_bool(), Some(false));
+        assert_eq!(inline.get("path").unwrap().as_str(), entry.to_str());
+        let ds = inline.get("diagnostics").unwrap().as_array().unwrap();
+        assert_eq!(ds.len(), 1);
+        assert_eq!(ds[0].get("code").unwrap().as_str(), Some("E1001"));
+        assert_eq!(ds[0].get("phase").unwrap().as_str(), Some("parse"));
+        assert_eq!(ds[0].get("line").unwrap().as_usize(), Some(2));
+        let message = ds[0].get("message").unwrap().as_str().unwrap();
+        let unresolved_import = "unexpected top-level token `use`";
+        assert!(message.contains(unresolved_import), "{message}");
         for (extra, line) in [("", 8), ("// padding\n\n", 10)] {
             for valid in [true, false] {
                 let stmt = if valid { "ret 0" } else { "ret a[i]" };
@@ -2250,6 +2264,7 @@ fn m13_linked_raii_extern_entrypoints() {
                 let r = report(&json);
                 let args = vec![("path", path.clone())];
                 assert_eq!(call(args.clone()), r);
+                assert_eq!(call(inline_args.clone()), inline);
                 let ds = r.get("diagnostics").unwrap().as_array().unwrap();
                 let matches_result = if valid {
                     ds.is_empty()
@@ -2272,7 +2287,7 @@ fn m13_linked_raii_extern_entrypoints() {
                             .unwrap()
                             .as_str()
                             .unwrap()
-                            .contains("UNPROVEN BOUNDS")
+                            .contains("UNPROVEN BOUNDS on `ld ")
                         && String::from_utf8_lossy(&human.stderr)
                             .contains(&format!("{}:{line}: E3001", dep.display()))
                 };
@@ -2293,8 +2308,6 @@ fn m13_linked_raii_extern_entrypoints() {
                 assert_eq!(fs::read_to_string(&dep).unwrap(), src);
             }
         }
-        let inline = call(vec![("source", main.into()), ("path", path)]);
-        assert_eq!(inline.get("ok").unwrap().as_bool(), Some(false));
         fs::remove_dir_all(dir).unwrap();
     }
     client.shutdown();
