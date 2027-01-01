@@ -291,7 +291,7 @@ def run(args):
     import json
     import uuid
     from . import compile_registration as reg
-    from .validation import equal, profile_errors
+    from .validation import equal, profile_errors, sha
     args.out.mkdir(parents=True,exist_ok=False)
     manifest=strict_json(args.manifest.read_bytes())
     corpus=fx.corpus()
@@ -302,8 +302,13 @@ def run(args):
     controls=[]
     registered_cases=corpus["cases"]
     prereg=None
+    runner_revision=None
     check={"ok":False,"reason":"registration not verified"}
     try:
+        revision = git("rev-parse","HEAD").decode().strip()
+        if not sha(revision,40):
+            raise ValueError("cannot resolve runner Git revision")
+        runner_revision = revision
         if (manifest.get("schema")!="noesis.compile-registration/1" or
                 not equal(manifest["registration_required"],False)):
             raise ValueError("unregistered host: freeze and commit an approved compile host registration first")
@@ -336,9 +341,13 @@ def run(args):
             raise ValueError("failed untimed controls: "+", ".join(failed))
         check={"ok":True,"reason":None}
     except (OSError,ValueError,TypeError,KeyError,ImportError,subprocess.SubprocessError) as exc:
-        check={"ok":False,"reason":str(exc)}
+        reason=str(exc)
+        stderr=getattr(exc,"stderr",None)
+        if stderr:
+            reason += ": " + (stderr.decode(errors="replace") if isinstance(stderr,bytes) else str(stderr)).strip()
+        check={"ok":False,"reason":reason}
     header={"type":"header","schema":replay.SCHEMA,"track":"compile","kind":args.mode,"run":str(uuid.uuid4()),
-            "timestamp":datetime.now(timezone.utc).isoformat(),"runner_revision":git("rev-parse","HEAD").decode().strip(),
+            "timestamp":datetime.now(timezone.utc).isoformat(),"runner_revision":runner_revision,
             "manifest_sha256":fingerprint(args.manifest),"manifest_revision":prereg,"protocol_sha256":replay.PROTOCOL_DIGEST,
             "profile":manifest.get("profile"),"preflight":check}
     (args.out/"controls.json").write_text(json.dumps(controls,indent=2)+"\n")
@@ -376,4 +385,3 @@ def main():
 
 if __name__=="__main__":
     raise SystemExit(main())
-

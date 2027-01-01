@@ -38,8 +38,8 @@ class CompileProvenance(unittest.TestCase):
                 "runner_revision":"a"*40,"manifest_revision":"b"*40,"manifest_sha256":"f"*64,
                 "protocol_sha256":replay.PROTOCOL_DIGEST}
         def fake(cid,lang,mode,work,timeout,*,tool):
-            return {"status":"ok","reason":None,"elapsed_ns":10,"command":cr.command(lang,tool,work),
-                    "details":{"actual_sha256":cr.case_spec(cid)["oracles"][mode]}}
+            return {"status":"ok","reason":None,"elapsed_ns":15 if mode.endswith("edit") else 10,"command":cr.command(lang,tool,work),
+                    "details":{"build_wall_ns":10,"artifact_verified_ns":15,"actual_sha256":cr.case_spec(cid)["oracles"][mode]}}
         paths={"rust":"/actual/rustc","noesis":"/actual/noesis"}
         with tempfile.TemporaryDirectory() as tmp:
             rows=list(cr.collect(manifest,header,Path(tmp),paths,fake))
@@ -88,3 +88,33 @@ class CompileProvenance(unittest.TestCase):
             self.assertIn("mode differs",rows[0]["preflight"]["reason"])
             self.assertTrue(all(x["status"]=="not_run" for x in rows[1:]))
 
+    def test_git_128_retains_failed_cohort_and_diagnostic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wd=Path(tmp); a=SimpleNamespace(manifest=fx.MANIFEST,mode="smoke",noesis=Path("/usr/bin/true"),
+                                             rustc=Path("/usr/bin/true"),out=wd/"run")
+            failure=subprocess.CalledProcessError(128,["git","rev-parse"],stderr=b"fatal: detected dubious ownership")
+            with patch.object(cr,"git",side_effect=failure):
+                self.assertEqual(cr.run(a),1)
+            rows=replay.read_jsonl(a.out/"samples.jsonl")
+            self.assertEqual(len(rows),73)
+            self.assertIn("dubious ownership",rows[0]["preflight"]["reason"])
+            self.assertIsNone(rows[0]["runner_revision"])
+            self.assertTrue(all(r["status"]=="not_run" for r in rows[1:]))
+
+    def test_driver_and_llvm_content_not_just_rustc_launcher(self):
+        self.assertTrue(hasattr(reg,"implementation_libraries"),"missing compiler implementation identity")
+        with tempfile.TemporaryDirectory() as tmp:
+            wd=Path(tmp)
+            driver=wd/"librustc_driver-check.so"; llvm=wd/"libLLVM.so.99"
+            driver.write_bytes(b"driver bytes"); llvm.write_bytes(b"LLVM version one")
+            ldd=f"linux-vdso.so.1 (0x0)\nlibdriver => {driver} (0x0)\nlibllvm => {llvm} (0x1)"
+            with patch.object(reg,"probe",return_value=ldd):
+                first=reg.implementation_libraries("/toolchain/bin/rustc")
+                llvm.write_bytes(b"LLVM changed")
+                second=reg.implementation_libraries("/toolchain/bin/rustc")
+                self.assertEqual(first[str(driver)],second[str(driver)])
+                self.assertNotEqual(first[str(llvm)],second[str(llvm)])
+                llvm.unlink()
+                with self.assertRaises((OSError,ValueError)): reg.implementation_libraries("/toolchain/bin/rustc")
+            with patch.object(reg,"probe",return_value="libdriver => not found"):
+                with self.assertRaises(ValueError): reg.implementation_libraries("/toolchain/bin/rustc")

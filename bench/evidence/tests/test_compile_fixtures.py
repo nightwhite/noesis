@@ -43,4 +43,3 @@ class CompileFixtures(unittest.TestCase):
                             if variant == "invalid":
                                 self.assertIn("-> i64", content)
                                 self.assertIn("true", content)
-

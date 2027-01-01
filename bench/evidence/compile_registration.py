@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 
 def source_hashes():
     files = ["compile_fixtures.py", "compile_registration.py", "compile_runner.py", "v1/compile.json",
-             "build_reference.py", "replay.py", "pairing.py", "validation.py", "v1/protocol.json"]
+             "build_reference.py", "compile_replay.py", "replay.py", "pairing.py", "validation.py", "v1/protocol.json"]
     return {f:fingerprint(HERE/f) for f in files}
 
 
@@ -41,6 +41,31 @@ def tool_fact(path, version_args=()):
     if not native:
         raise ValueError(f"expected native tool, not a script: {path}")
     return {"path":str(path), "sha256":fingerprint(path), "version":probe([path,*version_args,"--version"]).splitlines()[0]}
+
+
+def implementation_libraries(rustc):
+    """Fingerprint actual loader-resolved dependencies under the measured env.
+
+    Bind driver and dynamically linked LLVM (if present), plus loader/system
+    dependencies. Missing/unrecognized paths are unsupported, never eligible.
+    """
+    binary = Path(rustc)
+    lines = probe(["ldd", binary]).splitlines()
+    libs = {}
+    for line in lines:
+        text = line.strip()
+        if re.fullmatch(r"linux-vdso\.so\.1 \(0x[0-9a-fA-F]+\)", text):
+            continue
+        match = re.fullmatch(r"(?:[^ ]+ => )?(/.+?) \(0x[0-9a-fA-F]+\)", text)
+        if not match:
+            raise ValueError("unresolved compiler implementation dependency: "+text)
+        path = Path(match[1]).resolve(strict=True)
+        if not path.is_file():
+            raise ValueError("compiler implementation dependency unavailable: "+str(path))
+        libs[str(path)] = fingerprint(path)
+    if not any(Path(p).name.startswith("librustc_driver") for p in libs):
+        raise ValueError("missing actual rustc driver implementation library")
+    return libs
 
 
 def link_profile(rust, clang):
@@ -99,6 +124,7 @@ def host_profile(noesis, rustc, receipt, cpu, kind):
     from .build_reference import rustc_identity, verify_receipt
     rust=rustc_identity(Path(rustc))
     verify_receipt(receipt, Path(noesis), rust)
+    rust["implementation_libraries"] = implementation_libraries(rust["path"])
     if platform.system()!="Linux" or platform.machine()!="x86_64" or cpu not in os.sched_getaffinity(0):
         raise ValueError("requires registered Linux x86-64 CPU affinity")
     data=next((s for s in Path("/proc/cpuinfo").read_text().split("\n\n")
@@ -166,4 +192,3 @@ def main():
 
 if __name__=="__main__":
     main()
-

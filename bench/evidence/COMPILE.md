@@ -41,7 +41,14 @@ Probe, build and program argv/exits/streams, source and artifact digests, cache
 file counts and the Noesis cache report are preserved. Rust incremental files
 being present does not prove an individual query cache hit. Noesis prefers
 512-bit vectors; rustc uses its native cost model and links the Rust runtime.
-Host profile records driver, linker, target and library fingerprints. No claim
+Host profile records the actual rustc driver behind any launcher, all loader-resolved
+implementation libraries (including dynamic LLVM when present), linker, target and
+linked standard library fingerprints. Missing or changed implementation identity
+blocks the registered run. The common reducer independently checks both compile
+clock values and their ordering; edit latency must equal verified-artifact time
+and clean/no-op latency must equal driver time. Its compile-only dispatch preserves
+the shared protocol bytes. The inherited runtime corpus's replay code hash changes
+accordingly; previous runtime smoke refers to its own prior reducer digest. No claim
 is made about compiler process-tree peak RSS or physical I/O: both are marked
 unmeasured.
 
@@ -85,4 +92,3 @@ dedicated stable host outside CI. Full uses three warmups and thirty measured
 pairs per case/mode, seed 106. These 792 observations are not pooled across
 scenarios, targets, hosts or tracks. No performance claim until independent
 replay, rerun and review of actual full evidence.
-

@@ -80,4 +80,3 @@ print('target=x86_64-pc-linux-gnu, backend=llvm, cache='+('off' if flag=='off' e
                 control=self.run_case(mode,control=True)
                 self.assertEqual(control["ok"], expected, control)
                 self.assertTrue(control["prime"]["program"]["exit_code"]==14)
-

@@ -99,4 +99,3 @@ def corpus():
             "limits": {"seconds_per_member": 120, "address_space_bytes_per_process": 2**31},
             "endpoints": {m:"artifact_verified_ns" if m.endswith("edit") else "build_wall_ns" for m in MODES},
             "cases": cases}
-

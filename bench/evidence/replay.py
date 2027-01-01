@@ -107,6 +107,9 @@ def member_errors(row, header, context, case, mode, order, lang):
                 ((integer(v) and entry.get("reason") is None) or
                  (v is None and text(entry.get("reason"))))):
             errors.append(f"invalid metric: {name}")
+    if header.get("track") == "compile":
+        from .compile_replay import compile_member_errors
+        errors.extend(compile_member_errors(row, header, mode))
     return errors
 
 

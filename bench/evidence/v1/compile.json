@@ -679,7 +679,7 @@
     "warm_edit": "artifact_verified_ns",
     "warm_noop": "build_wall_ns"
   },
-  "generator_sha256": "e7b0d2979a8834d62ad0a657744bfcc6aa5feaceebb371a6f073849e5daf100d",
+  "generator_sha256": "370164b5c48280531ed899123221af9bbb7cbadf37a3e583affcc6c2ad4aa49d",
   "limits": {
     "address_space_bytes_per_process": 2147483648,
     "seconds_per_member": 120
