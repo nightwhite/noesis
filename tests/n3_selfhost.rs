@@ -15,6 +15,7 @@ use noesis::selfhost::compile_and_load_n2_zero_llvm;
 use noesis::selfhost::n3_selfhost::{
     load_stage2_n3_compiler, run_n3_selfhost_bootstrap, N3_SELFHOST_SOURCE,
 };
+use noesis::selfhost::native::compile_n2_zero_llvm_so_with_cache;
 use noesis::sys::frontend::n3::is_n3_source;
 use noesis::sys::{parse_sys_noe, verify_sys_module};
 
@@ -122,6 +123,53 @@ pub fn weighted_score(a: i64, b: i64, flag: bool) -> i64 {
     let b = [5.0f32, 6.0, 7.0, 8.0];
     let dot = unsafe { f_dot(a.as_ptr(), a.len(), b.as_ptr(), b.len()) };
     assert!((dot - 70.0).abs() < 1e-5, "expected 70.0, got {dot}");
+
+    // Same Stage-2 ELF and exact integer-valued oracle on the native CPU and, in
+    // CI, a Haswell guest. Compile on the host, not inside the emulator.
+    #[cfg(target_arch = "x86_64")]
+    let capable = std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512dq");
+    #[cfg(not(target_arch = "x86_64"))]
+    let capable = false;
+    // The focused CI cold/warm runs use a dedicated on-disk artifact cache.
+    // Check its actual cache report and execute its materialized ELF, not just
+    // a fresh library produced by the same compiler.
+    let probe_path = match std::env::var("NOESIS_TEST_N3_ARTIFACT_CACHE") {
+        Ok(mode) => {
+            let warm = match mode.as_str() {
+                "cold" => false,
+                "warm" => true,
+                _ => panic!("unknown N3 artifact cache expectation: {mode}"),
+            };
+            let root = std::env::var_os("NOESIS_CACHE_DIR").expect("isolated N3 cache root");
+            let cache = std::path::PathBuf::from(root).join("n3-user-kernel");
+            let out = cache.join("dot.so");
+            let report = compile_n2_zero_llvm_so_with_cache(&n2, &out, Some(&cache), true)
+                .expect("compile persisted Stage-2 kernel ELF");
+            assert_eq!(report.stage2_cache_hit, warm);
+            assert_eq!(report.artifact_cache_hit, warm);
+            let persisted = std::fs::read(&out).expect("read materialized Stage-2 kernel ELF");
+            assert_eq!(
+                persisted.as_slice(),
+                lib.elf_so_bytes(),
+                "cached and freshly emitted user kernels must have identical ELF bytes"
+            );
+            println!(
+                "N3 user-kernel cache expected={mode}: stage2_hit={} artifact_hit={}",
+                report.stage2_cache_hit, report.artifact_cache_hit
+            );
+            out
+        }
+        Err(std::env::VarError::NotPresent) => lib.so_path().to_path_buf(),
+        Err(e) => panic!("invalid N3 artifact cache expectation: {e}"),
+    };
+    let status = std::process::Command::new("/usr/bin/python3")
+        .arg("tests/fixtures/native_cpu/dot.py")
+        .arg(probe_path)
+        .arg(if capable { "vector" } else { "scalar" })
+        .status()
+        .expect("execute native and guest dot-product probes");
+    assert!(status.success(), "dot-product probe failed: {status}");
 
     // 2. sum_to
     let f_sum: unsafe extern "C" fn(usize) -> usize =
