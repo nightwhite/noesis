@@ -184,7 +184,10 @@ fn stage2_zero_llvm_compiles_and_matches_systems_kernels_parity() {
         .arg(lib.so_path())
         .status()
         .expect("run Q8 CPU probe-count regression");
-    assert!(probe.success(), "Q8 CPU probe-count regression failed: {probe}");
+    assert!(
+        probe.success(),
+        "Q8 CPU probe-count regression failed: {probe}"
+    );
 
     unsafe {
         // 3a. `q8_batch_rerank`

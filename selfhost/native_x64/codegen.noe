@@ -100,6 +100,7 @@ use opt_regalloc is_pow2_shift
 use opt_regalloc analyze_function
 use opt_regalloc classify_reduce_loop
 
+use simd_emit simd_memo_init
 use simd_emit simd_guard_or_scalar
 use simd_emit emit_reduce_simd
 
@@ -2248,6 +2249,7 @@ pub fn compile_native_fn %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:mut<usize> %4:ro<
   st %2 23 %43
   st %2 24 %44
   call cg_emit_prologue %1 %2 %6 %10
+  call simd_memo_init %1 %2
 
   // Main statement lowering loop until matching function `end` (at `st[25] == 0`).
   var %45:usize = 0 // done flag
@@ -2746,7 +2748,7 @@ pub fn compile_native_fn %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:mut<usize> %4:ro<
               %296:bool = ne %295 0
               if_cond %296
                 %319:usize = call fresh_lbl %2 // scalar_entry
-                call simd_guard_or_scalar %1 %2 %9 %6 %11 %295 %319
+                call simd_guard_or_scalar %1 %2 %8 %9 %6 %11 %295 %319
                 %297:bool = call emit_reduce_simd %1 %2 %8 %9 %6 %11
                 if_cond %297
                   call cg_jmp_lbl %1 %2 %9 %305

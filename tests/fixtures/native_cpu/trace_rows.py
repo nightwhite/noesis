@@ -26,6 +26,7 @@ def probe_counts(log, base, size):
             address = int(insn[1], 16)
             if current is None:
                 current = address
+                blocks.pop(current, None)
             if base <= current < base + size and insn[2] in ("cpuid", "xgetbv"):
                 a, b = blocks.get(current, (0, 0))
                 blocks[current] = (a + (insn[2] == "cpuid"), b + (insn[2] == "xgetbv"))
@@ -52,10 +53,21 @@ with tempfile.TemporaryDirectory(prefix="noesis-cpu-rows-") as tmp:
         trace = tmp / "trace.log"
         out = run([qemu, "-cpu", "Haswell", "-d", "in_asm,exec,nochain", "-D",
                    str(trace), str(runner), str(lib)])
-        base = int(out.strip().split("=")[1], 16)
+        base = int(re.search(r"q8=(0x[0-9a-f]+)", out)[1], 16)
+        feature = re.search(r"leaf1=([0-9a-f]+) leaf7=([0-9a-f]+) xcr0=([0-9a-f]+)", out)
+        leaf1, leaf7, xcr0 = (int(value, 16) for value in feature.groups())
+        assert leaf1 & 0x1c000000 == 0x1c000000
+        assert leaf7 & 0x40030000 == 0 and xcr0 == 7
         counts = probe_counts(trace, base, size)
         # Two invocations of eight full-vector rows, plus two tiny calls:
         # each full invocation probes leaf 0, leaf 1, then XCR0 once. Haswell
         # has XCR0=7 (no enabled ZMM state), so it never probes leaf 7 here.
         assert counts == (4, 2), f"expected once per invocation, got CPUID/XGETBV {counts}"
         print(f"Q8 Haswell CPUID/XGETBV counts = {counts}")
+
+        for cpu in ("Haswell,-xsave", "qemu64"):
+            out = run([qemu, "-cpu", cpu, str(runner), str(lib)])
+            feature = re.search(r"leaf1=([0-9a-f]+) leaf7=([0-9a-f]+) xcr0=([0-9a-f]+)", out)
+            leaf1, leaf7, xcr0 = (int(value, 16) for value in feature.groups())
+            assert leaf1 & 0x0c000000 == 0
+            assert leaf7 & 0x40030000 == 0 and xcr0 == 0

@@ -811,40 +811,102 @@ fn emit_f32_dot_simd %0:mut<u8> %1:mut<usize> %2:mut<usize> %3:mut<usize> %4:ro<
   ret true
 end
 
+// The analyzer reserves the last 8-byte frame slot for functions containing
+// reduce_add. This slot is below all vreg homes and the saved GPRs, and is
+// private to this generated function invocation (no global or compile-host state).
+fn simd_memo_disp %0:ro<usize> -> i32
+  %1:usize = len %0
+  guard <= 32 %1
+  %2:usize = ld %0 13 // total frame_slots, including the memo
+  %3:usize = ld %0 18 // saved_count
+  %4:usize = add %2 %3
+  %5:usize = mul %4 8
+  %6:i64 = cast i64 %5
+  %7:i64 = neg %6
+  %8:i32 = cast i32 %7
+  ret %8
+end
+
+pub fn simd_memo_init %0:mut<u8> %1:mut<usize> -> void
+  %2:usize = len %1
+  guard <= 32 %2
+  %3:usize = ld %1 26
+  %4:bool = ne %3 0
+  if_cond %4
+    %5:i32 = call simd_memo_disp %1
+    call x64_mov_ri32 %0 %1 0 0
+    call x64_store64 %0 %1 5 %5 0
+  end
+  ret
+end
+
 // Branch to the ordinary scalar reduction unless this execution CPU and OS can
-// run the entire selected kernel. The ELF is portable across hosts and cache
-// hits; the compiler machine's feature bits are NOT an execution contract.
-pub fn simd_guard_or_scalar %0:mut<u8> %1:mut<usize> %2:mut<usize> %3:ro<u8> %4:ro<usize> %5:usize %6:usize -> void
-  %7:bool = eq %5 3 // byte delimiter scan, all other patterns reduce f32
-  %8:i32 = sel %7 64 16
-  call simd_load_trip %0 %1 %3 %4 0
-  call x64_alu64_ri32 %0 %1 7 0 %8
-  call simd_jcc_lbl %0 %1 %2 0x82 %6 // jb scalar: no complete vector
+// run the entire selected kernel. The first eligible trip discovers capabilities
+// once per invocation; subsequent rows/loops read the private stack memo.
+// As with the check-to-use interval in an ordinary x86 feature check, usable
+// ISA and XCR0 must be consistent across the thread's CPUs during execution.
+// The ELF itself remains portable across hosts and cache hits.
+pub fn simd_guard_or_scalar %0:mut<u8> %1:mut<usize> %2:mut<usize> %3:mut<usize> %4:ro<u8> %5:ro<usize> %6:usize %7:usize -> void
+  %8:bool = eq %6 3 // byte delimiter scan; other patterns reduce f32
+  %9:i32 = sel %8 64 16
+  call simd_load_trip %0 %1 %4 %5 0
+  call x64_alu64_ri32 %0 %1 7 0 %9
+  call simd_jcc_lbl %0 %1 %3 0x82 %7 // jb scalar: no complete vector
+
+  // Eligibility encoding: 0=unknown; 1=probed; bit 1=float; bit 2=byte.
+  %10:i32 = call simd_memo_disp %1
+  %11:usize = call fresh_lbl %1 // memo_known
+  %12:usize = call fresh_lbl %1 // store_memo
+  %13:usize = call fresh_lbl %1 // check_byte
+  call x64_load64 %0 %1 8 5 %10
+  call x64_test64_rr %0 %1 8 8
+  call simd_jcc_lbl %0 %1 %3 0x85 %11 // jne memo_known
+  call x64_mov_ri32 %0 %1 8 1
 
   call x64_cpuid %0 %1 0
   call x64_alu64_ri32 %0 %1 7 0 7
-  call simd_jcc_lbl %0 %1 %2 0x82 %6 // leaf 7 is unavailable
+  call simd_jcc_lbl %0 %1 %3 0x82 %12 // leaf 7 is unavailable
 
-  // Leaf 1 ECX: XSAVE (26), OSXSAVE (27), AVX (28); delimiter also uses POPCNT (23).
-  %9:i32 = sel %7 0x1C800000 0x1C000000
+  // Leaf 1 ECX: XSAVE (26), OSXSAVE (27), AVX (28); save POPCNT (23)
+  // in R9 before XGETBV/CPUID overwrite ECX.
   call x64_cpuid %0 %1 1
-  call x64_alu64_ri32 %0 %1 4 1 %9
-  call x64_alu64_ri32 %0 %1 7 1 %9
-  call simd_jcc_lbl %0 %1 %2 0x85 %6
+  call x64_mov32_rr %0 %1 9 1
+  call x64_alu64_ri32 %0 %1 4 9 0x00800000
+  call x64_alu64_ri32 %0 %1 4 1 0x1C000000
+  call x64_alu64_ri32 %0 %1 7 1 0x1C000000
+  call simd_jcc_lbl %0 %1 %3 0x85 %12
 
   // OS has enabled XMM/YMM, opmask, upper ZMM and high 16 ZMM registers.
   call x64_read_xcr0 %0 %1
   call x64_alu64_ri32 %0 %1 4 0 0xE6
   call x64_alu64_ri32 %0 %1 7 0 0xE6
-  call simd_jcc_lbl %0 %1 %2 0x85 %6
+  call simd_jcc_lbl %0 %1 %3 0x85 %12
 
-  // Leaf 7 EBX: F (16) + BW (30) for byte/mask operations, or F + DQ (17)
-  // for all three floating-point paths (VEXTRACTF32X8 in avx512_hsum_f32).
-  %10:i32 = sel %7 0x40010000 0x00030000
+  // Leaf 7 EBX: F (16) + DQ (17) for all float kernels (VEXTRACTF32X8).
+  // Keep R11 intact for the independent byte-mask check below.
   call x64_cpuid %0 %1 7
-  call x64_alu64_ri32 %0 %1 4 11 %10
-  call x64_alu64_ri32 %0 %1 7 11 %10
-  call simd_jcc_lbl %0 %1 %2 0x85 %6
+  call x64_mov32_rr %0 %1 0 11
+  call x64_alu64_ri32 %0 %1 4 0 0x00030000
+  call x64_alu64_ri32 %0 %1 7 0 0x00030000
+  call simd_jcc_lbl %0 %1 %3 0x85 %13
+  call x64_alu64_ri32 %0 %1 1 8 2 // or float bit
+  %14:usize = call buf_pos %1
+  call lbl_bind %2 %13 %14
+  // Byte-mask operations need F + BW (30) in addition to POPCNT.
+  call x64_test64_rr %0 %1 9 9
+  call simd_jcc_lbl %0 %1 %3 0x84 %12
+  call x64_alu64_ri32 %0 %1 4 11 0x40010000
+  call x64_alu64_ri32 %0 %1 7 11 0x40010000
+  call simd_jcc_lbl %0 %1 %3 0x85 %12
+  call x64_alu64_ri32 %0 %1 1 8 4 // or byte bit
+  %15:usize = call buf_pos %1
+  call lbl_bind %2 %12 %15
+  call x64_store64 %0 %1 5 %10 8
+  %16:usize = call buf_pos %1
+  call lbl_bind %2 %11 %16
+  %17:i32 = sel %8 4 2
+  call x64_alu64_ri32 %0 %1 4 8 %17
+  call simd_jcc_lbl %0 %1 %3 0x84 %7 // je scalar: required bit absent
   ret
 end
 
