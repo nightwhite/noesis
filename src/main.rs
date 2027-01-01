@@ -363,8 +363,14 @@ fn cmd_check(args: &[String]) -> Result<(), CliError> {
     if noesis::sys::frontend::n3::is_n3_source(&src) {
         let report = check_n3_file_report(Path::new(path), &src);
         if let Some(d) = report.diagnostics.first() {
-            let location = d.line.map_or_else(|| report.path.clone(), |line| format!("{}:{line}", report.path));
-            return Err(CliError::Message(format!("{location}: {}: {}", d.code, d.message)));
+            let location = d.line.map_or_else(
+                || report.path.clone(),
+                |line| format!("{}:{line}", report.path),
+            );
+            return Err(CliError::Message(format!(
+                "{location}: {}: {}",
+                d.code, d.message
+            )));
         }
         println!(
             "OK (`!N3 -> !N2` systems module `{path}`): {} function(s) verified, {} bounds check(s) statically eliminated, 0 `unsafe`.",

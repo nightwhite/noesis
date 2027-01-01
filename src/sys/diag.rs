@@ -3150,7 +3150,9 @@ fn check_n2_text(path: String, src: &str) -> CheckReport {
         Ok(module) => match verify_sys_module(&module) {
             Ok(cert) => CheckReport::ok_n2(path, &cert),
             Err(err) => CheckReport::err(
-                "!N2", path, Diagnostic::from_proof_error_with_source(&err, src, &module),
+                "!N2",
+                path,
+                Diagnostic::from_proof_error_with_source(&err, src, &module),
             ),
         },
         Err(err) => CheckReport::err("!N2", path, Diagnostic::from_sys_parse_error(&err)),
@@ -3158,17 +3160,24 @@ fn check_n2_text(path: String, src: &str) -> CheckReport {
 }
 
 fn n3_frontend_error(path: String, error: crate::sys::frontend::FrontendError) -> CheckReport {
-    let err = SysParseError { line: error.line.unwrap_or(1), message: error.message };
+    let err = SysParseError {
+        line: error.line.unwrap_or(1),
+        message: error.message,
+    };
     CheckReport::err("!N3", path, Diagnostic::from_sys_parse_error(&err))
 }
 
 fn check_n3_text(path: String, src: &str, entry: Option<&std::path::Path>) -> CheckReport {
-    use crate::sys::frontend::{n3, modules::{FsModuleLoader, resolve_modules}};
+    use crate::sys::frontend::{
+        modules::{resolve_modules, FsModuleLoader},
+        n3,
+    };
     let lowered = match n3::lower_n3_to_n2_with_map(src) {
         Ok(out) => out,
         Err(err) => return n3_frontend_error(path, err),
     };
-    if let Some(entry) = entry.filter(|_| lowered.n2_source.lines().any(|l| l.starts_with("use "))) {
+    if let Some(entry) = entry.filter(|_| lowered.n2_source.lines().any(|l| l.starts_with("use ")))
+    {
         let root = entry.parent().unwrap_or_else(|| std::path::Path::new("."));
         let name = entry.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
         let linked = match resolve_modules(name, &lowered.n2_source, &FsModuleLoader::new(root)) {
@@ -3186,7 +3195,11 @@ fn check_n3_text(path: String, src: &str, entry: Option<&std::path::Path>) -> Ch
     let mut report = check_n2_text(path, &lowered.n2_source);
     report.dialect = "!N3";
     for d in &mut report.diagnostics {
-        if let Some(line) = d.line.and_then(|l| l.checked_sub(1)).and_then(|i| lowered.line_map.get(i)) {
+        if let Some(line) = d
+            .line
+            .and_then(|l| l.checked_sub(1))
+            .and_then(|i| lowered.line_map.get(i))
+        {
             d.line = Some(*line);
         }
         d.message = n3::remap_n2_error_line(&d.message, &lowered.line_map);

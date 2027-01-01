@@ -1784,7 +1784,9 @@ fn mcp_in_process_bad_content_length_returns_parse_error() {
 fn cli_check(p: &std::path::Path, json: bool) -> std::process::Output {
     let mut cmd = Command::new(noesis_bin());
     cmd.arg("check").arg(p);
-    if json { cmd.args(["--diag", "json"]); }
+    if json {
+        cmd.args(["--diag", "json"]);
+    }
     cmd.output().expect("run noesis check")
 }
 
@@ -1802,12 +1804,23 @@ fn m13_cli_accepts_existing_n3_project() {
     let h = cli_check(&p, false);
     let j = cli_check(&p, true);
     assert_eq!(h.status.code(), Some(0));
-    assert_eq!(j.status.code(), Some(0), "{}", String::from_utf8_lossy(&j.stdout));
+    assert_eq!(
+        j.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&j.stdout)
+    );
     let r = report(&j);
     assert_eq!(r.get("ok").unwrap().as_bool(), Some(true));
     assert_eq!(r.get("dialect").unwrap().as_str(), Some("!N3"));
     assert_eq!(r.get("functions_verified").unwrap().as_usize(), Some(2));
-    assert!(r.get("eliminated_bounds_checks").unwrap().as_usize().unwrap() >= 2);
+    assert!(
+        r.get("eliminated_bounds_checks")
+            .unwrap()
+            .as_usize()
+            .unwrap()
+            >= 2
+    );
     assert!(r.get("diagnostics").unwrap().as_array().unwrap().is_empty());
 }
 
@@ -1819,17 +1832,24 @@ fn bad_projects() -> Vec<(PathBuf, PathBuf, usize, &'static str)> {
         (Some(("helper.noe", "!N3\n// malformed expression\npub fn probe() -> u64 {\n ret )\n}\n")), "helper.noe", 4, ""),
         (Some(("helper/mod.noe", "!N3\n// extra source line\npub fn probe(a: ro<u64>, i: usize) -> u64 {\n ret a[i]\n}\n")), "helper/mod.noe", 4, "bounds"),
     ];
-    cases.into_iter().map(|(dep, error_file, line, keyword)| {
-        let dir = unique_tmp_dir("m13_bad_project");
-        let entry = dir.join("main.noe");
-        fs::write(&entry, "!N3\n// spacer\nuse helper probe\npub fn entry() -> u64 {\n ret 0\n}\n").unwrap();
-        if let Some((file, contents)) = dep {
-            let path = dir.join(file);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, contents).unwrap();
-        }
-        (entry, dir.join(error_file), line, keyword)
-    }).collect()
+    cases
+        .into_iter()
+        .map(|(dep, error_file, line, keyword)| {
+            let dir = unique_tmp_dir("m13_bad_project");
+            let entry = dir.join("main.noe");
+            fs::write(
+                &entry,
+                "!N3\n// spacer\nuse helper probe\npub fn entry() -> u64 {\n ret 0\n}\n",
+            )
+            .unwrap();
+            if let Some((file, contents)) = dep {
+                let path = dir.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, contents).unwrap();
+            }
+            (entry, dir.join(error_file), line, keyword)
+        })
+        .collect()
 }
 
 #[test]
@@ -1844,12 +1864,29 @@ fn m13_cli_reports_original_import_locations() {
         let ds = r.get("diagnostics").unwrap().as_array().unwrap();
         assert_eq!(ds.len(), 1);
         assert_eq!(ds[0].get("line").unwrap().as_usize(), Some(line), "{r:?}");
-        assert!(ds[0].get("message").unwrap().as_str().unwrap().to_lowercase().contains(keyword), "{r:?}");
+        assert!(
+            ds[0]
+                .get("message")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .contains(keyword),
+            "{r:?}"
+        );
         if keyword == "bounds" || keyword.is_empty() {
-            let code = if keyword == "bounds" { "E3001" } else { "E1001" };
+            let code = if keyword == "bounds" {
+                "E3001"
+            } else {
+                "E1001"
+            };
             assert_eq!(ds[0].get("code").unwrap().as_str(), Some(code));
         }
-        assert!(String::from_utf8_lossy(&h.stderr).contains(&format!("{}:{}", expected.display(), line)));
+        assert!(String::from_utf8_lossy(&h.stderr).contains(&format!(
+            "{}:{}",
+            expected.display(),
+            line
+        )));
         fs::remove_dir_all(entry.parent().unwrap()).unwrap();
     }
 }
