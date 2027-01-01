@@ -44,16 +44,25 @@ async fn calculate_order_quote(price: i64, qty: i64, tier_bonus: i64) -> i64 {
 
 fn serve_loop(db_path: String, listen_port: i64) -> i64 {
     let db = kv::open(db_path)
+    if db == 0 {
+        io::eprintln("pure_noe_server_storage_open_failed")
+        ret -1
+    }
     let srv = http::listen(listen_port)
     let bound_port = srv.port()
     io::print_i64(bound_port)
 
+    var storage_failed: i64 = 0
     var req_count: i64 = 0
     var recent_quotes: Vec<i64> = Vec::new()
     var route_hits: Map<String, i64> = Map::new()
 
     defer {
-        io::println("pure_noe_server_graceful_shutdown")
+        if storage_failed == 0 {
+            io::println("pure_noe_server_graceful_shutdown")
+        } else {
+            io::eprintln("pure_noe_server_storage_failure")
+        }
     }
 
     while req_count < 100000 {
@@ -107,8 +116,20 @@ fn serve_loop(db_path: String, listen_port: i64) -> i64 {
 
         if path.starts_with("/api/kv/") {
             let key = path.slice(8, path.len())
+            if key.is_null() {
+                // A failed key copy is not a missing key.
+                storage_failed = 1
+                let _rc = req.respond(503, "application/json", "{\"error\":\"storage_resource_failed\"}")
+                break
+            }
             if meth.eq("PUT") {
-                let _prc = db.put(key, body)
+                let prc = db.put(key, body)
+                if prc != 0 {
+                    // Public results cannot distinguish a confirmed rollback from an unknown outcome.
+                    storage_failed = 1
+                    let _rc = req.respond(503, "application/json", "{\"error\":\"storage_outcome_unknown\"}")
+                    break
+                }
                 let prev_w = route_hits.get("kv_put")
                 route_hits.set("kv_put", prev_w + 1)
                 let resp = "{\"ok\":true,\"key\":\"" + key + "\",\"count\":" + String::from_i64(db.count()) + "}"
@@ -118,6 +139,13 @@ fn serve_loop(db_path: String, listen_port: i64) -> i64 {
             if meth.eq("GET") {
                 let val = db.get(key)
                 if val.is_null() {
+                    // The existing ABI returns null on absence or allocation failure.
+                    // One writer, one request at a time makes this check consistent.
+                    if db.has(key) {
+                        storage_failed = 1
+                        let _rc = req.respond(503, "application/json", "{\"error\":\"storage_resource_failed\"}")
+                        break
+                    }
                     let _rc = req.respond(404, "application/json", "{\"error\":\"not_found\"}")
                 } else {
                     let _rc = req.respond(200, "text/plain; charset=utf-8", val)
@@ -125,7 +153,14 @@ fn serve_loop(db_path: String, listen_port: i64) -> i64 {
                 continue
             }
             if meth.eq("DELETE") {
+                // Safe only with exclusive ownership of the WAL and one request at a time.
+                let existed = db.has(key)
                 let deleted = db.del(key)
+                if existed && deleted != 1 {
+                    storage_failed = 1
+                    let _rc = req.respond(503, "application/json", "{\"error\":\"storage_outcome_unknown\"}")
+                    break
+                }
                 let resp = "{\"ok\":true,\"deleted\":" + String::from_i64(i64(deleted)) + "}"
                 let _rc = req.respond(200, "application/json", resp)
                 continue
@@ -135,6 +170,9 @@ fn serve_loop(db_path: String, listen_port: i64) -> i64 {
         let _rc = req.respond(404, "application/json", "{\"error\":\"route_not_found\"}")
     }
 
+    if storage_failed != 0 {
+        ret -1
+    }
     ret req_count
 }
 
@@ -154,6 +192,9 @@ fn run_cli() -> i64 {
 
 fn main() -> i64 {
     let handled = run_cli()
+    if handled < 0 {
+        ret 1
+    }
     let live = rt::live_allocs()
     io::print_i64(handled)
     io::print_i64(live)
