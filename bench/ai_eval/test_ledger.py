@@ -112,3 +112,15 @@ class LedgerTests(TestCase):
         row = next(r for r in ledger.replay(s, events) if r['context_id']==e['context_id'])
         self.assertIsNone(row['requests'][0]['tokens'])
         self.assertIn('control_mismatch', row['issues'])
+
+    def test_excess_turn_keeps_bill_but_never_counts_as_a_success(self):
+        ledger = self.api()
+        s, events = fixture()
+        e = copy.deepcopy(next(e for e in events if e['language']=='noesis' and e['turn']==2))
+        e.update(turn=3, request_id='unexpected-third', response_id='unexpected-third-response',
+                 started_ms=e['finished_ms']+1, received_ms=e['finished_ms']+60, finished_ms=e['finished_ms']+100)
+        e['usage']['raw'] = {'total_tokens': 40}
+        rows = ledger.replay(s, events + [e])
+        r = next(r for r in rows if r['context_id']==e['context_id'])
+        self.assertIn('turn_cap_exceeded', r['issues'])
+        self.assertEqual((r['success'], r['total_tokens'], len(r['requests'])), (False, 1260, 3))

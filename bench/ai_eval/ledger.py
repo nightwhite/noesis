@@ -106,8 +106,7 @@ def validate_event(e, s, row):
     require(e["schema"] == "ai-request-v1" and e["provenance"] == c["provenance"]
             and e["protocol_digest"] == s["protocol_digest"] and e["context_id"] == row["context_id"],
             "request/schedule identity mismatch")
-    require(identifier(e["request_id"]) and natural(e["turn"], 1) and natural(e["attempt"], 1)
-            and e["turn"] in (1, 2), "invalid request identity")
+    require(identifier(e["request_id"]) and natural(e["turn"], 1) and natural(e["attempt"], 1), "invalid request identity")
     require(all(natural(e[k]) for k in ("started_ms", "received_ms", "finished_ms"))
             and e["started_ms"] <= e["received_ms"] <= e["finished_ms"], "nonmonotonic request clock")
     require(e["outcome"] in API_FAILURES | {"candidate"}, "unknown request outcome")
@@ -129,6 +128,8 @@ def replay_row(s, row, requests):
     status = "unstarted"
     for e in requests:
         turn, attempt = e["turn"], e["attempt"]
+        if turn > 2:
+            issues.add("turn_cap_exceeded")
         if digest(e["controls"]) != digest(expected_controls):
             issues.add("control_mismatch")
         if previous:
@@ -139,7 +140,7 @@ def replay_row(s, row, requests):
                 if previous["outcome"] not in ("api_error", "api_timeout"):
                     issues.add("posthoc_replacement")
             else:
-                require(turn == 2 and previous["turn"] == 1 and attempt == 1, "bad repair sequence")
+                require(turn == previous["turn"] + 1 and attempt == 1, "bad repair sequence")
                 if initial is None or initial["status"] not in REPAIRABLE:
                     issues.add("unauthorized_repair")
             if unknown or known >= c["trial_token_cap"] or e["started_ms"] - requests[0]["started_ms"] >= c["trial_time_ms"]:

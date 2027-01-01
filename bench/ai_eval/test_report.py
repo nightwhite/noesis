@@ -108,17 +108,34 @@ class ReportTests(TestCase):
     def test_ineligible_receipts_and_mock_cannot_be_measured(self):
         report = self.api()
         s, events = fixture()
-        for mutation in ('control','privacy','model','cost'):
-            c = config()
-            if mutation == 'control':
-                bad = copy.deepcopy(events)
-                bad[0]['controls']['temperature'] = 1
-                self.assertIn('control_mismatch', report.make_report(s, bad)['ineligible_reasons'])
-            else:
-                c['provenance'] = 'measured'
-                with self.assertRaises(ValueError):
-                    freeze_protocol(c)
+        bad = copy.deepcopy(events)
+        bad[0]['controls']['temperature'] = 1
+        self.assertIn('control_mismatch', report.make_report(s, bad)['ineligible_reasons'])
+        with self.assertRaises(ValueError):
+            freeze_protocol(dict(config(), provenance='measured'))
         c = dict(config(), provenance='measured', provider='openai', model_revision='example-2027-01-01',
                  rust_toolchain='rustc-1.96.0', corpus_sha256='a'*64)
         with self.assertRaises(ValueError):
             report.make_report(freeze_protocol(c), [], approval=None)
+
+    def test_separate_approval_window_and_request_reconciliation(self):
+        # Test the custody checker on invented metadata, NOT a measured trial.
+        report = self.api()
+        s = freeze_protocol(dict(config(), provenance='measured', provider='openai',
+            model_revision='example-2027-01-01', rust_toolchain='rustc-1.96.0', corpus_sha256='a'*64))
+        approval = dict(schema='ai-approval-v1', protocol_digest=s['protocol_digest'], approval_id='test-only',
+            provider='openai', model_revision='example-2027-01-01', max_calls=1, max_tokens=1000,
+            max_cost_micros=100, currency='USD', pricing_basis='example', start_utc='2027-01-01T00:00:00Z',
+            end_utc='2027-01-02T00:00:00Z')
+        events = [dict(request_id='offline-1', started_ms=1, finished_ms=2),
+                  dict(request_id='offline-2', started_ms=3, finished_ms=4)]
+        record = dict(schema='ai-collection-record-v1', protocol_digest=s['protocol_digest'],
+            approval_sha256=digest(approval), preregistered_utc=approval['start_utc'],
+            private_pack_review='test-only', snapshot_review='test-only', request_ids=['offline-1','offline-2'],
+            event_set_sha256=digest(events))
+        self.assertEqual(set(report.custody(s, events, approval, record)),
+                         {'approval_call_cap', 'outside_approved_window'})
+        with self.assertRaises(ValueError):
+            report.custody(s, events[:1], approval, record)
+        with self.assertRaises(ValueError):
+            report.custody(s, events, dict(approval, max_tokens=10000), record)
