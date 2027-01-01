@@ -672,6 +672,26 @@ fn equivalent_platform_library_directory_alias_is_not_a_custom_search_path() {
             Some(17)
         );
     }
+    // The spelling is still identical, but retargeting to another allowed
+    // physical directory must rekey (not merely pass the allowlist).
+    let other = default_dirs
+        .iter()
+        .find_map(|p| {
+            p.canonicalize()
+                .ok()
+                .filter(|p| p.is_dir() && *p != platform_dir)
+        })
+        .expect("Linux clang has multiple platform library directories");
+    fs::remove_file(&alias).unwrap();
+    symlink(other, &alias).unwrap();
+    let changed = build();
+    assert!(
+        changed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&changed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&changed.stdout).contains("cache=miss"));
+
     fs::remove_file(&alias).unwrap();
     symlink(dir, &alias).unwrap();
     let rejected = build();

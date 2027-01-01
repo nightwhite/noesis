@@ -200,6 +200,13 @@ impl Job {
             }
             self.env.push((name, value));
         }
+        // Equivalent Clang driver/cc1 installation spellings can resolve to
+        // the same physical platform directory (e.g. /usr/bin/../lib vs /usr/lib).
+        let canonical_platform_dirs: Vec<_> = platform_dirs
+            .iter()
+            .filter_map(|p| p.canonicalize().ok())
+            .filter(|p| p.is_dir())
+            .collect();
         let mut args = self.args.iter().enumerate();
         let mut slots = vec![(self.output_index()?, 2)];
         let mut generated = None;
@@ -222,13 +229,32 @@ impl Job {
                         return Err(unavailable(format!("unsupported explicit library request `{val}` (not a default platform runtime)")));
                     }
                 } else {
-                    // No -L. or -L<project>, even for a familiar library basename.
+                    // Allow only an actual compiler-default directory, including
+                    // equivalent absolute aliases. The original argument is still
+                    // hashed by identify(); bind its resolved destination as well.
                     let p = Path::new(val);
-                    if !p.is_absolute() || !platform_dirs.iter().any(|d| d == p) {
-                        return Err(unavailable(format!(
-                            "unsupported explicit library search directory `{val}`"
-                        )));
+                    if p.is_absolute() {
+                        match p.canonicalize() {
+                            Ok(canonical) if canonical_platform_dirs.contains(&canonical) => {
+                                field(h, b"platform-library-dir");
+                                field(h, canonical.as_os_str().as_encoded_bytes());
+                                continue;
+                            }
+                            // Clang can print nonexistent default directories. Keep the
+                            // existing exact-default case, distinct from a resolved path.
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::NotFound
+                                    && platform_dirs.iter().any(|d| d == p) =>
+                            {
+                                field(h, b"absent-platform-library-dir");
+                                continue;
+                            }
+                            _ => {}
+                        }
                     }
+                    return Err(unavailable(format!(
+                        "unsupported explicit library search directory `{val}`"
+                    )));
                 }
                 continue;
             }
