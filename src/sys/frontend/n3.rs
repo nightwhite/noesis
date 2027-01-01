@@ -54,13 +54,18 @@ pub fn lower_n3_to_n2_with_map(src: &str) -> Result<N3LowerOutput, FrontendError
 /// This sidecar, unlike an original source location, distinguishes generated and user externs.
 pub(super) type GeneratedExterns = BTreeMap<usize, String>;
 
-pub(super) fn lower_n3_for_resolver(src: &str) -> Result<(N3LowerOutput, GeneratedExterns), FrontendError> {
+pub(super) fn lower_n3_for_resolver(
+    src: &str,
+) -> Result<(N3LowerOutput, GeneratedExterns), FrontendError> {
     let mut generated = GeneratedExterns::new();
     let lowered = lower_n3(src, Some(&mut generated))?;
     Ok((lowered, generated))
 }
 
-fn lower_n3(src: &str, generated: Option<&mut GeneratedExterns>) -> Result<N3LowerOutput, FrontendError> {
+fn lower_n3(
+    src: &str,
+    generated: Option<&mut GeneratedExterns>,
+) -> Result<N3LowerOutput, FrontendError> {
     if !super::n3_std_raii::needs_std_raii_desugaring(src) {
         return lower_after_raii(src);
     }
@@ -85,7 +90,9 @@ fn lower_n3(src: &str, generated: Option<&mut GeneratedExterns>) -> Result<N3Low
         let mut marks = rewritten.generated_externs;
         for (i, (n2, intermediate)) in out.n2_source.lines().zip(&out.line_map).enumerate() {
             if let Some(catalog) = marks.remove(intermediate) {
-                let expected = Parser::new(tokenize(catalog)?).parse_extern_fn()?.canonical_declaration();
+                let expected = Parser::new(tokenize(catalog)?)
+                    .parse_extern_fn()?
+                    .canonical_declaration();
                 if n2 != expected {
                     return Err(inconsistent_raii_map());
                 }

@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::sys::ast::{is_valid_ident, ExternFnDecl};
 use super::n3::GeneratedExterns;
+use crate::sys::ast::{is_valid_ident, ExternFnDecl};
 use crate::sys::frontend::cfg_const::{strip_cfg_blocks, CfgEnv};
 use crate::sys::frontend::{
     is_closure_opener, lex_frontend_lines, parse_fn_header, parse_fn_ptr_type, split_array_type,
@@ -265,7 +265,14 @@ impl ResolverInput<'_> {
             Self::Files { loader, sources } => {
                 let (path, src) = loader.load_file(module)?;
                 // Record the actual path before lowering; a lowering error is already in original coordinates.
-                sources.insert(module.to_owned(), FileOrigin { path, lines: None, generated: GeneratedExterns::new() });
+                sources.insert(
+                    module.to_owned(),
+                    FileOrigin {
+                        path,
+                        lines: None,
+                        generated: GeneratedExterns::new(),
+                    },
+                );
                 Ok(src)
             }
         }
@@ -475,7 +482,9 @@ fn intern_generated_extern<'a>(
     if let Some((_, previous)) = abi.get(name) {
         if previous.abi != decl.abi {
             return Err(FrontendError::in_module(
-                FrontendErrorKind::DuplicateSymbol, module, Some(decl.line),
+                FrontendErrorKind::DuplicateSymbol,
+                module,
+                Some(decl.line),
                 format!("incompatible runtime ABI declarations for `{name}`"),
             ));
         }
@@ -523,7 +532,9 @@ fn resolve_dfs(
         if let ResolverInput::Files { sources, .. } = input {
             let (out, generated) = super::n3::lower_n3_for_resolver(&loaded_src)
                 .map_err(|e| with_module(e, mod_path))?;
-            let source = sources.get_mut(mod_path).expect("file source recorded before lowering");
+            let source = sources
+                .get_mut(mod_path)
+                .expect("file source recorded before lowering");
             source.lines = Some(out.line_map);
             source.generated = generated;
             out.n2_source
@@ -539,7 +550,8 @@ fn resolve_dfs(
         }
         e
     })?;
-    let parsed = parse_module(mod_path, &src, input.source(mod_path).map(|s| &s.generated)).map_err(|e| with_module(e, mod_path))?;
+    let parsed = parse_module(mod_path, &src, input.source(mod_path).map(|s| &s.generated))
+        .map_err(|e| with_module(e, mod_path))?;
 
     visiting.push(mod_path.to_string());
 
@@ -572,9 +584,14 @@ fn resolve_dfs(
 
     for decl in &parsed.externs {
         let name = &decl.abi.name;
-        if local_scope.insert(name.clone(), (SymbolKind::Fn, name.clone())).is_some() {
+        if local_scope
+            .insert(name.clone(), (SymbolKind::Fn, name.clone()))
+            .is_some()
+        {
             return Err(FrontendError::in_module(
-                FrontendErrorKind::DuplicateSymbol, mod_path, Some(decl.line),
+                FrontendErrorKind::DuplicateSymbol,
+                mod_path,
+                Some(decl.line),
                 format!("duplicate top-level declaration `{name}`"),
             ));
         }
@@ -701,7 +718,11 @@ fn parse_module_path<'a>(
     Ok(segments)
 }
 
-fn parse_module(mod_path: &str, src: &str, generated: Option<&GeneratedExterns>) -> Result<ParsedModule, FrontendError> {
+fn parse_module(
+    mod_path: &str,
+    src: &str,
+    generated: Option<&GeneratedExterns>,
+) -> Result<ParsedModule, FrontendError> {
     let lines = lex_frontend_lines(src);
     if lines.is_empty() || lines[0].1 != ["!N2"] {
         return Err(FrontendError::in_module(
@@ -755,11 +776,26 @@ fn parse_module(mod_path: &str, src: &str, generated: Option<&GeneratedExterns>)
             "extern" if !is_pub && marked.is_some() => {
                 let text = rest.join(" ");
                 if marked != Some(&text) {
-                    return Err(FrontendError::in_module(FrontendErrorKind::ParseError, mod_path, Some(line_no), "inconsistent generated runtime declaration"));
+                    return Err(FrontendError::in_module(
+                        FrontendErrorKind::ParseError,
+                        mod_path,
+                        Some(line_no),
+                        "inconsistent generated runtime declaration",
+                    ));
                 }
-                let abi = crate::sys::parser::parse_extern_fn(line_no, rest, &[])
-                    .map_err(|e| FrontendError::in_module(FrontendErrorKind::ParseError, mod_path, Some(line_no), e.message))?;
-                externs.push(LinkedExtern { line: line_no, abi, text });
+                let abi = crate::sys::parser::parse_extern_fn(line_no, rest, &[]).map_err(|e| {
+                    FrontendError::in_module(
+                        FrontendErrorKind::ParseError,
+                        mod_path,
+                        Some(line_no),
+                        e.message,
+                    )
+                })?;
+                externs.push(LinkedExtern {
+                    line: line_no,
+                    abi,
+                    text,
+                });
                 pos += 1;
             }
             "use" => {
@@ -828,7 +864,12 @@ fn parse_module(mod_path: &str, src: &str, generated: Option<&GeneratedExterns>)
     }
 
     if generated.is_some_and(|g| g.len() != externs.len()) {
-        return Err(FrontendError::in_module(FrontendErrorKind::ParseError, mod_path, None, "missing generated runtime declaration"));
+        return Err(FrontendError::in_module(
+            FrontendErrorKind::ParseError,
+            mod_path,
+            None,
+            "missing generated runtime declaration",
+        ));
     }
     Ok(ParsedModule {
         externs,
@@ -2148,7 +2189,11 @@ mod linked_raii_tests {
     impl Project {
         fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let dir = std::env::temp_dir().join(format!("noesis_linked_raii_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            let dir = std::env::temp_dir().join(format!(
+                "noesis_linked_raii_{}_{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
             fs::create_dir(&dir).unwrap();
             Self(dir)
         }
@@ -2180,7 +2225,12 @@ mod linked_raii_tests {
         assert_eq!(linked.text, again.text);
         assert_eq!(linked.origins, again.origins);
         assert_eq!(linked.text.lines().count(), linked.origins.len());
-        let declarations: Vec<_> = linked.text.lines().zip(&linked.origins).filter(|(s, _)| s.starts_with("extern ")).collect();
+        let declarations: Vec<_> = linked
+            .text
+            .lines()
+            .zip(&linked.origins)
+            .filter(|(s, _)| s.starts_with("extern "))
+            .collect();
         let expected = [
             ("extern fn noesis_str_drop i64 -> void", 5),
             ("extern fn noesis_str_len i64 -> i64", 5),
@@ -2208,7 +2258,10 @@ mod linked_raii_tests {
         let p = Project::new();
         p.put("helper.noe", &format!("!N3\n{LABEL}"));
         for (extra, expected) in [
-            ("fn entry() -> i64 { ret noesis_str_len(0) }", "unknown function"),
+            (
+                "fn entry() -> i64 { ret noesis_str_len(0) }",
+                "unknown function",
+            ),
             ("fn noesis_str_len() -> i64 { ret 0 }", "collision"),
             ("use helper noesis_str_len", "does not exist"),
         ] {
@@ -2217,14 +2270,23 @@ mod linked_raii_tests {
             assert!(e.message.contains(expected), "{e}");
         }
         // Extended N2 supports public re-exports; look up the name through that actual path.
-        p.put("bridge.noe", "!N2\npub use helper noesis_str_len as visible\npub fn wrapper -> i64\n ret 0\nend\n");
-        let e = p.resolve("!N3\nuse bridge wrapper\nfn entry() -> i64 { ret 0 }\n").err().expect("must reject re-export").error;
+        p.put(
+            "bridge.noe",
+            "!N2\npub use helper noesis_str_len as visible\npub fn wrapper -> i64\n ret 0\nend\n",
+        );
+        let e = p
+            .resolve("!N3\nuse bridge wrapper\nfn entry() -> i64 { ret 0 }\n")
+            .err()
+            .expect("must reject re-export")
+            .error;
         assert!(e.message.contains("does not exist"), "{e}");
         p.put("helper.noe", "!N3\npub fn other() -> i64 { ret 0 }\n");
         let root = format!("!N3\nuse helper other as noesis_str_len\n{LABEL}");
         let e = p.resolve(&root).err().expect("alias collision").error;
         assert!(e.message.contains("collides"), "{e}");
-        let root = format!("!N3\nuse helper other\n{LABEL}\nfn noesis_str_len(x: i64) -> i64 {{ ret x }}\n");
+        let root = format!(
+            "!N3\nuse helper other\n{LABEL}\nfn noesis_str_len(x: i64) -> i64 {{ ret x }}\n"
+        );
         let e = p.resolve(&root).err().expect("local collision").error;
         assert!(e.message.contains("duplicate"), "{e}");
     }
@@ -2241,16 +2303,28 @@ mod linked_raii_tests {
         ] {
             // A user declaration of even the exact runtime signature remains user-authored
             // when RAII lowering suppresses the otherwise required generated declaration.
-            p.put("helper.noe", &format!("!N3\n{decl}\n{LABEL}pub fn answer() -> i64 {{ ret 1 }}\n"));
+            p.put(
+                "helper.noe",
+                &format!("!N3\n{decl}\n{LABEL}pub fn answer() -> i64 {{ ret 1 }}\n"),
+            );
             assert!(p.resolve(root).is_err(), "accepted {decl}");
         }
         p.put("helper.noe", "!N3\nextern fn noesis_str_len(x: i64) -> i64; pub fn answer() -> i64 { let s = \"x\"; ret s.len() }\n");
-        assert!(p.resolve(root).is_err(), "user and generated declarations may share an original source line");
-        p.put("helper.noe", "!N2\nextern fn noesis_str_len i64 -> i64\npub fn answer -> i64\n ret 1\nend\n");
+        assert!(
+            p.resolve(root).is_err(),
+            "user and generated declarations may share an original source line"
+        );
+        p.put(
+            "helper.noe",
+            "!N2\nextern fn noesis_str_len i64 -> i64\npub fn answer -> i64\n ret 1\nend\n",
+        );
         assert!(p.resolve(root).is_err());
         // Ordinary user FFI is still allowed on the existing standalone path.
-        let standalone = "!N3\nextern fn foreign(x: i64) -> i64\nfn main() -> i64 { ret foreign(1) }\n";
-        let single = p.resolve(standalone).unwrap_or_else(|e| panic!("{}", e.error));
+        let standalone =
+            "!N3\nextern fn foreign(x: i64) -> i64\nfn main() -> i64 { ret foreign(1) }\n";
+        let single = p
+            .resolve(standalone)
+            .unwrap_or_else(|e| panic!("{}", e.error));
         verify_sys_module(&parse_sys_noe(&single.text).unwrap()).unwrap();
     }
 
@@ -2258,7 +2332,12 @@ mod linked_raii_tests {
     fn m13_linked_raii_extern_interner_rejects_typed_conflicts() {
         let parse = |text: &str, line| LinkedExtern {
             line,
-            abi: crate::sys::parser::parse_extern_fn(line, &text.split_whitespace().collect::<Vec<_>>(), &[]).unwrap(),
+            abi: crate::sys::parser::parse_extern_fn(
+                line,
+                &text.split_whitespace().collect::<Vec<_>>(),
+                &[],
+            )
+            .unwrap(),
             text: text.to_owned(),
         };
         let a = parse("extern fn dep i64 ro<u8> -> i64", 3);
@@ -2290,14 +2369,27 @@ mod linked_raii_tests {
             assert!(parse_module("module", &src, Some(&marks)).is_err());
         }
         let marks = BTreeMap::from([(2, decl.to_owned())]);
-        assert!(parse_module("module", "!N2\nfn entry -> i64\n ret 1\nend\n", Some(&marks)).is_err());
-        assert!(parse_module("module", &src.replace(decl, &format!("pub {decl}")), Some(&marks)).is_err());
+        assert!(parse_module(
+            "module",
+            "!N2\nfn entry -> i64\n ret 1\nend\n",
+            Some(&marks)
+        )
+        .is_err());
+        assert!(parse_module(
+            "module",
+            &src.replace(decl, &format!("pub {decl}")),
+            Some(&marks)
+        )
+        .is_err());
     }
 
     #[test]
     fn m13_linked_raii_extern_bad_call_reaches_prover() {
         let p = Project::new();
-        p.put("helper.noe", &format!("!N3\n{LABEL}pub fn bad() -> i64 {{ ret noesis_str_len() }}\n"));
+        p.put(
+            "helper.noe",
+            &format!("!N3\n{LABEL}pub fn bad() -> i64 {{ ret noesis_str_len() }}\n"),
+        );
         let root = "!N3\nuse helper bad\nfn main() -> i64 { ret 0 }\n";
         let linked = p.resolve(root).unwrap_or_else(|e| panic!("{}", e.error));
         let module = parse_sys_noe(&linked.text).unwrap();

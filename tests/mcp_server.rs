@@ -2221,7 +2221,8 @@ fn check_m13_async_probe(src: &str, linked: bool, line: usize, functions: usize,
 
 #[test]
 fn m13_linked_raii_extern_entrypoints() {
-    let helper = include_str!("fixtures/m13_raii_origins/solo.noe").replace("fn probe", "pub fn probe");
+    let helper =
+        include_str!("fixtures/m13_raii_origins/solo.noe").replace("fn probe", "pub fn probe");
     let main = "!N3\nuse helper probe\npub fn entry() -> u64 {\n ret 0\n}\n";
     let mut client = McpClient::spawn();
     client.initialize_newline();
@@ -2266,14 +2267,27 @@ fn m13_linked_raii_extern_entrypoints() {
                         && ds[0].get("phase").unwrap().as_str() == Some("prover")
                         && ds[0].get("code").unwrap().as_str() == Some("E3001")
                         && ds[0].get("line").unwrap().as_usize() == Some(line)
-                        && ds[0].get("message").unwrap().as_str().unwrap().contains("UNPROVEN BOUNDS")
-                        && String::from_utf8_lossy(&human.stderr).contains(&format!("{}:{line}: E3001", dep.display()))
+                        && ds[0]
+                            .get("message")
+                            .unwrap()
+                            .as_str()
+                            .unwrap()
+                            .contains("UNPROVEN BOUNDS")
+                        && String::from_utf8_lossy(&human.stderr)
+                            .contains(&format!("{}:{line}: E3001", dep.display()))
                 };
                 let exit = Some(i32::from(!valid));
-                if !matches_result || (human.status.code(), json.status.code()) != (exit, exit)
+                if !matches_result
+                    || (human.status.code(), json.status.code()) != (exit, exit)
                     || r.get("dialect").unwrap().as_str() != Some("!N3")
-                    || r.get("ok").unwrap().as_bool() != Some(valid) {
-                    failures.push(format!("{file} line {line} valid={valid}: human={:?} json={:?} {}", human.status.code(), json.status.code(), String::from_utf8_lossy(&json.stdout)));
+                    || r.get("ok").unwrap().as_bool() != Some(valid)
+                {
+                    failures.push(format!(
+                        "{file} line {line} valid={valid}: human={:?} json={:?} {}",
+                        human.status.code(),
+                        json.status.code(),
+                        String::from_utf8_lossy(&json.stdout)
+                    ));
                 }
                 assert_eq!(fs::read_to_string(&entry).unwrap(), main);
                 assert_eq!(fs::read_to_string(&dep).unwrap(), src);

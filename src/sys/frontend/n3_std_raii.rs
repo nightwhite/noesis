@@ -120,7 +120,12 @@ impl RaiiRewrite {
 
     fn append(&mut self, section: Self) {
         let offset = self.input_lines.len();
-        self.generated_externs.extend(section.generated_externs.into_iter().map(|(line, decl)| (line + offset, decl)));
+        self.generated_externs.extend(
+            section
+                .generated_externs
+                .into_iter()
+                .map(|(line, decl)| (line + offset, decl)),
+        );
         self.text.push_str(&section.text);
         self.input_lines.extend(section.input_lines);
     }
@@ -2422,7 +2427,9 @@ impl ModuleLowerer {
             }
             if let Some(decl) = runtime_extern_decl(sym) {
                 final_out.push(decl, Some(*line));
-                final_out.generated_externs.insert(final_out.input_lines.len(), decl);
+                final_out
+                    .generated_externs
+                    .insert(final_out.input_lines.len(), decl);
             }
         }
         for sec in body_sections {
