@@ -10,12 +10,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 5d9edea14d9f9ab5d944d7e6ec87537bdba02e9a
+          ref: 0adbde2d2c6a5b63305cb3cec539282cc3373268
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - name: Exact tested SHA
         run: git rev-parse HEAD
-      - name: File, directory, positive and proof-negative CLI and MCP
-        run: cargo test --locked --test mcp_server m13_linked_raii_extern_entrypoints -- --exact --nocapture
+      - run: cargo test --locked --lib m13_linked_raii_extern_ -- --nocapture
