@@ -126,5 +126,37 @@ print('compiled ' + 'backend=llvm, cache=' + status + ', 0 bounds checks statica
         self.assertEqual('descriptive', f('correct','noop',4e6,4e6,14e6,40e6))
 
 
+    def test_unavailable_host_writes_every_failure_without_ratios(self):
+        out = self.root / 'evidence'
+        out.mkdir()
+        manifest = self.m.freeze('smoke', 'shared', {}, {}, ['missing_clang'])
+        self.m.collect(manifest, {}, self.root, out)
+        summary = self.m.replay(out)
+        self.assertFalse(summary['valid'])
+        rows = [json.loads(x) for x in (out/'samples.jsonl').read_text().splitlines()]
+        self.assertEqual(96,len(rows))
+        self.assertTrue(all(not r['ok'] for r in rows))
+        self.assertTrue(all('build_wall_ns' not in c for c in summary['cohorts'].values()))
+        self.assertFalse(summary['gate_eligible'])
+
+    def test_preflight_rejects_bad_fixture_before_timing(self):
+        self.driver('stale')
+        checks = self.m.preflight({'historical':self.cli,'correct':self.cli,
+                                   'candidate':self.cli},self.root)
+        self.assertEqual(set(checks), {'historical','correct','candidate'})
+        self.assertTrue(all(not x['ok'] and x['reason']=='behavior'
+                            for run in checks.values() for x in run.values()))
+
+    def test_replay_rejects_raw_row_with_stale_program_even_when_ok_bit_is_true(self):
+        row = self.member('plain', 'edit')
+        self.assertTrue(self.m.oracle(row, 'plain','edit'))
+        row['program']['exit'] = 17
+        self.assertFalse(self.m.oracle(row, 'plain','edit'))
+
+    def test_role_source_mismatch_rejected_before_cargo(self):
+        with self.assertRaisesRegex(ValueError, 'source_revision'):
+            self.m.build_release(Path.cwd(), '1'*40, self.root, {}, None)
+
+
 if __name__ == "__main__":
     unittest.main()
