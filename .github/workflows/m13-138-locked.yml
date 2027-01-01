@@ -1,0 +1,21 @@
+name: M13-138 exact-head verification
+on:
+  push:
+    branches: [ci/m13-138-locked]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 5d9edea14d9f9ab5d944d7e6ec87537bdba02e9a
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Exact tested SHA
+        run: git rev-parse HEAD
+      - name: File, directory, positive and proof-negative CLI and MCP
+        run: cargo test --locked --test mcp_server m13_linked_raii_extern_entrypoints -- --exact --nocapture
