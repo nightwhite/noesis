@@ -225,3 +225,71 @@ fn source_only_and_legacy_dialects() {
     let err = lower_verified_source_to_nir(&src).unwrap_err().to_string();
     assert!(err.contains(&module) && err.contains("not found"), "{err}");
 }
+
+// An unused typed C-ABI declaration is a legal part of the verified program.
+// The matrix must preserve its signature, not strip it to enable codegen.
+const TYPED_EXTERN: &str =
+    "!N3\nextern fn external_value(x: i64) -> i64\nfn main() -> i64 {\n    ret 7\n}\n";
+
+#[test]
+fn typed_extern_n3_matches_explicit_lower() {
+    let dir = Tree::temp();
+    dir.write("extern.noe", TYPED_EXTERN);
+    stdout_on_success(
+        dir.cli(&["lower", "extern.noe", "-o", "lowered.noe"])
+            .output()
+            .unwrap(),
+    );
+    let n2 = matrix_json(&dir, "lowered.noe");
+    let n3 = matrix_json(&dir, "extern.noe");
+    assert_eq!(
+        field(&n2, "nir_hash_blake3").as_str().unwrap(),
+        field(&n3, "nir_hash_blake3").as_str().unwrap()
+    );
+    assert_eq!(object_rows(&n2), object_rows(&n3));
+
+    let nir = lower_verified_source_to_nir(TYPED_EXTERN).unwrap();
+    let ext = nir
+        .extern_fn("external_value")
+        .expect("must retain typed extern");
+    let ty = noesis::nir::NirType::Scalar(noesis::sys::ScalarType::I64);
+    assert_eq!(ext.params, [ty.clone()]);
+    assert_eq!(ext.ret_type, ty);
+}
+
+#[test]
+fn typed_extern_module_keeps_abi_symbol() {
+    let dir = Tree::temp();
+    dir.write("main.noe", IMPORT);
+    dir.write(
+        "math_util.noe",
+        &MATH.replace("!N3\n", "!N3\nextern fn external_value(x: i64) -> i64\n"),
+    );
+    let nir = lower_matrix_file_to_nir(&dir.0.join("main.noe")).unwrap();
+    assert!(nir.extern_fn("external_value").is_some());
+    assert!(nir.extern_fn("math_util__external_value").is_none());
+}
+
+#[test]
+fn typed_extern_does_not_bypass_validation() {
+    let dir = Tree::temp();
+    dir.write(
+        "invalid_type.noe",
+        &TYPED_EXTERN.replace("x: i64) -> i64", "x: i64) -> ro<u8>"),
+    );
+    let msg = matrix_error_without_toolchain(&dir, "invalid_type.noe");
+    assert!(
+        msg.contains("extern") && msg.contains("return type") && !msg.contains("Clang driver"),
+        "{msg}"
+    );
+
+    dir.write(
+        "invalid_bounds.noe",
+        &BAD_BOUNDS.replace("!N3\n", "!N3\nextern fn external_value(x: i64) -> i64\n"),
+    );
+    let msg = matrix_error_without_toolchain(&dir, "invalid_bounds.noe");
+    assert!(
+        msg.contains("UNPROVEN BOUNDS") && !msg.contains("Clang driver"),
+        "{msg}"
+    );
+}
