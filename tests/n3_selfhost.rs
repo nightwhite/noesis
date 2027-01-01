@@ -125,31 +125,18 @@ pub fn weighted_score(a: i64, b: i64, flag: bool) -> i64 {
 
     // Same Stage-2 ELF and exact integer-valued oracle on the native CPU and, in
     // CI, a Haswell guest. Compile on the host, not inside the emulator.
-    let run_dot = |mut python: std::process::Command, path: &str| {
-        let status = python
-            .arg("tests/fixtures/native_cpu/dot.py")
-            .arg(lib.so_path())
-            .arg(path)
-            .status()
-            .expect("execute native dot-product probe");
-        assert!(status.success(), "dot-product probe failed: {status}");
-    };
     #[cfg(target_arch = "x86_64")]
     let capable = std::arch::is_x86_feature_detected!("avx512f")
         && std::arch::is_x86_feature_detected!("avx512dq");
     #[cfg(not(target_arch = "x86_64"))]
     let capable = false;
-    run_dot(
-        std::process::Command::new("/usr/bin/python3"),
-        if capable { "vector" } else { "scalar" },
-    );
-    if let Some(qemu) = std::env::var_os("NOESIS_TEST_QEMU_X86_64") {
-        for cpu in ["Haswell", "Haswell,-xsave", "qemu64"] {
-            let mut guest = std::process::Command::new(&qemu);
-            guest.args(["-cpu", cpu, "/usr/bin/python3"]);
-            run_dot(guest, "scalar");
-        }
-    }
+    let status = std::process::Command::new("/usr/bin/python3")
+        .arg("tests/fixtures/native_cpu/dot.py")
+        .arg(lib.so_path())
+        .arg(if capable { "vector" } else { "scalar" })
+        .status()
+        .expect("execute native and guest dot-product probes");
+    assert!(status.success(), "dot-product probe failed: {status}");
 
     // 2. sum_to
     let f_sum: unsafe extern "C" fn(usize) -> usize =

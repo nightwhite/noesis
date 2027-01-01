@@ -1,9 +1,10 @@
 /* Small externally compiled ABI driver keeps QEMU translation traces bounded. */
-#include <cpuid.h>
+#include "cpu.h"
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stddef.h>
+#include <string.h>
 
 typedef void (*rerank_fn)(const float *, size_t, const uint8_t *, size_t,
                           float *, size_t, size_t, size_t, float, float);
@@ -12,6 +13,8 @@ typedef float (*tick_fn)(const float *, size_t, const float *, size_t,
 typedef uint64_t (*scan_fn)(const uint8_t *, size_t);
 
 int main(int argc, char **argv) {
+    read_cpu();
+    if (argc == 2 && strcmp(argv[1], "--control") == 0) return 0;
     if (argc != 2) return 2;
     void *h = dlopen(argv[1], RTLD_NOW);
     if (!h) return 3;
@@ -20,18 +23,6 @@ int main(int argc, char **argv) {
     scan_fn scan = (scan_fn)dlsym(h, "noesis_json_delim_scan");
     if (!f || !tick || !scan) return 4;
     printf("q8=%p\n", (void *)f);
-
-    unsigned a, b, c, d, leaf1, leaf7 = 0, xcr0 = 0;
-    __cpuid(1, a, b, c, d);
-    leaf1 = c;
-    if (__get_cpuid_max(0, 0) >= 7) {
-        __cpuid_count(7, 0, a, b, c, d);
-        leaf7 = b;
-    }
-    if ((leaf1 & 0x0c000000) == 0x0c000000) {
-        __asm__ volatile("xgetbv" : "=a"(xcr0), "=d"(d) : "c"(0));
-    }
-    printf("leaf1=%x leaf7=%x xcr0=%x\n", leaf1, leaf7, xcr0);
 
     enum { rows = 8, cols = 64, tail = 67 };
     float q[tail], out[rows];

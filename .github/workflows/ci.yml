@@ -25,6 +25,25 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Install x86-64 user emulator for the native ISA regression
         run: sudo apt-get update && sudo apt-get install -y qemu-user
+      - name: Prepare baseline x86-64 guest runtime (not host amd64v3)
+        run: |
+          set -eu
+          guest="$RUNNER_TEMP/noesis-qemu-baseline"
+          mkdir -p "$guest"
+          # Ubuntu Archive Automatic Signing Key (2018), fingerprint
+          # F6ECB3762474EDA9D21B7022871920D1991BC93C. Signed resolute-updates
+          # InRelease 2027-01-01, binary-amd64 Packages.xz SHA256:
+          # ed1bd94c89b0fd9f1e978606d92fefd682cba79382663e619eeb32c7ad5c2411
+          # libc6 2.43-2ubuntu2.9, normal amd64 (not amd64v3).
+          curl --fail --silent --show-error --location --retry 3 --max-time 90 \
+            https://snapshot.ubuntu.com/ubuntu/20270101T033709Z/pool/main/g/glibc/libc6_2.43-2ubuntu2.9_amd64.deb \
+            -o "$guest/libc6.deb"
+          echo "7da449937f888e93ff88cdd94a0025b6093a635fe0ff3627a16cf76c1e907754  $guest/libc6.deb" | sha256sum --check
+          dpkg-deb --extract "$guest/libc6.deb" "$guest"
+          qemu-x86_64 --version
+          "$guest/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" --version
+          readelf -n "$guest/usr/lib/x86_64-linux-gnu/libc.so.6"
+          echo "NOESIS_TEST_GUEST_SYSROOT=$guest" >> "$GITHUB_ENV"
       - name: Run !N1 parity & !N2 native AOT prover tests
         env:
           NOESIS_TEST_QEMU_X86_64: qemu-x86_64
