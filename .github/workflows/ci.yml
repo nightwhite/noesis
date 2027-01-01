@@ -23,7 +23,98 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Clippy lints
         run: cargo clippy --all-targets -- -D warnings
+      - name: Install x86-64 user emulator for the native ISA regression
+        run: sudo apt-get update && sudo apt-get install -y qemu-user
+      - name: Prepare baseline x86-64 guest runtime (not host amd64v3)
+        run: |
+          set -eu
+          guest="$RUNNER_TEMP/noesis-qemu-baseline"
+          mkdir -p "$guest"
+          # Ubuntu Archive Automatic Signing Key (2018), fingerprint
+          # F6ECB3762474EDA9D21B7022871920D1991BC93C. Signed resolute-updates
+          # InRelease 2027-01-01, binary-amd64 Packages.xz SHA256:
+          # ed1bd94c89b0fd9f1e978606d92fefd682cba79382663e619eeb32c7ad5c2411
+          # libc6 2.43-2ubuntu2.9, normal amd64 (not amd64v3).
+          curl --fail --silent --show-error --location --retry 3 --max-time 90 \
+            https://snapshot.ubuntu.com/ubuntu/20270101T033709Z/pool/main/g/glibc/libc6_2.43-2ubuntu2.9_amd64.deb \
+            -o "$guest/libc6.deb"
+          echo "7da449937f888e93ff88cdd94a0025b6093a635fe0ff3627a16cf76c1e907754  $guest/libc6.deb" | sha256sum --check
+          dpkg-deb --extract "$guest/libc6.deb" "$guest"
+          # C compiler flags alone do not change the host CRT's GNU ISA note.
+          # Extract matching normal-amd64 startup objects from libc6-dev too.
+          index_sha=ed1bd94c89b0fd9f1e978606d92fefd682cba79382663e619eeb32c7ad5c2411
+          index_path=dists/resolute-updates/main/binary-amd64
+          snapshot=https://snapshot.ubuntu.com/ubuntu/20270101T160000Z
+          archive=https://archive.ubuntu.com/ubuntu
+          verified=0
+          # Every permitted mirror must deliver the SAME signed-index digest.
+          for url in \
+            "$snapshot/$index_path/by-hash/SHA256/$index_sha" \
+            "$snapshot/$index_path/Packages.xz" \
+            "$archive/$index_path/by-hash/SHA256/$index_sha"; do
+            if curl --fail --silent --show-error --location --retry 2 --max-time 60 "$url" -o "$guest/Packages.xz" \
+              && echo "$index_sha  $guest/Packages.xz" | sha256sum --check; then
+              verified=1
+              break
+            fi
+          done
+          test "$verified" = 1
+          manifest=$(python3 - "$guest/Packages.xz" <<'PY'
+          import lzma
+          import re
+          import sys
+          with lzma.open(sys.argv[1], "rt") as index:
+              matches = []
+              for stanza in index.read().split("\n\n"):
+                  fields = dict(line.split(": ", 1) for line in stanza.splitlines()
+                                if ": " in line and not line.startswith((" ", "\t")))
+                  if fields.get("Package") == "libc6-dev" and fields.get("Version") == "2.43-2ubuntu2.9":
+                      matches.append(fields)
+          assert len(matches) == 1, "matching baseline CRT package not found in signed index"
+          fields = matches[0]
+          assert fields["Filename"] == "pool/main/g/glibc/libc6-dev_2.43-2ubuntu2.9_amd64.deb"
+          assert re.fullmatch(r"[0-9a-f]{64}", fields["SHA256"])
+          print(fields["SHA256"], fields["Filename"])
+          PY
+          )
+          read -r dev_sha dev_path <<< "$manifest"
+          curl --fail --silent --show-error --location --retry 3 --max-time 90 \
+            "https://snapshot.ubuntu.com/ubuntu/20270101T033709Z/$dev_path" -o "$guest/libc6-dev.deb"
+          echo "$dev_sha  $guest/libc6-dev.deb" | sha256sum --check
+          dpkg-deb --extract "$guest/libc6-dev.deb" "$guest"
+          readelf -n "$guest/usr/lib/x86_64-linux-gnu/Scrt1.o"
+          qemu-x86_64 --version
+          "$guest/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" --version
+          readelf -n "$guest/usr/lib/x86_64-linux-gnu/libc.so.6"
+          echo "NOESIS_TEST_GUEST_SYSROOT=$guest" >> "$GITHUB_ENV"
+      - name: Verify isolated cold/warm and parallel N3 selfhost execution
+        env:
+          NOESIS_TEST_QEMU_X86_64: qemu-x86_64
+        run: |
+          set -euo pipefail
+          # Separate processes reproduce the original CI signal-4 topology.
+          # The same compiled test binary is reused across all invocations.
+          for name in n3_selfhost_fixed_point_bootstrap_bit_exact n3_selfhost_stage2_compiles_and_executes_real_user_kernels; do
+            export NOESIS_CACHE_DIR="$(mktemp -d "$RUNNER_TEMP/noesis-n3-cache.XXXXXXXX")"
+            test -z "$(find "$NOESIS_CACHE_DIR" -mindepth 1 -print -quit)"
+            export NOESIS_TEST_N3_ARTIFACT_CACHE=cold
+            echo "COLD: $name"
+            cargo test --locked --test n3_selfhost "$name" -- --exact --test-threads=1 --nocapture
+            test -n "$(find "$NOESIS_CACHE_DIR/native_stage2" -type f -name 'stage2_*.so' -print -quit)"
+            manifest="$NOESIS_CACHE_DIR/stage2-shas.txt"
+            find "$NOESIS_CACHE_DIR/native_stage2" -type f -print0 | sort -z | xargs -0 sha256sum > "$manifest"
+            export NOESIS_TEST_N3_ARTIFACT_CACHE=warm
+            echo "WARM: $name"
+            cargo test --locked --test n3_selfhost "$name" -- --exact --test-threads=1 --nocapture
+            sha256sum --check "$manifest"
+          done
+          unset NOESIS_TEST_N3_ARTIFACT_CACHE
+          export NOESIS_CACHE_DIR="$(mktemp -d "$RUNNER_TEMP/noesis-n3-parallel.XXXXXXXX")"
+          echo "COLD PARALLEL: both original tests"
+          cargo test --locked --test n3_selfhost -- --test-threads=2 --nocapture
       - name: Run !N1 parity & !N2 native AOT prover tests
+        env:
+          NOESIS_TEST_QEMU_X86_64: qemu-x86_64
         run: cargo test --verbose
       - name: Verify CLI check, skills, mask, lens v2, native build, 8-target matrix & capsule pack
         run: |
