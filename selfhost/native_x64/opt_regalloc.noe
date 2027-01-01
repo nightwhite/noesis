@@ -38,6 +38,7 @@
 //   st[20] = abi_fp_arg_count
 //   st[21] = fn_name_off
 //   st[22] = fn_name_len
+//   st[26] = has_reduce_add (reserve one private SIMD eligibility slot)
 //
 // `classify_reduce_loop` return values & `pat_info: mut<usize>` (len >= 32):
 //   0 = PATTERN_NONE
@@ -543,6 +544,7 @@ pub fn analyze_function %0:ro<u8> %1:mut<usize> %2:mut<usize> %3:mut<u8> %4:mut<
   guard <= 2048 %8
   %9:usize = ld %1 9 // saved body_start cursor
   %10:usize = ld %1 10 // header token count
+  st %1 26 0 // reset per-function SIMD memo requirement
   // Clear reg_meta (16384B) and const_vals (2048 entries)
   for_range %11 0 2048
     %12:usize = mul %11 8
@@ -872,6 +874,9 @@ pub fn analyze_function %0:ro<u8> %1:mut<usize> %2:mut<usize> %3:mut<u8> %4:mut<
           %202:bool = eq %197 0x6464
           %203:bool = and %200 %201
           %204:bool = and %203 %202
+          if_cond %204
+            st %1 26 1
+          end
           %205:bool = eq %196 0x6D5F656375646572 // "reduce_max"/"reduce_min"
           %206:bool = eq %197 0x7861
           %207:bool = eq %197 0x6E69
@@ -1197,7 +1202,10 @@ pub fn analyze_function %0:ro<u8> %1:mut<usize> %2:mut<usize> %3:mut<u8> %4:mut<
     end
   end
   // Write summary outputs and restore `st[9]` to function body start
-  st %1 13 %45 // frame_slots
+  // The final slot is private to codegen; no vreg or slice can address it.
+  %389:usize = ld %1 26
+  %390:usize = add %45 %389
+  st %1 13 %390 // frame_slots (including private SIMD memo if needed)
   st %1 14 %343 // callee_saved_mask
   st %1 15 %46 // max_vreg_plus_1
   st %1 18 %344 // pinned_count
