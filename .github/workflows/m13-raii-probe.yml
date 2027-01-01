@@ -1,5 +1,4 @@
-# Temporary measurement of unmodified compiler behavior on the isolated draft PR.
-name: M13 RAII baseline
+name: M13 RAII verification
 on: pull_request
 permissions:
   contents: read
@@ -10,8 +9,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked --test n3_frontend m13_raii_map_minimal -- --exact --nocapture
-      - if: always()
-        run: cargo test --locked --test mcp_server m13_raii_origin_entrypoints -- --exact --nocapture
-      - if: always()
-        run: cargo test --locked --test mcp_server m13_raii_baseline_boundaries -- --exact --nocapture
+        with:
+          components: rustfmt, clippy
+      - name: Capture formatter output
+        run: |
+          cargo fmt --all
+          git diff --no-color --no-ext-diff -- '*.rs'
+      - name: Direct source map
+        run: cargo test --locked --test n3_frontend m13_raii_map_ -- --nocapture
+      - name: CLI and MCP source locations
+        run: cargo test --locked --test mcp_server m13_ -- --nocapture
+      - name: Fail closed
+        run: cargo test --locked --lib m13_raii_composition_rejects_missing_origin
+      - name: Related regression suites
+        run: cargo test --locked --test n3_frontend --test generics_enum_modules --test counterexample_diag --test m12_containers --test m12_async_n3
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked

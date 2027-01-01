@@ -11,7 +11,7 @@
 //! - `async_rt` (`async fn`, `await`, LIFO `defer`, `block_on`)
 //! - core `n3` (`extern fn`, byte-slice `.at`/`.at_ci`/`.put`/`.swap`, `arena_alloc`, `reduce`)
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{FrontendError, FrontendErrorKind};
 
@@ -98,6 +98,30 @@ fn is_preserved_raw_str_context(toks: &[Tok], str_idx: usize) -> bool {
 /// string literals, and `std::*` prelude calls into pure `!N3` with explicit `extern fn`
 /// declarations and automatic compiler-inserted RAII drops.
 pub fn desugar_n3_std_raii(src: &str) -> Result<String, FrontendError> {
+    Ok(desugar_n3_std_raii_with_map(src)?.text)
+}
+
+/// Physical intermediate lines; blank separators have no source construct.
+#[derive(Default)]
+pub(super) struct RaiiRewrite {
+    pub(super) text: String,
+    pub(super) input_lines: Vec<Option<usize>>,
+}
+
+impl RaiiRewrite {
+    fn push(&mut self, text: &str, origin: Option<usize>) {
+        self.text.push_str(text);
+        self.text.push('\n');
+        self.input_lines.push(origin);
+    }
+
+    fn append(&mut self, section: Self) {
+        self.text.push_str(&section.text);
+        self.input_lines.extend(section.input_lines);
+    }
+}
+
+pub(super) fn desugar_n3_std_raii_with_map(src: &str) -> Result<RaiiRewrite, FrontendError> {
     let toks = tokenize(src)?;
     let module = Parser::new(toks).parse_module()?;
     let mut lowerer = ModuleLowerer::new(&module);
@@ -399,6 +423,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, FrontendError> {
                 let start = i;
                 while i < bytes.len() && bytes[i] != b'"' {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        line += usize::from(bytes[i + 1] == b'\n');
                         i += 2;
                         continue;
                     }
@@ -432,6 +457,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, FrontendError> {
                 let start = i;
                 while i < bytes.len() && bytes[i] != b'\'' {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        line += usize::from(bytes[i + 1] == b'\n');
                         i += 2;
                         continue;
                     }
@@ -624,7 +650,8 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, FrontendError> {
 // ============================================================================
 
 struct Module {
-    uses: Vec<String>,
+    header_line: Option<usize>,
+    uses: Vec<(usize, String)>,
     extern_fns: Vec<ExternFnDef>,
     structs: Vec<StructDef>,
     enums: Vec<EnumDef>,
@@ -633,54 +660,76 @@ struct Module {
 }
 
 struct ExternFnDef {
+    line: usize,
     name: String,
     params: Vec<(Option<String>, String)>,
     ret_ty: String,
 }
 
 struct StructDef {
+    close_line: usize,
+    line: usize,
     pub_vis: bool,
     name: String,
-    fields: Vec<(String, String)>,
+    fields: Vec<(String, String, usize)>,
 }
 
 struct EnumDef {
+    close_line: usize,
+    line: usize,
     pub_vis: bool,
     name: String,
     variants: Vec<EnumVariantDef>,
 }
 
 struct EnumVariantDef {
+    line: usize,
     name: String,
     payload_tys: Vec<String>,
 }
 
 struct ImplBlock {
+    close_line: usize,
+    line: usize,
     target: String,
     methods: Vec<ImplMethod>,
 }
 
 struct ImplMethod {
+    line: usize,
     pub_vis: bool,
     name: String,
     has_self: bool,
     mut_self: bool,
     params: Vec<(String, String)>,
     ret_ty: String,
-    body: Vec<Stmt>,
+    body: Block,
 }
 
 struct FnDef {
+    line: usize,
     pub_vis: bool,
     is_async: bool,
     name: String,
     params: Vec<(String, String)>,
     ret_ty: String,
-    body: Vec<Stmt>,
+    body: Block,
 }
 
 #[derive(Clone)]
-enum Stmt {
+struct Stmt {
+    line: usize,
+    kind: StmtKind,
+}
+
+#[derive(Clone)]
+struct Block {
+    stmts: Vec<Stmt>,
+    close_line: usize,
+}
+
+#[derive(Clone)]
+enum StmtKind {
     Guard {
         conds: Vec<Expr>,
     },
@@ -705,22 +754,22 @@ enum Stmt {
         iv: String,
         lo: Expr,
         hi: Expr,
-        body: Vec<Stmt>,
+        body: Block,
     },
     While {
         cond: Expr,
-        body: Vec<Stmt>,
+        body: Block,
     },
     If {
         cond: Expr,
-        then_b: Vec<Stmt>,
-        else_b: Option<Vec<Stmt>>,
+        then_b: Block,
+        else_b: Option<(usize, Block)>,
     },
     Defer {
-        body: Vec<Stmt>,
+        body: Block,
     },
     Block {
-        body: Vec<Stmt>,
+        body: Block,
     },
     Ret {
         expr: Option<Expr>,
@@ -778,6 +827,7 @@ enum ExprKind {
 
 #[derive(Clone)]
 struct MatchArm {
+    line: usize,
     pat: MatchPat,
     body: ArmBody,
 }
@@ -797,7 +847,7 @@ enum MatchPat {
 #[derive(Clone)]
 enum ArmBody {
     Expr(Expr),
-    Block(Vec<Stmt>),
+    Block(Block),
     Stmt(Box<Stmt>),
 }
 
@@ -915,6 +965,7 @@ impl Parser {
 
     fn parse_module(&mut self) -> Result<Module, FrontendError> {
         self.skip_nl();
+        let header_line = self.is_op("!").then_some(self.cur().line);
         if self.match_op("!") {
             let (hdr, line) = self.eat_ident()?;
             if hdr != "N3" {
@@ -940,7 +991,7 @@ impl Parser {
                 break;
             }
             if self.is_ident("use") {
-                uses.push(self.parse_use()?);
+                uses.push((self.cur().line, self.parse_use()?));
             } else if self.is_ident("extern") {
                 extern_fns.push(self.parse_extern_fn()?);
             } else if self.is_ident("struct")
@@ -962,6 +1013,7 @@ impl Parser {
         }
 
         Ok(Module {
+            header_line,
             uses,
             extern_fns,
             structs,
@@ -991,6 +1043,7 @@ impl Parser {
     }
 
     fn parse_extern_fn(&mut self) -> Result<ExternFnDef, FrontendError> {
+        let line = self.cur().line;
         self.eat_kw("extern")?;
         self.eat_kw("fn")?;
         let (name, _) = self.eat_ident()?;
@@ -1027,6 +1080,7 @@ impl Parser {
         };
         let _ = self.match_op(";");
         Ok(ExternFnDef {
+            line,
             name,
             params,
             ret_ty,
@@ -1034,6 +1088,7 @@ impl Parser {
     }
 
     fn parse_struct(&mut self) -> Result<StructDef, FrontendError> {
+        let line = self.cur().line;
         let mut pub_vis = false;
         if self.is_ident("pub") {
             pub_vis = true;
@@ -1058,13 +1113,15 @@ impl Parser {
                     format!("unclosed `struct {name}` definition"),
                 ));
             }
-            let (fname, _) = self.eat_ident()?;
+            let (fname, line) = self.eat_ident()?;
             self.eat_op(":")?;
             let fty = self.parse_type()?;
-            fields.push((fname, fty));
+            fields.push((fname, fty, line));
             let _ = self.match_op(",") || self.match_op(";");
         }
         Ok(StructDef {
+            line,
+            close_line: self.toks[self.i - 1].line,
             pub_vis,
             name,
             fields,
@@ -1072,6 +1129,7 @@ impl Parser {
     }
 
     fn parse_enum(&mut self) -> Result<EnumDef, FrontendError> {
+        let line = self.cur().line;
         let mut pub_vis = false;
         if self.is_ident("pub") {
             pub_vis = true;
@@ -1096,7 +1154,7 @@ impl Parser {
                     format!("unclosed `enum {name}` definition"),
                 ));
             }
-            let (vname, _) = self.eat_ident()?;
+            let (vname, line) = self.eat_ident()?;
             let mut payload_tys = Vec::new();
             if self.match_op("(") {
                 self.skip_nl();
@@ -1111,12 +1169,15 @@ impl Parser {
                 self.eat_op(")")?;
             }
             variants.push(EnumVariantDef {
+                line,
                 name: vname,
                 payload_tys,
             });
             let _ = self.match_op(",") || self.match_op(";");
         }
         Ok(EnumDef {
+            line,
+            close_line: self.toks[self.i - 1].line,
             pub_vis,
             name,
             variants,
@@ -1124,6 +1185,7 @@ impl Parser {
     }
 
     fn parse_impl(&mut self) -> Result<ImplBlock, FrontendError> {
+        let line = self.cur().line;
         self.eat_kw("impl")?;
         let (target, _) = self.eat_ident()?;
         self.skip_nl();
@@ -1145,10 +1207,13 @@ impl Parser {
             }
             methods.push(self.parse_impl_method()?);
         }
-        Ok(ImplBlock { target, methods })
+        Ok(ImplBlock {
+            line,
+            close_line: self.toks[self.i - 1].line, target, methods })
     }
 
     fn parse_impl_method(&mut self) -> Result<ImplMethod, FrontendError> {
+        let line = self.cur().line;
         let mut pub_vis = false;
         if self.is_ident("pub") {
             pub_vis = true;
@@ -1199,6 +1264,7 @@ impl Parser {
         self.skip_nl();
         let body = self.parse_block()?;
         Ok(ImplMethod {
+            line,
             pub_vis,
             name,
             has_self,
@@ -1210,6 +1276,7 @@ impl Parser {
     }
 
     fn parse_fn(&mut self) -> Result<FnDef, FrontendError> {
+        let line = self.cur().line;
         let mut pub_vis = false;
         let mut is_async = false;
         if self.is_ident("pub") {
@@ -1249,6 +1316,7 @@ impl Parser {
         self.skip_nl();
         let body = self.parse_block()?;
         Ok(FnDef {
+            line,
             pub_vis,
             is_async,
             name,
@@ -1258,7 +1326,7 @@ impl Parser {
         })
     }
 
-    fn parse_block(&mut self) -> Result<Vec<Stmt>, FrontendError> {
+    fn parse_block(&mut self) -> Result<Block, FrontendError> {
         let open_line = self.eat_op("{")?;
         let mut stmts = Vec::new();
         loop {
@@ -1277,7 +1345,7 @@ impl Parser {
             }
             stmts.push(self.parse_stmt()?);
         }
-        Ok(stmts)
+        Ok(Block { stmts, close_line: self.toks[self.i - 1].line })
     }
 
     fn parse_expr_no_struct(&mut self) -> Result<Expr, FrontendError> {
@@ -1298,15 +1366,20 @@ impl Parser {
 
     fn parse_stmt(&mut self) -> Result<Stmt, FrontendError> {
         let line = self.cur().line;
+        Ok(Stmt { line, kind: self.parse_stmt_kind()? })
+    }
+
+    fn parse_stmt_kind(&mut self) -> Result<StmtKind, FrontendError> {
+        let line = self.cur().line;
         if self.is_op("{") {
             let body = self.parse_block()?;
-            return Ok(Stmt::Block { body });
+            return Ok(StmtKind::Block { body });
         }
         if self.is_ident("defer") {
             self.i += 1;
             self.skip_nl();
             let body = self.parse_block()?;
-            return Ok(Stmt::Defer { body });
+            return Ok(StmtKind::Defer { body });
         }
         if self.is_ident("guard") {
             self.i += 1;
@@ -1314,7 +1387,7 @@ impl Parser {
             while self.match_op(",") {
                 conds.push(self.parse_expr_with_struct()?);
             }
-            return Ok(Stmt::Guard { conds });
+            return Ok(StmtKind::Guard { conds });
         }
         if self.is_ident("let") || self.is_ident("var") {
             let is_var = self.is_ident("var");
@@ -1328,9 +1401,9 @@ impl Parser {
             self.eat_op("=")?;
             let expr = self.parse_expr_with_struct()?;
             return Ok(if is_var {
-                Stmt::Var { name, ty, expr }
+                StmtKind::Var { name, ty, expr }
             } else {
-                Stmt::Let { name, ty, expr }
+                StmtKind::Let { name, ty, expr }
             });
         }
         if self.is_ident("par") {
@@ -1343,7 +1416,7 @@ impl Parser {
             let hi = self.parse_expr_no_struct()?;
             self.skip_nl();
             let body = self.parse_block()?;
-            return Ok(Stmt::For {
+            return Ok(StmtKind::For {
                 par: true,
                 iv,
                 lo,
@@ -1360,7 +1433,7 @@ impl Parser {
             let hi = self.parse_expr_no_struct()?;
             self.skip_nl();
             let body = self.parse_block()?;
-            return Ok(Stmt::For {
+            return Ok(StmtKind::For {
                 par: false,
                 iv,
                 lo,
@@ -1373,7 +1446,7 @@ impl Parser {
             let cond = self.parse_expr_no_struct()?;
             self.skip_nl();
             let body = self.parse_block()?;
-            return Ok(Stmt::While { cond, body });
+            return Ok(StmtKind::While { cond, body });
         }
         if self.is_ident("if") {
             self.i += 1;
@@ -1382,17 +1455,21 @@ impl Parser {
             let then_b = self.parse_block()?;
             self.skip_nl();
             let else_b = if self.is_ident("else") {
+                let else_line = self.cur().line;
                 self.i += 1;
                 self.skip_nl();
                 if self.is_ident("if") {
-                    Some(vec![self.parse_stmt()?])
+                    let nested = self.parse_stmt()?;
+                    let StmtKind::If { then_b, else_b, .. } = &nested.kind else { unreachable!() };
+                    let close_line = else_b.as_ref().map_or(then_b.close_line, |(_, b)| b.close_line);
+                    Some((else_line, Block { stmts: vec![nested], close_line }))
                 } else {
-                    Some(self.parse_block()?)
+                    Some((else_line, self.parse_block()?))
                 }
             } else {
                 None
             };
-            return Ok(Stmt::If {
+            return Ok(StmtKind::If {
                 cond,
                 then_b,
                 else_b,
@@ -1405,24 +1482,24 @@ impl Parser {
                 || self.is_op(";")
                 || self.is_op(",")
             {
-                return Ok(Stmt::Ret { expr: None });
+                return Ok(StmtKind::Ret { expr: None });
             }
             let expr = self.parse_expr_with_struct()?;
-            return Ok(Stmt::Ret { expr: Some(expr) });
+            return Ok(StmtKind::Ret { expr: Some(expr) });
         }
         if self.is_ident("break") {
             self.i += 1;
-            return Ok(Stmt::Break);
+            return Ok(StmtKind::Break);
         }
         if self.is_ident("continue") {
             self.i += 1;
-            return Ok(Stmt::Continue);
+            return Ok(StmtKind::Continue);
         }
 
         let lhs = self.parse_expr_with_struct()?;
         if self.match_op("=") {
             let rhs = self.parse_expr_with_struct()?;
-            return Ok(Stmt::Assign {
+            return Ok(StmtKind::Assign {
                 lhs,
                 op: None,
                 rhs,
@@ -1433,7 +1510,7 @@ impl Parser {
         for cop in compound_ops {
             if self.match_op(cop) {
                 let rhs = self.parse_expr_with_struct()?;
-                return Ok(Stmt::Assign {
+                return Ok(StmtKind::Assign {
                     lhs,
                     op: Some(cop.to_string()),
                     rhs,
@@ -1441,7 +1518,7 @@ impl Parser {
                 });
             }
         }
-        Ok(Stmt::Eval { expr: lhs })
+        Ok(StmtKind::Eval { expr: lhs })
     }
 
     fn parse_expr(&mut self) -> Result<Expr, FrontendError> {
@@ -1973,14 +2050,15 @@ impl Parser {
             ArmBody::Stmt(Box::new(self.parse_stmt()?))
         } else {
             let e = self.parse_expr_with_struct()?;
+            let stmt_line = e.line;
             if self.match_op("=") {
                 let rhs = self.parse_expr_with_struct()?;
-                ArmBody::Stmt(Box::new(Stmt::Assign {
+                ArmBody::Stmt(Box::new(Stmt {line: stmt_line, kind: StmtKind::Assign {
                     lhs: e,
                     op: None,
                     rhs,
                     line,
-                }))
+                }}))
             } else {
                 let compound_ops = ["+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "<<=", ">>="];
                 let mut found = None;
@@ -1992,19 +2070,19 @@ impl Parser {
                 }
                 if let Some(op) = found {
                     let rhs = self.parse_expr_with_struct()?;
-                    ArmBody::Stmt(Box::new(Stmt::Assign {
+                    ArmBody::Stmt(Box::new(Stmt {line: stmt_line, kind: StmtKind::Assign {
                         lhs: e,
                         op: Some(op),
                         rhs,
                         line,
-                    }))
+                    }}))
                 } else {
                     ArmBody::Expr(e)
                 }
             }
         };
         let _ = self.match_op(",");
-        Ok(MatchArm { pat, body })
+        Ok(MatchArm { line, pat, body })
     }
 
     fn parse_match_pat(&mut self) -> Result<MatchPat, FrontendError> {
@@ -2100,9 +2178,9 @@ fn is_scalar_type(s: &str) -> bool {
 
 struct ModuleLowerer {
     existing_externs: HashSet<String>,
-    needed_externs: BTreeSet<String>,
+    needed_externs: BTreeMap<String, usize>,
     lit_map: HashMap<Vec<u8>, String>,
-    lit_defs: Vec<(String, Vec<u8>)>,
+    lit_defs: Vec<(String, Vec<u8>, usize)>,
     fn_ret_tys: HashMap<String, N3Ty>,
     method_ret_tys: HashMap<(String, String), N3Ty>,
     struct_fields: HashMap<(String, String), N3Ty>,
@@ -2125,7 +2203,7 @@ impl ModuleLowerer {
             fn_ret_tys.insert(f.name.clone(), N3Ty::parse(&f.ret_ty));
         }
         for s in &module.structs {
-            for (fname, fty) in &s.fields {
+            for (fname, fty, _) in &s.fields {
                 struct_fields.insert((s.name.clone(), fname.clone()), N3Ty::parse(fty));
             }
         }
@@ -2143,7 +2221,7 @@ impl ModuleLowerer {
 
         Self {
             existing_externs,
-            needed_externs: BTreeSet::new(),
+            needed_externs: BTreeMap::new(),
             lit_map: HashMap::new(),
             lit_defs: Vec::new(),
             fn_ret_tys,
@@ -2153,59 +2231,59 @@ impl ModuleLowerer {
         }
     }
 
-    fn require_extern(&mut self, sym: &str) {
-        self.needed_externs.insert(sym.to_string());
+    fn require_extern(&mut self, sym: &str, line: usize) {
+        self.needed_externs.entry(sym.to_owned()).or_insert(line);
     }
 
-    fn intern_string_lit(&mut self, bs: &[u8]) -> String {
+    fn intern_string_lit(&mut self, bs: &[u8], line: usize) -> String {
         if bs.is_empty() {
-            self.require_extern("noesis_str_empty");
+            self.require_extern("noesis_str_empty", line);
             return "noesis_str_empty()".to_string();
         }
-        self.require_extern("noesis_str_new");
+        self.require_extern("noesis_str_new", line);
         if let Some(name) = self.lit_map.get(bs) {
             return format!("{name}()");
         }
         let name = format!("__noesis_lit_{}", self.lit_defs.len());
         self.lit_map.insert(bs.to_vec(), name.clone());
-        self.lit_defs.push((name.clone(), bs.to_vec()));
+        self.lit_defs.push((name.clone(), bs.to_vec(), line));
         format!("{name}()")
     }
 
-    fn lower_module(&mut self, module: &Module) -> Result<String, FrontendError> {
-        let mut body_sections: Vec<String> = Vec::new();
+    fn lower_module(&mut self, module: &Module) -> Result<RaiiRewrite, FrontendError> {
+        let mut body_sections: Vec<RaiiRewrite> = Vec::new();
 
         for s in &module.structs {
-            let mut out = String::new();
+            let mut out = RaiiRewrite::default();
             let vis = if s.pub_vis { "pub " } else { "" };
-            out.push_str(&format!("{vis}struct {} {{\n", s.name));
-            for (fname, fty) in &s.fields {
-                out.push_str(&format!("    {fname}: {},\n", lower_type_str(fty)));
+            out.push(&format!("{vis}struct {} {{", s.name), Some(s.line));
+            for (fname, fty, line) in &s.fields {
+                out.push(&format!("    {fname}: {},", lower_type_str(fty)), Some(*line));
             }
-            out.push_str("}\n");
+            out.push("}", Some(s.close_line));
             body_sections.push(out);
         }
 
         for e in &module.enums {
-            let mut out = String::new();
+            let mut out = RaiiRewrite::default();
             let vis = if e.pub_vis { "pub " } else { "" };
-            out.push_str(&format!("{vis}enum {} {{\n", e.name));
+            out.push(&format!("{vis}enum {} {{", e.name), Some(e.line));
             for v in &e.variants {
                 if v.payload_tys.is_empty() {
-                    out.push_str(&format!("    {},\n", v.name));
+                    out.push(&format!("    {},", v.name), Some(v.line));
                 } else {
                     let ptys: Vec<String> =
                         v.payload_tys.iter().map(|t| lower_type_str(t)).collect();
-                    out.push_str(&format!("    {}({}),\n", v.name, ptys.join(", ")));
+                    out.push(&format!("    {}({}),", v.name, ptys.join(", ")), Some(v.line));
                 }
             }
-            out.push_str("}\n");
+            out.push("}", Some(e.close_line));
             body_sections.push(out);
         }
 
         for imp in &module.impls {
-            let mut out = String::new();
-            out.push_str(&format!("impl {} {{\n", imp.target));
+            let mut out = RaiiRewrite::default();
+            out.push(&format!("impl {} {{", imp.target), Some(imp.line));
             for m in &imp.methods {
                 let mut fl = FnLowerer::new(self, false, N3Ty::parse(&m.ret_ty));
                 let mut params_fmt = Vec::new();
@@ -2224,23 +2302,20 @@ impl ModuleLowerer {
                 let vis = if m.pub_vis { "pub " } else { "" };
                 let ret_low = lower_type_str(&m.ret_ty);
                 let header = if ret_low == "void" {
-                    format!("    {vis}fn {}({}) {{\n", m.name, params_fmt.join(", "))
+                    format!("    {vis}fn {}({}) {{", m.name, params_fmt.join(", "))
                 } else {
                     format!(
-                        "    {vis}fn {}({}) -> {ret_low} {{\n",
+                        "    {vis}fn {}({}) -> {ret_low} {{",
                         m.name,
                         params_fmt.join(", ")
                     )
                 };
-                out.push_str(&header);
+                out.push(&header, Some(m.line));
                 let body_lines = fl.lower_fn_body(&m.body, 2)?;
-                for l in body_lines {
-                    out.push_str(&l);
-                    out.push('\n');
-                }
-                out.push_str("    }\n");
+                for (line, origin) in body_lines { out.push(&line, Some(origin)); }
+                out.push("    }", Some(m.body.close_line));
             }
-            out.push_str("}\n");
+            out.push("}", Some(imp.close_line));
             body_sections.push(out);
         }
 
@@ -2254,29 +2329,28 @@ impl ModuleLowerer {
             let vis = if f.pub_vis { "pub " } else { "" };
             let asy = if f.is_async { "async " } else { "" };
             let ret_low = lower_type_str(&f.ret_ty);
-            let mut out = if ret_low == "void" {
-                format!("{vis}{asy}fn {}({}) {{\n", f.name, params_fmt.join(", "))
+            let header = if ret_low == "void" {
+                format!("{vis}{asy}fn {}({}) {{", f.name, params_fmt.join(", "))
             } else {
                 format!(
-                    "{vis}{asy}fn {}({}) -> {ret_low} {{\n",
+                    "{vis}{asy}fn {}({}) -> {ret_low} {{",
                     f.name,
                     params_fmt.join(", ")
                 )
             };
+            let mut out = RaiiRewrite::default();
+            out.push(&header, Some(f.line));
             let body_lines = fl.lower_fn_body(&f.body, 1)?;
-            for l in body_lines {
-                out.push_str(&l);
-                out.push('\n');
-            }
-            out.push_str("}\n");
+            for (line, origin) in body_lines { out.push(&line, Some(origin)); }
+            out.push("}", Some(f.body.close_line));
             body_sections.push(out);
         }
 
         // Assemble final `!N3` output: header, uses, user externs, auto externs, items, lit helpers.
-        let mut final_out = String::from("!N3\n");
-        for u in &module.uses {
-            final_out.push_str(u);
-            final_out.push('\n');
+        let mut final_out = RaiiRewrite::default();
+        final_out.push("!N3", module.header_line);
+        for (line, u) in &module.uses {
+            final_out.push(u, Some(*line));
         }
         for ef in &module.extern_fns {
             let p_str = ef
@@ -2288,30 +2362,29 @@ impl ModuleLowerer {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            final_out.push_str(&format!(
-                "extern fn {}({p_str}) -> {}\n",
+            final_out.push(&format!(
+                "extern fn {}({p_str}) -> {}",
                 ef.name,
                 lower_type_str(&ef.ret_ty)
-            ));
+            ), Some(ef.line));
         }
-        for sym in &self.needed_externs {
+        for (sym, line) in &self.needed_externs {
             if self.existing_externs.contains(sym) {
                 continue;
             }
             if let Some(decl) = runtime_extern_decl(sym) {
-                final_out.push_str(decl);
-                final_out.push('\n');
+                final_out.push(decl, Some(*line));
             }
         }
         for sec in body_sections {
-            final_out.push('\n');
-            final_out.push_str(&sec);
+            final_out.push("", None);
+            final_out.append(sec);
         }
-        for (name, bs) in &self.lit_defs {
-            final_out.push_str(&format!(
-                "\nfn {name}() -> i64 {{\n    ret __noesis_str_from_lit({})\n}}\n",
-                encode_str_literal(bs)
-            ));
+        for (name, bs, line) in &self.lit_defs {
+            final_out.push("", None);
+            final_out.push(&format!("fn {name}() -> i64 {{"), Some(*line));
+            final_out.push(&format!("    ret __noesis_str_from_lit({})", encode_str_literal(bs)), Some(*line));
+            final_out.push("}", Some(*line));
         }
         Ok(final_out)
     }
@@ -2332,7 +2405,7 @@ struct VarEntry {
 #[derive(Clone)]
 enum ScopeCleanup {
     Drop { lowered: String, kind: RaiiKind },
-    Defer(Vec<Stmt>),
+    Defer(Block),
 }
 
 struct Scope {
@@ -2364,7 +2437,7 @@ struct FnLowerer<'a> {
     scopes: Vec<Scope>,
     used_names: HashSet<String>,
     tmp_seq: usize,
-    out: Vec<String>,
+    out: Vec<(String, usize)>,
     indent: usize,
 }
 
@@ -2420,9 +2493,9 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    fn emit_line(&mut self, line: String) {
+    fn emit_line(&mut self, origin: usize, line: String) {
         let pad = "    ".repeat(self.indent);
-        self.out.push(format!("{pad}{line}"));
+        self.out.push((format!("{pad}{line}"), origin));
     }
 
     fn lookup_var(&self, name: &str) -> Option<&VarEntry> {
@@ -2454,16 +2527,16 @@ impl<'a> FnLowerer<'a> {
         false
     }
 
-    fn emit_drop_call(&mut self, lowered: &str, kind: RaiiKind) {
+    fn emit_drop_call(&mut self, lowered: &str, kind: RaiiKind, line: usize) {
         if let Some(drop_fn) = kind.drop_fn() {
-            self.ml.require_extern(drop_fn);
-            self.emit_line(format!("{drop_fn}({lowered})"));
+            self.ml.require_extern(drop_fn, line);
+            self.emit_line(line, format!("{drop_fn}({lowered})"));
         }
     }
 
-    fn drop_stmt_temps(&mut self, temps: &[(String, RaiiKind)]) {
+    fn drop_stmt_temps(&mut self, temps: &[(String, RaiiKind)], line: usize) {
         for (t, k) in temps.iter().rev() {
-            self.emit_drop_call(t, *k);
+            self.emit_drop_call(t, *k, line);
         }
     }
 
@@ -2471,6 +2544,7 @@ impl<'a> FnLowerer<'a> {
         &mut self,
         start_scope_idx: usize,
         skip_lowered: Option<&str>,
+        line: usize,
     ) -> Result<(), FrontendError> {
         // Snapshot cleanups from innermost down to `start_scope_idx` in LIFO order.
         let mut actions: Vec<ScopeCleanup> = Vec::new();
@@ -2486,13 +2560,13 @@ impl<'a> FnLowerer<'a> {
                         continue;
                     }
                     if self.is_live_owned_lowered(&lowered) {
-                        self.emit_drop_call(&lowered, kind);
+                        self.emit_drop_call(&lowered, kind, line);
                     }
                 }
                 ScopeCleanup::Defer(body) => {
                     self.scopes.push(Scope::new(false));
-                    let _ = self.lower_stmts(&body)?;
-                    self.emit_top_scope_cleanups()?;
+                    let _ = self.lower_stmts(&body.stmts)?;
+                    self.emit_top_scope_cleanups(body.close_line)?;
                     self.scopes.pop();
                 }
             }
@@ -2500,12 +2574,12 @@ impl<'a> FnLowerer<'a> {
         Ok(())
     }
 
-    fn emit_top_scope_cleanups(&mut self) -> Result<(), FrontendError> {
+    fn emit_top_scope_cleanups(&mut self, line: usize) -> Result<(), FrontendError> {
         let top = self.scopes.len().saturating_sub(1);
-        self.emit_scope_cleanups_from(top, None)
+        self.emit_scope_cleanups_from(top, None, line)
     }
 
-    fn emit_loop_exit_cleanups(&mut self) -> Result<(), FrontendError> {
+    fn emit_loop_exit_cleanups(&mut self, line: usize) -> Result<(), FrontendError> {
         let mut loop_idx = None;
         for (i, s) in self.scopes.iter().enumerate().rev() {
             if s.is_loop {
@@ -2514,20 +2588,20 @@ impl<'a> FnLowerer<'a> {
             }
         }
         if let Some(idx) = loop_idx {
-            self.emit_scope_cleanups_from(idx, None)?;
+            self.emit_scope_cleanups_from(idx, None, line)?;
         }
         Ok(())
     }
 
     fn lower_fn_body(
         &mut self,
-        stmts: &[Stmt],
+        body: &Block,
         base_indent: usize,
-    ) -> Result<Vec<String>, FrontendError> {
+    ) -> Result<Vec<(String, usize)>, FrontendError> {
         self.indent = base_indent;
-        let terminated = self.lower_stmts(stmts)?;
+        let terminated = self.lower_stmts(&body.stmts)?;
         if !terminated {
-            self.emit_top_scope_cleanups()?;
+            self.emit_top_scope_cleanups(body.close_line)?;
         }
         Ok(std::mem::take(&mut self.out))
     }
@@ -2545,13 +2619,14 @@ impl<'a> FnLowerer<'a> {
 
     fn materialize_if_owned(
         &mut self,
+        line: usize,
         val: LoweredExpr,
         stmt_temps: &mut Vec<(String, RaiiKind)>,
     ) -> LoweredExpr {
         if val.owned {
             if let Some(kind) = val.ty.raii_kind() {
                 let tmp = self.fresh_tmp("tmp");
-                self.emit_line(format!("let {tmp}: i64 = {}", val.code));
+                self.emit_line(line, format!("let {tmp}: i64 = {}", val.code));
                 stmt_temps.push((tmp.clone(), kind));
                 return LoweredExpr {
                     code: tmp,
@@ -2572,47 +2647,48 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_stmt(&mut self, st: &Stmt) -> Result<bool, FrontendError> {
-        match st {
-            Stmt::Guard { conds } => {
+        let line = st.line;
+        match &st.kind {
+            StmtKind::Guard { conds } => {
                 let mut parts = Vec::with_capacity(conds.len());
                 let mut temps = Vec::new();
                 for c in conds {
                     let v = self.lower_expr(c, &mut temps)?;
                     parts.push(v.code);
                 }
-                self.emit_line(format!("guard {}", parts.join(", ")));
-                self.drop_stmt_temps(&temps);
+                self.emit_line(line, format!("guard {}", parts.join(", ")));
+                self.drop_stmt_temps(&temps, line);
                 Ok(false)
             }
-            Stmt::Block { body } => {
+            StmtKind::Block { body } => {
                 self.scopes.push(Scope::new(false));
-                let term = self.lower_stmts(body)?;
+                let term = self.lower_stmts(&body.stmts)?;
                 if !term {
-                    self.emit_top_scope_cleanups()?;
+                    self.emit_top_scope_cleanups(body.close_line)?;
                 }
                 self.scopes.pop();
                 Ok(term)
             }
-            Stmt::Defer { body } => {
+            StmtKind::Defer { body } => {
                 if self.is_async {
                     // Preserve `defer { ... }` for `async_rt/coro.rs` frame cancellation unwinding.
-                    self.emit_line("defer {".to_string());
+                    self.emit_line(line, "defer {".to_string());
                     self.indent += 1;
                     self.scopes.push(Scope::new(false));
-                    let term = self.lower_stmts(body)?;
+                    let term = self.lower_stmts(&body.stmts)?;
                     if !term {
-                        self.emit_top_scope_cleanups()?;
+                        self.emit_top_scope_cleanups(body.close_line)?;
                     }
                     self.scopes.pop();
                     self.indent -= 1;
-                    self.emit_line("}".to_string());
+                    self.emit_line(body.close_line, "}".to_string());
                 } else if let Some(scope) = self.scopes.last_mut() {
                     scope.cleanups.push(ScopeCleanup::Defer(body.clone()));
                 }
                 Ok(false)
             }
-            Stmt::Let { name, ty, expr } | Stmt::Var { name, ty, expr } => {
-                let is_var = matches!(st, Stmt::Var { .. });
+            StmtKind::Let { name, ty, expr } | StmtKind::Var { name, ty, expr } => {
+                let is_var = matches!(&st.kind, StmtKind::Var { .. });
                 let kw = if is_var { "var" } else { "let" };
                 let annotated_ty = ty.as_ref().map(|t| N3Ty::parse(t));
 
@@ -2622,7 +2698,7 @@ impl<'a> FnLowerer<'a> {
                     if self.match_needs_stmt_lowering(arms, annotated_ty.as_ref()) {
                         return self.lower_match_binding(
                             name,
-                            is_var,
+                            line,
                             annotated_ty,
                             scrutinee,
                             arms,
@@ -2633,7 +2709,7 @@ impl<'a> FnLowerer<'a> {
                 // Special case: `let x = cond ? a : b` where branches allocate RAII handles.
                 if let ExprKind::Sel(c, t, f) = &expr.kind {
                     if self.expr_produces_raii(t) || self.expr_produces_raii(f) {
-                        return self.lower_sel_binding(name, is_var, annotated_ty, c, t, f);
+                        return self.lower_sel_binding(name, line, annotated_ty, c, t, f);
                     }
                 }
 
@@ -2649,20 +2725,20 @@ impl<'a> FnLowerer<'a> {
                     let disc = self.fresh_tmp("disc");
                     if let Some(kind) = final_ty.raii_kind() {
                         if val.owned {
-                            self.emit_line(format!("let {disc}: i64 = {}", val.code));
-                            self.drop_stmt_temps(&temps);
-                            self.emit_drop_call(&disc, kind);
+                            self.emit_line(line, format!("let {disc}: i64 = {}", val.code));
+                            self.drop_stmt_temps(&temps, line);
+                            self.emit_drop_call(&disc, kind, line);
                             return Ok(false);
                         }
                     }
                     if matches!(&final_ty, N3Ty::Plain(s) if s == "void") {
-                        self.emit_line(val.code);
+                        self.emit_line(line, val.code);
                     } else if let Some(lt) = final_ty.lowered_str() {
-                        self.emit_line(format!("let {disc}: {lt} = {}", val.code));
+                        self.emit_line(line, format!("let {disc}: {lt} = {}", val.code));
                     } else {
-                        self.emit_line(format!("let {disc} = {}", val.code));
+                        self.emit_line(line, format!("let {disc} = {}", val.code));
                     }
-                    self.drop_stmt_temps(&temps);
+                    self.drop_stmt_temps(&temps, line);
                     return Ok(false);
                 }
 
@@ -2673,7 +2749,7 @@ impl<'a> FnLowerer<'a> {
                         (val.code, true)
                     } else if kind == RaiiKind::String {
                         // Copying a String variable/param clones so both stay independently owned!
-                        self.ml.require_extern("noesis_str_clone");
+                        self.ml.require_extern("noesis_str_clone", line);
                         (format!("noesis_str_clone({})", val.code), true)
                     } else if let ExprKind::Var(src_name) = &expr.kind {
                         // Moving a non-String RAII handle (Vec/Map/KvStore/HttpServer/HttpReq)
@@ -2691,8 +2767,8 @@ impl<'a> FnLowerer<'a> {
                         (val.code, false)
                     };
 
-                    self.emit_line(format!("{kw} {lowered_name}: i64 = {rhs_code}"));
-                    self.drop_stmt_temps(&temps);
+                    self.emit_line(line, format!("{kw} {lowered_name}: i64 = {rhs_code}"));
+                    self.drop_stmt_temps(&temps, line);
                     if let Some(scope) = self.scopes.last_mut() {
                         scope.vars.insert(
                             name.clone(),
@@ -2714,11 +2790,11 @@ impl<'a> FnLowerer<'a> {
                 }
 
                 if let Some(lt) = final_ty.lowered_str() {
-                    self.emit_line(format!("{kw} {lowered_name}: {lt} = {}", val.code));
+                    self.emit_line(line, format!("{kw} {lowered_name}: {lt} = {}", val.code));
                 } else {
-                    self.emit_line(format!("{kw} {lowered_name} = {}", val.code));
+                    self.emit_line(line, format!("{kw} {lowered_name} = {}", val.code));
                 }
-                self.drop_stmt_temps(&temps);
+                self.drop_stmt_temps(&temps, line);
                 if let Some(scope) = self.scopes.last_mut() {
                     scope.vars.insert(
                         name.clone(),
@@ -2732,7 +2808,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 Ok(false)
             }
-            Stmt::Assign { lhs, op, rhs, line } => {
+            StmtKind::Assign { lhs, op, rhs, line: error_line } => {
                 // Check for reassignment of an owned RAII `var` (including `s += "!"`)
                 if let ExprKind::Var(vname) = &lhs.kind {
                     if let Some(entry) = self.lookup_var(vname).cloned() {
@@ -2746,12 +2822,12 @@ impl<'a> FnLowerer<'a> {
                                         Box::new(lhs.clone()),
                                         Box::new(rhs.clone()),
                                     ),
-                                    line: *line,
+                                    line: *error_line,
                                 }
                             } else if op.is_some() {
                                 return Err(FrontendError::at_line(
                                     FrontendErrorKind::ParseError,
-                                    *line,
+                                    *error_line,
                                     format!(
                                         "compound assignment `{}` is not supported on handle `{vname}`",
                                         op.as_deref().unwrap_or("")
@@ -2766,7 +2842,7 @@ impl<'a> FnLowerer<'a> {
                             let new_code = if val.owned {
                                 val.code
                             } else if kind == RaiiKind::String {
-                                self.ml.require_extern("noesis_str_clone");
+                                self.ml.require_extern("noesis_str_clone", line);
                                 format!("noesis_str_clone({})", val.code)
                             } else {
                                 if let ExprKind::Var(src_name) = &effective_rhs.kind {
@@ -2776,12 +2852,12 @@ impl<'a> FnLowerer<'a> {
                             };
 
                             let new_tmp = self.fresh_tmp("rebind");
-                            self.emit_line(format!("let {new_tmp}: i64 = {new_code}"));
-                            self.drop_stmt_temps(&temps);
+                            self.emit_line(line, format!("let {new_tmp}: i64 = {new_code}"));
+                            self.drop_stmt_temps(&temps, line);
                             if entry.owned_local && !entry.moved_or_consumed {
-                                self.emit_drop_call(&entry.lowered, kind);
+                                self.emit_drop_call(&entry.lowered, kind, line);
                             }
-                            self.emit_line(format!("{} = {new_tmp}", entry.lowered));
+                            self.emit_line(line, format!("{} = {new_tmp}", entry.lowered));
                             // Ensure target is marked live again after reassignment
                             for scope in self.scopes.iter_mut().rev() {
                                 if let Some(v) = scope.vars.get_mut(vname) {
@@ -2798,11 +2874,11 @@ impl<'a> FnLowerer<'a> {
                 let lv = self.lower_expr(lhs, &mut temps)?;
                 let rv = self.lower_expr(rhs, &mut temps)?;
                 let assign_op = op.as_deref().unwrap_or("=");
-                self.emit_line(format!("{} {assign_op} {}", lv.code, rv.code));
-                self.drop_stmt_temps(&temps);
+                self.emit_line(line, format!("{} {assign_op} {}", lv.code, rv.code));
+                self.drop_stmt_temps(&temps, line);
                 Ok(false)
             }
-            Stmt::For {
+            StmtKind::For {
                 par,
                 iv,
                 lo,
@@ -2814,7 +2890,7 @@ impl<'a> FnLowerer<'a> {
                 let hv = self.lower_expr(hi, &mut temps)?;
                 let iv_low = self.alloc_local_name(iv);
                 let kw = if *par { "par for" } else { "for" };
-                self.emit_line(format!("{kw} {iv_low} in {}..{} {{", lv.code, hv.code));
+                self.emit_line(line, format!("{kw} {iv_low} in {}..{} {{", lv.code, hv.code));
                 self.indent += 1;
                 self.scopes.push(Scope::new(true));
                 if let Some(scope) = self.scopes.last_mut() {
@@ -2828,60 +2904,60 @@ impl<'a> FnLowerer<'a> {
                         },
                     );
                 }
-                let term = self.lower_stmts(body)?;
+                let term = self.lower_stmts(&body.stmts)?;
                 if !term {
-                    self.emit_top_scope_cleanups()?;
+                    self.emit_top_scope_cleanups(body.close_line)?;
                 }
                 self.scopes.pop();
                 self.indent -= 1;
-                self.emit_line("}".to_string());
-                self.drop_stmt_temps(&temps);
+                self.emit_line(body.close_line, "}".to_string());
+                self.drop_stmt_temps(&temps, line);
                 Ok(false)
             }
-            Stmt::While { cond, body } => {
+            StmtKind::While { cond, body } => {
                 let mut cond_temps = Vec::new();
                 let saved_out_len = self.out.len();
                 let cv = self.lower_expr(cond, &mut cond_temps)?;
                 if cond_temps.is_empty() && self.out.len() == saved_out_len {
-                    self.emit_line(format!("while {} {{", cv.code));
+                    self.emit_line(line, format!("while {} {{", cv.code));
                     self.indent += 1;
                     self.scopes.push(Scope::new(true));
-                    let term = self.lower_stmts(body)?;
+                    let term = self.lower_stmts(&body.stmts)?;
                     if !term {
-                        self.emit_top_scope_cleanups()?;
+                        self.emit_top_scope_cleanups(body.close_line)?;
                     }
                     self.scopes.pop();
                     self.indent -= 1;
-                    self.emit_line("}".to_string());
+                    self.emit_line(body.close_line, "}".to_string());
                 } else {
                     // Condition materialized temporaries: move condition inside `while true`
                     // so temporaries are allocated and dropped on EVERY iteration!
-                    let cond_prelude: Vec<String> = self.out.drain(saved_out_len..).collect();
-                    self.emit_line("while true {".to_string());
+                    let cond_prelude: Vec<(String, usize)> = self.out.drain(saved_out_len..).collect();
+                    self.emit_line(line, "while true {".to_string());
                     self.indent += 1;
-                    for pl in cond_prelude {
-                        self.out.push(format!("    {pl}"));
+                    for (pl, origin) in cond_prelude {
+                        self.out.push((format!("    {pl}"), origin));
                     }
                     let wc = self.fresh_tmp("wc");
-                    self.emit_line(format!("let {wc}: bool = {}", cv.code));
-                    self.drop_stmt_temps(&cond_temps);
-                    self.emit_line(format!("if !{wc} {{"));
+                    self.emit_line(line, format!("let {wc}: bool = {}", cv.code));
+                    self.drop_stmt_temps(&cond_temps, line);
+                    self.emit_line(line, format!("if !{wc} {{"));
                     self.indent += 1;
-                    self.emit_line("break".to_string());
+                    self.emit_line(line, "break".to_string());
                     self.indent -= 1;
-                    self.emit_line("}".to_string());
+                    self.emit_line(line, "}".to_string());
                     self.scopes.push(Scope::new(true));
-                    let term = self.lower_stmts(body)?;
+                    let term = self.lower_stmts(&body.stmts)?;
                     if !term {
-                        self.emit_top_scope_cleanups()?;
+                        self.emit_top_scope_cleanups(body.close_line)?;
                     }
                     self.scopes.pop();
                     self.indent -= 1;
-                    self.emit_line("}".to_string());
+                    self.emit_line(body.close_line, "}".to_string());
                 }
                 Ok(false)
             }
-            Stmt::If {
+            StmtKind::If {
                 cond,
                 then_b,
                 else_b,
@@ -2892,38 +2968,38 @@ impl<'a> FnLowerer<'a> {
                     cv.code
                 } else {
                     let ctmp = self.fresh_tmp("cond");
-                    self.emit_line(format!("let {ctmp}: bool = {}", cv.code));
-                    self.drop_stmt_temps(&cond_temps);
+                    self.emit_line(line, format!("let {ctmp}: bool = {}", cv.code));
+                    self.drop_stmt_temps(&cond_temps, line);
                     ctmp
                 };
-                self.emit_line(format!("if {cond_str} {{"));
+                self.emit_line(line, format!("if {cond_str} {{"));
                 self.indent += 1;
                 self.scopes.push(Scope::new(false));
-                let then_term = self.lower_stmts(then_b)?;
+                let then_term = self.lower_stmts(&then_b.stmts)?;
                 if !then_term {
-                    self.emit_top_scope_cleanups()?;
+                    self.emit_top_scope_cleanups(then_b.close_line)?;
                 }
                 self.scopes.pop();
                 self.indent -= 1;
-                let else_term = if let Some(eb) = else_b {
-                    self.emit_line("} else {".to_string());
+                let else_term = if let Some((else_line, eb)) = else_b {
+                    self.emit_line(*else_line, "} else {".to_string());
                     self.indent += 1;
                     self.scopes.push(Scope::new(false));
-                    let et = self.lower_stmts(eb)?;
+                    let et = self.lower_stmts(&eb.stmts)?;
                     if !et {
-                        self.emit_top_scope_cleanups()?;
+                        self.emit_top_scope_cleanups(eb.close_line)?;
                     }
                     self.scopes.pop();
                     self.indent -= 1;
-                    self.emit_line("}".to_string());
+                    self.emit_line(eb.close_line, "}".to_string());
                     et
                 } else {
-                    self.emit_line("}".to_string());
+                    self.emit_line(then_b.close_line, "}".to_string());
                     false
                 };
                 Ok(then_term && else_term)
             }
-            Stmt::Ret { expr } => {
+            StmtKind::Ret { expr } => {
                 if let Some(e) = expr {
                     // Check for `ret match scrut { ... }` when arms use RAII/temporaries.
                     if let ExprKind::Match { scrutinee, arms } = &e.kind {
@@ -2934,19 +3010,19 @@ impl<'a> FnLowerer<'a> {
                                 .lowered_str()
                                 .unwrap_or_else(|| "i64".to_string());
                             let zero = if rty_low == "bool" { "false" } else { "0" };
-                            self.emit_line(format!("var {rtmp}: {rty_low} = {zero}"));
+                            self.emit_line(line, format!("var {rtmp}: {rty_low} = {zero}"));
                             let mut st_temps = Vec::new();
                             let sv = self.lower_expr(scrutinee, &mut st_temps)?;
-                            self.emit_line(format!("match {} {{", sv.code));
+                            self.emit_line(line, format!("match {} {{", sv.code));
                             self.indent += 1;
                             for arm in arms {
                                 self.lower_match_arm_into(arm, Some(&rtmp), &self.ret_ty.clone())?;
                             }
                             self.indent -= 1;
-                            self.emit_line("}".to_string());
-                            self.drop_stmt_temps(&st_temps);
-                            self.emit_scope_cleanups_from(0, None)?;
-                            self.emit_line(format!("ret {rtmp}"));
+                            self.emit_line(line, "}".to_string());
+                            self.drop_stmt_temps(&st_temps, line);
+                            self.emit_scope_cleanups_from(0, None, line)?;
+                            self.emit_line(line, format!("ret {rtmp}"));
                             return Ok(true);
                         }
                     }
@@ -2959,23 +3035,23 @@ impl<'a> FnLowerer<'a> {
                                     if entry.owned_local && !entry.moved_or_consumed {
                                         // Move `entry.lowered` out WITHOUT dropping it!
                                         let ret_snap = self.fresh_tmp("ret");
-                                        self.emit_line(format!(
+                                        self.emit_line(line, format!(
                                             "let {ret_snap}: i64 = {}",
                                             entry.lowered
                                         ));
-                                        self.emit_scope_cleanups_from(0, Some(&entry.lowered))?;
-                                        self.emit_line(format!("ret {ret_snap}"));
+                                        self.emit_scope_cleanups_from(0, Some(&entry.lowered), line)?;
+                                        self.emit_line(line, format!("ret {ret_snap}"));
                                         return Ok(true);
                                     } else if kind == RaiiKind::String {
                                         // Returning a borrowed String param -> clone for caller!
-                                        self.ml.require_extern("noesis_str_clone");
+                                        self.ml.require_extern("noesis_str_clone", line);
                                         let ret_snap = self.fresh_tmp("ret");
-                                        self.emit_line(format!(
+                                        self.emit_line(line, format!(
                                             "let {ret_snap}: i64 = noesis_str_clone({})",
                                             entry.lowered
                                         ));
-                                        self.emit_scope_cleanups_from(0, None)?;
-                                        self.emit_line(format!("ret {ret_snap}"));
+                                        self.emit_scope_cleanups_from(0, None, line)?;
+                                        self.emit_line(line, format!("ret {ret_snap}"));
                                         return Ok(true);
                                     }
                                 }
@@ -2994,50 +3070,50 @@ impl<'a> FnLowerer<'a> {
                             .unwrap_or_else(|| "i64".to_string());
                         if rty_low == "void" {
                             if !val.code.is_empty() {
-                                self.emit_line(val.code);
+                                self.emit_line(line, val.code);
                             }
-                            self.drop_stmt_temps(&temps);
-                            self.emit_scope_cleanups_from(0, None)?;
-                            self.emit_line("ret".to_string());
+                            self.drop_stmt_temps(&temps, line);
+                            self.emit_scope_cleanups_from(0, None, line)?;
+                            self.emit_line(line, "ret".to_string());
                         } else {
                             let ret_snap = self.fresh_tmp("ret");
-                            self.emit_line(format!("let {ret_snap}: {rty_low} = {}", val.code));
-                            self.drop_stmt_temps(&temps);
-                            self.emit_scope_cleanups_from(0, None)?;
-                            self.emit_line(format!("ret {ret_snap}"));
+                            self.emit_line(line, format!("let {ret_snap}: {rty_low} = {}", val.code));
+                            self.drop_stmt_temps(&temps, line);
+                            self.emit_scope_cleanups_from(0, None, line)?;
+                            self.emit_line(line, format!("ret {ret_snap}"));
                         }
                     } else {
-                        self.emit_line(format!("ret {}", val.code));
+                        self.emit_line(line, format!("ret {}", val.code));
                     }
                 } else {
-                    self.emit_scope_cleanups_from(0, None)?;
-                    self.emit_line("ret".to_string());
+                    self.emit_scope_cleanups_from(0, None, line)?;
+                    self.emit_line(line, "ret".to_string());
                 }
                 Ok(true)
             }
-            Stmt::Break => {
-                self.emit_loop_exit_cleanups()?;
-                self.emit_line("break".to_string());
+            StmtKind::Break => {
+                self.emit_loop_exit_cleanups(line)?;
+                self.emit_line(line, "break".to_string());
                 Ok(true)
             }
-            Stmt::Continue => {
-                self.emit_loop_exit_cleanups()?;
-                self.emit_line("continue".to_string());
+            StmtKind::Continue => {
+                self.emit_loop_exit_cleanups(line)?;
+                self.emit_line(line, "continue".to_string());
                 Ok(true)
             }
-            Stmt::Eval { expr } => {
+            StmtKind::Eval { expr } => {
                 // Match statement (`match s { ... }`)
                 if let ExprKind::Match { scrutinee, arms } = &expr.kind {
                     let mut st_temps = Vec::new();
                     let sv = self.lower_expr(scrutinee, &mut st_temps)?;
-                    self.emit_line(format!("match {} {{", sv.code));
+                    self.emit_line(line, format!("match {} {{", sv.code));
                     self.indent += 1;
                     for arm in arms {
                         self.lower_match_arm_into(arm, None, &N3Ty::Plain("void".to_string()))?;
                     }
                     self.indent -= 1;
-                    self.emit_line("}".to_string());
-                    self.drop_stmt_temps(&st_temps);
+                    self.emit_line(line, "}".to_string());
+                    self.drop_stmt_temps(&st_temps, line);
                     return Ok(false);
                 }
 
@@ -3047,16 +3123,16 @@ impl<'a> FnLowerer<'a> {
                     if let Some(kind) = val.ty.raii_kind() {
                         // Statement produced an unused owned RAII value -> drop it!
                         let disc = self.fresh_tmp("unused");
-                        self.emit_line(format!("let {disc}: i64 = {}", val.code));
-                        self.drop_stmt_temps(&temps);
-                        self.emit_drop_call(&disc, kind);
+                        self.emit_line(line, format!("let {disc}: i64 = {}", val.code));
+                        self.drop_stmt_temps(&temps, line);
+                        self.emit_drop_call(&disc, kind, line);
                         return Ok(false);
                     }
                 }
                 if !val.code.is_empty() {
-                    self.emit_line(val.code);
+                    self.emit_line(line, val.code);
                 }
-                self.drop_stmt_temps(&temps);
+                self.drop_stmt_temps(&temps, line);
                 Ok(false)
             }
         }
@@ -3200,7 +3276,7 @@ impl<'a> FnLowerer<'a> {
     fn lower_match_binding(
         &mut self,
         name: &str,
-        _is_var: bool,
+        line: usize,
         annotated_ty: Option<N3Ty>,
         scrutinee: &Expr,
         arms: &[MatchArm],
@@ -3210,17 +3286,17 @@ impl<'a> FnLowerer<'a> {
         let zero = if low_ty == "bool" { "false" } else { "0" };
         let lowered_name = self.alloc_local_name(name);
 
-        self.emit_line(format!("var {lowered_name}: {low_ty} = {zero}"));
+        self.emit_line(line, format!("var {lowered_name}: {low_ty} = {zero}"));
         let mut st_temps = Vec::new();
         let sv = self.lower_expr(scrutinee, &mut st_temps)?;
-        self.emit_line(format!("match {} {{", sv.code));
+        self.emit_line(line, format!("match {} {{", sv.code));
         self.indent += 1;
         for arm in arms {
             self.lower_match_arm_into(arm, Some(&lowered_name), &final_ty)?;
         }
         self.indent -= 1;
-        self.emit_line("}".to_string());
-        self.drop_stmt_temps(&st_temps);
+        self.emit_line(line, "}".to_string());
+        self.drop_stmt_temps(&st_temps, line);
 
         let owned_local = final_ty.raii_kind().is_some();
         if let Some(scope) = self.scopes.last_mut() {
@@ -3248,7 +3324,7 @@ impl<'a> FnLowerer<'a> {
     fn lower_sel_binding(
         &mut self,
         name: &str,
-        _is_var: bool,
+        line: usize,
         annotated_ty: Option<N3Ty>,
         cond: &Expr,
         then_e: &Expr,
@@ -3264,33 +3340,33 @@ impl<'a> FnLowerer<'a> {
             cv.code
         } else {
             let ct = self.fresh_tmp("selc");
-            self.emit_line(format!("let {ct}: bool = {}", cv.code));
-            self.drop_stmt_temps(&c_temps);
+            self.emit_line(line, format!("let {ct}: bool = {}", cv.code));
+            self.drop_stmt_temps(&c_temps, line);
             ct
         };
 
-        self.emit_line(format!("var {lowered_name}: {low_ty} = 0"));
-        self.emit_line(format!("if {cond_str} {{"));
+        self.emit_line(line, format!("var {lowered_name}: {low_ty} = 0"));
+        self.emit_line(line, format!("if {cond_str} {{"));
         self.indent += 1;
         {
             let mut tt = Vec::new();
             let tv = self.lower_expr(then_e, &mut tt)?;
-            let code = self.ensure_owned_for_target(&tv, &final_ty);
-            self.emit_line(format!("{lowered_name} = {code}"));
-            self.drop_stmt_temps(&tt);
+            let code = self.ensure_owned_for_target(&tv, &final_ty, then_e.line);
+            self.emit_line(then_e.line, format!("{lowered_name} = {code}"));
+            self.drop_stmt_temps(&tt, then_e.line);
         }
         self.indent -= 1;
-        self.emit_line("} else {".to_string());
+        self.emit_line(line, "} else {".to_string());
         self.indent += 1;
         {
             let mut ft = Vec::new();
             let fv = self.lower_expr(else_e, &mut ft)?;
-            let code = self.ensure_owned_for_target(&fv, &final_ty);
-            self.emit_line(format!("{lowered_name} = {code}"));
-            self.drop_stmt_temps(&ft);
+            let code = self.ensure_owned_for_target(&fv, &final_ty, else_e.line);
+            self.emit_line(else_e.line, format!("{lowered_name} = {code}"));
+            self.drop_stmt_temps(&ft, else_e.line);
         }
         self.indent -= 1;
-        self.emit_line("}".to_string());
+        self.emit_line(line, "}".to_string());
 
         let owned_local = final_ty.raii_kind().is_some();
         if let Some(scope) = self.scopes.last_mut() {
@@ -3315,9 +3391,9 @@ impl<'a> FnLowerer<'a> {
         Ok(false)
     }
 
-    fn ensure_owned_for_target(&mut self, val: &LoweredExpr, target_ty: &N3Ty) -> String {
+    fn ensure_owned_for_target(&mut self, val: &LoweredExpr, target_ty: &N3Ty, line: usize) -> String {
         if !val.owned && target_ty.raii_kind() == Some(RaiiKind::String) {
-            self.ml.require_extern("noesis_str_clone");
+            self.ml.require_extern("noesis_str_clone", line);
             format!("noesis_str_clone({})", val.code)
         } else {
             val.code.clone()
@@ -3330,8 +3406,9 @@ impl<'a> FnLowerer<'a> {
         assign_target: Option<&str>,
         target_ty: &N3Ty,
     ) -> Result<(), FrontendError> {
+        let line = arm.line;
         let pat_str = format_match_pat(&arm.pat);
-        self.emit_line(format!("{pat_str} => {{"));
+        self.emit_line(line, format!("{pat_str} => {{"));
         self.indent += 1;
         self.scopes.push(Scope::new(false));
         // Bind pattern payload identifiers in arm scope
@@ -3373,41 +3450,43 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
+        let close_line = match &arm.body { ArmBody::Block(block) => block.close_line, ArmBody::Stmt(st) => st.line, ArmBody::Expr(e) => e.line };
         let term = match &arm.body {
-            ArmBody::Block(stmts) => self.lower_stmts(stmts)?,
+            ArmBody::Block(stmts) => self.lower_stmts(&stmts.stmts)?,
             ArmBody::Stmt(st) => self.lower_stmt(st)?,
             ArmBody::Expr(e) => {
+                let line = e.line;
                 let mut temps = Vec::new();
                 let v = self.lower_expr(e, &mut temps)?;
                 if let Some(dst) = assign_target {
-                    let code = self.ensure_owned_for_target(&v, target_ty);
-                    self.emit_line(format!("{dst} = {code}"));
-                    self.drop_stmt_temps(&temps);
+                    let code = self.ensure_owned_for_target(&v, target_ty, line);
+                    self.emit_line(line, format!("{dst} = {code}"));
+                    self.drop_stmt_temps(&temps, line);
                 } else if v.owned {
                     if let Some(kind) = v.ty.raii_kind() {
                         let disc = self.fresh_tmp("arm");
-                        self.emit_line(format!("let {disc}: i64 = {}", v.code));
-                        self.drop_stmt_temps(&temps);
-                        self.emit_drop_call(&disc, kind);
+                        self.emit_line(line, format!("let {disc}: i64 = {}", v.code));
+                        self.drop_stmt_temps(&temps, line);
+                        self.emit_drop_call(&disc, kind, line);
                     } else {
-                        self.emit_line(v.code);
-                        self.drop_stmt_temps(&temps);
+                        self.emit_line(line, v.code);
+                        self.drop_stmt_temps(&temps, line);
                     }
                 } else {
                     if !v.code.is_empty() {
-                        self.emit_line(v.code);
+                        self.emit_line(line, v.code);
                     }
-                    self.drop_stmt_temps(&temps);
+                    self.drop_stmt_temps(&temps, line);
                 }
                 false
             }
         };
         if !term {
-            self.emit_top_scope_cleanups()?;
+            self.emit_top_scope_cleanups(close_line)?;
         }
         self.scopes.pop();
         self.indent -= 1;
-        self.emit_line("}".to_string());
+        self.emit_line(close_line, "}".to_string());
         Ok(())
     }
 
@@ -3439,7 +3518,7 @@ impl<'a> FnLowerer<'a> {
                 owned: false,
             }),
             ExprKind::Str(bs) => {
-                let call = self.ml.intern_string_lit(bs);
+                let call = self.ml.intern_string_lit(bs, line);
                 Ok(LoweredExpr {
                     code: call,
                     ty: N3Ty::Raii(RaiiKind::String),
@@ -3530,7 +3609,7 @@ impl<'a> FnLowerer<'a> {
             }
             ExprKind::Cast(dst, inner) => {
                 let iv = self.lower_expr(inner, stmt_temps)?;
-                let iv = self.materialize_if_owned(iv, stmt_temps);
+                let iv = self.materialize_if_owned(inner.line, iv, stmt_temps);
                 Ok(LoweredExpr {
                     code: format!("{dst}({})", iv.code),
                     ty: N3Ty::Plain(dst.clone()),
@@ -3606,10 +3685,10 @@ impl<'a> FnLowerer<'a> {
                 let av_raw = self.lower_expr(a, stmt_temps)?;
                 // String concatenation via `+`!
                 if op == "+" && av_raw.ty.raii_kind() == Some(RaiiKind::String) {
-                    let av = self.materialize_if_owned(av_raw, stmt_temps);
+                    let av = self.materialize_if_owned(a.line, av_raw, stmt_temps);
                     let bv_raw = self.lower_expr(b, stmt_temps)?;
-                    let bv = self.materialize_if_owned(bv_raw, stmt_temps);
-                    self.ml.require_extern("noesis_str_concat");
+                    let bv = self.materialize_if_owned(b.line, bv_raw, stmt_temps);
+                    self.ml.require_extern("noesis_str_concat", line);
                     return Ok(LoweredExpr {
                         code: format!("noesis_str_concat({}, {})", av.code, bv.code),
                         ty: N3Ty::Raii(RaiiKind::String),
@@ -3618,11 +3697,11 @@ impl<'a> FnLowerer<'a> {
                 }
                 // String equality via `==` / `!=` when comparing two Strings!
                 if (op == "==" || op == "!=") && av_raw.ty.raii_kind() == Some(RaiiKind::String) {
-                    let av = self.materialize_if_owned(av_raw, stmt_temps);
+                    let av = self.materialize_if_owned(a.line, av_raw, stmt_temps);
                     let bv_raw = self.lower_expr(b, stmt_temps)?;
                     if bv_raw.ty.raii_kind() == Some(RaiiKind::String) {
-                        let bv = self.materialize_if_owned(bv_raw, stmt_temps);
-                        self.ml.require_extern("noesis_str_eq");
+                        let bv = self.materialize_if_owned(b.line, bv_raw, stmt_temps);
+                        self.ml.require_extern("noesis_str_eq", line);
                         let cmp = if op == "==" { "!=" } else { "==" };
                         return Ok(LoweredExpr {
                             code: format!("(noesis_str_eq({}, {}) {cmp} 0)", av.code, bv.code),
@@ -3637,9 +3716,9 @@ impl<'a> FnLowerer<'a> {
                     });
                 }
 
-                let av = self.materialize_if_owned(av_raw, stmt_temps);
+                let av = self.materialize_if_owned(a.line, av_raw, stmt_temps);
                 let bv_raw = self.lower_expr(b, stmt_temps)?;
-                let bv = self.materialize_if_owned(bv_raw, stmt_temps);
+                let bv = self.materialize_if_owned(b.line, bv_raw, stmt_temps);
                 let res_ty = if matches!(
                     op.as_str(),
                     "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||"
@@ -3660,7 +3739,7 @@ impl<'a> FnLowerer<'a> {
                 let mut fparts = Vec::with_capacity(fields.len());
                 for (fname, fexpr) in fields {
                     let fv = self.lower_expr(fexpr, stmt_temps)?;
-                    let fv = self.materialize_if_owned(fv, stmt_temps);
+                    let fv = self.materialize_if_owned(fexpr.line, fv, stmt_temps);
                     fparts.push(format!("{fname}: {}", fv.code));
                 }
                 Ok(LoweredExpr {
@@ -3736,7 +3815,7 @@ impl<'a> FnLowerer<'a> {
         let mut arg_codes = Vec::with_capacity(args.len());
         for a in args {
             let av_raw = self.lower_expr(a, stmt_temps)?;
-            let av = self.materialize_if_owned(av_raw, stmt_temps);
+            let av = self.materialize_if_owned(a.line, av_raw, stmt_temps);
             arg_codes.push(av.code);
         }
         let ret_ty = self
@@ -3782,7 +3861,7 @@ impl<'a> FnLowerer<'a> {
             let mut out = Vec::with_capacity(args.len());
             for a in args {
                 let v = this.lower_expr(a, st)?;
-                out.push(this.materialize_if_owned(v, st));
+                out.push(this.materialize_if_owned(a.line, v, st));
             }
             Ok(out)
         };
@@ -3790,7 +3869,7 @@ impl<'a> FnLowerer<'a> {
         match norm.as_slice() {
             ["String", "empty"] => {
                 check_arity(0, "String::empty")?;
-                self.ml.require_extern("noesis_str_empty");
+                self.ml.require_extern("noesis_str_empty", line);
                 Ok(LoweredExpr {
                     code: "noesis_str_empty()".to_string(),
                     ty: N3Ty::Raii(RaiiKind::String),
@@ -3800,7 +3879,7 @@ impl<'a> FnLowerer<'a> {
             ["String", "from_i64"] => {
                 check_arity(1, "String::from_i64")?;
                 let av = eval_args(self, stmt_temps)?;
-                self.ml.require_extern("noesis_str_from_i64");
+                self.ml.require_extern("noesis_str_from_i64", line);
                 Ok(LoweredExpr {
                     code: format!("noesis_str_from_i64({})", self.coerce_i64_arg(&av[0])),
                     ty: N3Ty::Raii(RaiiKind::String),
@@ -3809,7 +3888,7 @@ impl<'a> FnLowerer<'a> {
             }
             ["Vec", "new"] => {
                 check_arity(0, "Vec::new")?;
-                self.ml.require_extern("noesis_vec_new");
+                self.ml.require_extern("noesis_vec_new", line);
                 Ok(LoweredExpr {
                     code: "noesis_vec_new()".to_string(),
                     ty: N3Ty::Raii(RaiiKind::Vec),
@@ -3818,7 +3897,7 @@ impl<'a> FnLowerer<'a> {
             }
             ["Map", "new"] => {
                 check_arity(0, "Map::new")?;
-                self.ml.require_extern("noesis_map_new");
+                self.ml.require_extern("noesis_map_new", line);
                 Ok(LoweredExpr {
                     code: "noesis_map_new()".to_string(),
                     ty: N3Ty::Raii(RaiiKind::Map),
@@ -3828,7 +3907,7 @@ impl<'a> FnLowerer<'a> {
             ["io", "println"] => {
                 check_arity(1, "io::println")?;
                 let av = eval_args(self, stmt_temps)?;
-                self.ml.require_extern("noesis_io_println");
+                self.ml.require_extern("noesis_io_println", line);
                 Ok(LoweredExpr {
                     code: format!("noesis_io_println({})", av[0].code),
                     ty: N3Ty::Plain("void".to_string()),
@@ -3838,7 +3917,7 @@ impl<'a> FnLowerer<'a> {
             ["io", "eprintln"] => {
                 check_arity(1, "io::eprintln")?;
                 let av = eval_args(self, stmt_temps)?;
-                self.ml.require_extern("noesis_io_eprintln");
+                self.ml.require_extern("noesis_io_eprintln", line);
                 Ok(LoweredExpr {
                     code: format!("noesis_io_eprintln({})", av[0].code),
                     ty: N3Ty::Plain("void".to_string()),
@@ -3848,7 +3927,7 @@ impl<'a> FnLowerer<'a> {
             ["io", "print_i64"] => {
                 check_arity(1, "io::print_i64")?;
                 let av = eval_args(self, stmt_temps)?;
-                self.ml.require_extern("noesis_io_print_i64");
+                self.ml.require_extern("noesis_io_print_i64", line);
                 Ok(LoweredExpr {
                     code: format!("noesis_io_print_i64({})", self.coerce_i64_arg(&av[0])),
                     ty: N3Ty::Plain("void".to_string()),
@@ -3857,7 +3936,7 @@ impl<'a> FnLowerer<'a> {
             }
             ["env", "argc"] => {
                 check_arity(0, "env::argc")?;
-                self.ml.require_extern("noesis_env_argc");
+                self.ml.require_extern("noesis_env_argc", line);
                 Ok(LoweredExpr {
                     code: "noesis_env_argc()".to_string(),
                     ty: N3Ty::Plain("i64".to_string()),
@@ -3867,7 +3946,7 @@ impl<'a> FnLowerer<'a> {
             ["env", "argv"] => {
                 check_arity(1, "env::argv")?;
                 let av = eval_args(self, stmt_temps)?;
-                self.ml.require_extern("noesis_env_argv");
+                self.ml.require_extern("noesis_env_argv", line);
                 Ok(LoweredExpr {
                     code: format!("noesis_env_argv({})", self.coerce_i64_arg(&av[0])),
                     ty: N3Ty::Raii(RaiiKind::String),
@@ -3877,7 +3956,7 @@ impl<'a> FnLowerer<'a> {
             ["env", "get"] => {
                 check_arity(1, "env::get")?;
                 let av = eval_args(self, stmt_temps)?;
-                self.ml.require_extern("noesis_env_get");
+                self.ml.require_extern("noesis_env_get", line);
                 Ok(LoweredExpr {
                     code: format!("noesis_env_get({})", av[0].code),
                     ty: N3Ty::Raii(RaiiKind::String),
@@ -3887,7 +3966,7 @@ impl<'a> FnLowerer<'a> {
             ["fs", "write"] => {
                 check_arity(2, "fs::write")?;
                 let av = eval_args(self, stmt_temps)?;
-                self.ml.require_extern("noesis_fs_write");
+                self.ml.require_extern("noesis_fs_write", line);
                 Ok(LoweredExpr {
                     code: format!("noesis_fs_write({}, {})", av[0].code, av[1].code),
                     ty: N3Ty::Plain("i64".to_string()),
@@ -3897,7 +3976,7 @@ impl<'a> FnLowerer<'a> {
             ["fs", "read"] => {
                 check_arity(1, "fs::read")?;
                 let av = eval_args(self, stmt_temps)?;
-                self.ml.require_extern("noesis_fs_read");
+                self.ml.require_extern("noesis_fs_read", line);
                 Ok(LoweredExpr {
                     code: format!("noesis_fs_read({})", av[0].code),
                     ty: N3Ty::Raii(RaiiKind::String),
@@ -3907,7 +3986,7 @@ impl<'a> FnLowerer<'a> {
             ["fs", "exists"] => {
                 check_arity(1, "fs::exists")?;
                 let av = eval_args(self, stmt_temps)?;
-                self.ml.require_extern("noesis_fs_exists");
+                self.ml.require_extern("noesis_fs_exists", line);
                 Ok(LoweredExpr {
                     code: format!("(noesis_fs_exists({}) != 0)", av[0].code),
                     ty: N3Ty::Plain("bool".to_string()),
@@ -3917,7 +3996,7 @@ impl<'a> FnLowerer<'a> {
             ["kv", "open"] => {
                 check_arity(1, "kv::open")?;
                 let av = eval_args(self, stmt_temps)?;
-                self.ml.require_extern("noesis_kv_open");
+                self.ml.require_extern("noesis_kv_open", line);
                 Ok(LoweredExpr {
                     code: format!("noesis_kv_open({})", av[0].code),
                     ty: N3Ty::Raii(RaiiKind::KvStore),
@@ -3927,7 +4006,7 @@ impl<'a> FnLowerer<'a> {
             ["http", "listen"] => {
                 check_arity(1, "http::listen")?;
                 let av = eval_args(self, stmt_temps)?;
-                self.ml.require_extern("noesis_http_listen");
+                self.ml.require_extern("noesis_http_listen", line);
                 Ok(LoweredExpr {
                     code: format!("noesis_http_listen({})", self.coerce_i64_arg(&av[0])),
                     ty: N3Ty::Raii(RaiiKind::HttpServer),
@@ -3937,7 +4016,7 @@ impl<'a> FnLowerer<'a> {
             ["time", "sleep_ms"] => {
                 check_arity(1, "time::sleep_ms")?;
                 let av = eval_args(self, stmt_temps)?;
-                self.ml.require_extern("noesis_time_sleep_ms");
+                self.ml.require_extern("noesis_time_sleep_ms", line);
                 Ok(LoweredExpr {
                     code: format!("noesis_time_sleep_ms({})", self.coerce_i64_arg(&av[0])),
                     ty: N3Ty::Plain("void".to_string()),
@@ -3946,7 +4025,7 @@ impl<'a> FnLowerer<'a> {
             }
             ["time", "now_ms"] => {
                 check_arity(0, "time::now_ms")?;
-                self.ml.require_extern("noesis_time_now_ms");
+                self.ml.require_extern("noesis_time_now_ms", line);
                 Ok(LoweredExpr {
                     code: "noesis_time_now_ms()".to_string(),
                     ty: N3Ty::Plain("i64".to_string()),
@@ -3955,7 +4034,7 @@ impl<'a> FnLowerer<'a> {
             }
             ["rt", "live_allocs"] => {
                 check_arity(0, "rt::live_allocs")?;
-                self.ml.require_extern("noesis_rt_live_allocs");
+                self.ml.require_extern("noesis_rt_live_allocs", line);
                 Ok(LoweredExpr {
                     code: "noesis_rt_live_allocs()".to_string(),
                     ty: N3Ty::Plain("i64".to_string()),
@@ -4024,7 +4103,7 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
-        let rv = self.materialize_if_owned(rv_raw, stmt_temps);
+        let rv = self.materialize_if_owned(recv.line, rv_raw, stmt_temps);
 
         let check_arity = |expected: usize, label: &str| -> Result<(), FrontendError> {
             if args.len() != expected {
@@ -4047,7 +4126,7 @@ impl<'a> FnLowerer<'a> {
             let mut out = Vec::with_capacity(args.len());
             for a in args {
                 let v = this.lower_expr(a, st)?;
-                out.push(this.materialize_if_owned(v, st));
+                out.push(this.materialize_if_owned(a.line, v, st));
             }
             Ok(out)
         };
@@ -4065,7 +4144,7 @@ impl<'a> FnLowerer<'a> {
                 // String methods
                 (RaiiKind::String, "len") => {
                     check_arity(0, "String::len")?;
-                    self.ml.require_extern("noesis_str_len");
+                    self.ml.require_extern("noesis_str_len", line);
                     return Ok(LoweredExpr {
                         code: format!("noesis_str_len({})", rv.code),
                         ty: N3Ty::Plain("i64".to_string()),
@@ -4075,7 +4154,7 @@ impl<'a> FnLowerer<'a> {
                 (RaiiKind::String, "eq") => {
                     check_arity(1, "String::eq")?;
                     let av = eval_args(self, stmt_temps)?;
-                    self.ml.require_extern("noesis_str_eq");
+                    self.ml.require_extern("noesis_str_eq", line);
                     return Ok(LoweredExpr {
                         code: format!("(noesis_str_eq({}, {}) != 0)", rv.code, av[0].code),
                         ty: N3Ty::Plain("bool".to_string()),
@@ -4085,7 +4164,7 @@ impl<'a> FnLowerer<'a> {
                 (RaiiKind::String, "concat") => {
                     check_arity(1, "String::concat")?;
                     let av = eval_args(self, stmt_temps)?;
-                    self.ml.require_extern("noesis_str_concat");
+                    self.ml.require_extern("noesis_str_concat", line);
                     return Ok(LoweredExpr {
                         code: format!("noesis_str_concat({}, {})", rv.code, av[0].code),
                         ty: N3Ty::Raii(RaiiKind::String),
@@ -4095,7 +4174,7 @@ impl<'a> FnLowerer<'a> {
                 (RaiiKind::String, "starts_with") => {
                     check_arity(1, "String::starts_with")?;
                     let av = eval_args(self, stmt_temps)?;
-                    self.ml.require_extern("noesis_str_starts_with");
+                    self.ml.require_extern("noesis_str_starts_with", line);
                     return Ok(LoweredExpr {
                         code: format!("(noesis_str_starts_with({}, {}) != 0)", rv.code, av[0].code),
                         ty: N3Ty::Plain("bool".to_string()),
@@ -4105,7 +4184,7 @@ impl<'a> FnLowerer<'a> {
                 (RaiiKind::String, "contains") => {
                     check_arity(1, "String::contains")?;
                     let av = eval_args(self, stmt_temps)?;
-                    self.ml.require_extern("noesis_str_contains");
+                    self.ml.require_extern("noesis_str_contains", line);
                     return Ok(LoweredExpr {
                         code: format!("(noesis_str_contains({}, {}) != 0)", rv.code, av[0].code),
                         ty: N3Ty::Plain("bool".to_string()),
@@ -4115,7 +4194,7 @@ impl<'a> FnLowerer<'a> {
                 (RaiiKind::String, "slice") => {
                     check_arity(2, "String::slice")?;
                     let av = eval_args(self, stmt_temps)?;
-                    self.ml.require_extern("noesis_str_slice");
+                    self.ml.require_extern("noesis_str_slice", line);
                     return Ok(LoweredExpr {
                         code: format!(
                             "noesis_str_slice({}, {}, {})",
@@ -4130,7 +4209,7 @@ impl<'a> FnLowerer<'a> {
                 (RaiiKind::String, "byte_at") => {
                     check_arity(1, "String::byte_at")?;
                     let av = eval_args(self, stmt_temps)?;
-                    self.ml.require_extern("noesis_str_byte_at");
+                    self.ml.require_extern("noesis_str_byte_at", line);
                     return Ok(LoweredExpr {
                         code: format!(
                             "noesis_str_byte_at({}, {})",
@@ -4143,7 +4222,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 (RaiiKind::String, "to_i64") => {
                     check_arity(0, "String::to_i64")?;
-                    self.ml.require_extern("noesis_str_to_i64");
+                    self.ml.require_extern("noesis_str_to_i64", line);
                     return Ok(LoweredExpr {
                         code: format!("noesis_str_to_i64({})", rv.code),
                         ty: N3Ty::Plain("i64".to_string()),
@@ -4152,7 +4231,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 (RaiiKind::String, "clone") => {
                     check_arity(0, "String::clone")?;
-                    self.ml.require_extern("noesis_str_clone");
+                    self.ml.require_extern("noesis_str_clone", line);
                     return Ok(LoweredExpr {
                         code: format!("noesis_str_clone({})", rv.code),
                         ty: N3Ty::Raii(RaiiKind::String),
@@ -4163,7 +4242,7 @@ impl<'a> FnLowerer<'a> {
                 (RaiiKind::Vec, "push") => {
                     check_arity(1, "Vec::push")?;
                     let av = eval_args(self, stmt_temps)?;
-                    self.ml.require_extern("noesis_vec_push");
+                    self.ml.require_extern("noesis_vec_push", line);
                     return Ok(LoweredExpr {
                         code: format!(
                             "noesis_vec_push({}, {})",
@@ -4176,7 +4255,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 (RaiiKind::Vec, "pop") => {
                     check_arity(0, "Vec::pop")?;
-                    self.ml.require_extern("noesis_vec_pop");
+                    self.ml.require_extern("noesis_vec_pop", line);
                     return Ok(LoweredExpr {
                         code: format!("noesis_vec_pop({})", rv.code),
                         ty: N3Ty::Plain("i64".to_string()),
@@ -4186,7 +4265,7 @@ impl<'a> FnLowerer<'a> {
                 (RaiiKind::Vec, "get") => {
                     check_arity(1, "Vec::get")?;
                     let av = eval_args(self, stmt_temps)?;
-                    self.ml.require_extern("noesis_vec_get");
+                    self.ml.require_extern("noesis_vec_get", line);
                     return Ok(LoweredExpr {
                         code: format!(
                             "noesis_vec_get({}, {})",
@@ -4200,7 +4279,7 @@ impl<'a> FnLowerer<'a> {
                 (RaiiKind::Vec, "set") => {
                     check_arity(2, "Vec::set")?;
                     let av = eval_args(self, stmt_temps)?;
-                    self.ml.require_extern("noesis_vec_set");
+                    self.ml.require_extern("noesis_vec_set", line);
                     return Ok(LoweredExpr {
                         code: format!(
                             "noesis_vec_set({}, {}, {})",
@@ -4214,7 +4293,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 (RaiiKind::Vec, "len") => {
                     check_arity(0, "Vec::len")?;
-                    self.ml.require_extern("noesis_vec_len");
+                    self.ml.require_extern("noesis_vec_len", line);
                     return Ok(LoweredExpr {
                         code: format!("noesis_vec_len({})", rv.code),
                         ty: N3Ty::Plain("i64".to_string()),
@@ -4225,7 +4304,7 @@ impl<'a> FnLowerer<'a> {
                 (RaiiKind::Map, "set") => {
                     check_arity(2, "Map::set")?;
                     let av = eval_args(self, stmt_temps)?;
-                    self.ml.require_extern("noesis_map_set");
+                    self.ml.require_extern("noesis_map_set", line);
                     return Ok(LoweredExpr {
                         code: format!(
                             "noesis_map_set({}, {}, {})",
@@ -4240,7 +4319,7 @@ impl<'a> FnLowerer<'a> {
                 (RaiiKind::Map, "get") => {
                     check_arity(1, "Map::get")?;
                     let av = eval_args(self, stmt_temps)?;
-                    self.ml.require_extern("noesis_map_get");
+                    self.ml.require_extern("noesis_map_get", line);
                     return Ok(LoweredExpr {
                         code: format!("noesis_map_get({}, {})", rv.code, av[0].code),
                         ty: N3Ty::Plain("i64".to_string()),
@@ -4250,7 +4329,7 @@ impl<'a> FnLowerer<'a> {
                 (RaiiKind::Map, "has") => {
                     check_arity(1, "Map::has")?;
                     let av = eval_args(self, stmt_temps)?;
-                    self.ml.require_extern("noesis_map_has");
+                    self.ml.require_extern("noesis_map_has", line);
                     return Ok(LoweredExpr {
                         code: format!("(noesis_map_has({}, {}) != 0)", rv.code, av[0].code),
                         ty: N3Ty::Plain("bool".to_string()),
@@ -4260,7 +4339,7 @@ impl<'a> FnLowerer<'a> {
                 (RaiiKind::Map, "del") => {
                     check_arity(1, "Map::del")?;
                     let av = eval_args(self, stmt_temps)?;
-                    self.ml.require_extern("noesis_map_del");
+                    self.ml.require_extern("noesis_map_del", line);
                     return Ok(LoweredExpr {
                         code: format!("noesis_map_del({}, {})", rv.code, av[0].code),
                         ty: N3Ty::Plain("i64".to_string()),
@@ -4269,7 +4348,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 (RaiiKind::Map, "len") => {
                     check_arity(0, "Map::len")?;
-                    self.ml.require_extern("noesis_map_len");
+                    self.ml.require_extern("noesis_map_len", line);
                     return Ok(LoweredExpr {
                         code: format!("noesis_map_len({})", rv.code),
                         ty: N3Ty::Plain("i64".to_string()),
@@ -4280,7 +4359,7 @@ impl<'a> FnLowerer<'a> {
                 (RaiiKind::KvStore, "put") => {
                     check_arity(2, "KvStore::put")?;
                     let av = eval_args(self, stmt_temps)?;
-                    self.ml.require_extern("noesis_kv_put");
+                    self.ml.require_extern("noesis_kv_put", line);
                     return Ok(LoweredExpr {
                         code: format!("noesis_kv_put({}, {}, {})", rv.code, av[0].code, av[1].code),
                         ty: N3Ty::Plain("i64".to_string()),
@@ -4290,7 +4369,7 @@ impl<'a> FnLowerer<'a> {
                 (RaiiKind::KvStore, "get") => {
                     check_arity(1, "KvStore::get")?;
                     let av = eval_args(self, stmt_temps)?;
-                    self.ml.require_extern("noesis_kv_get");
+                    self.ml.require_extern("noesis_kv_get", line);
                     return Ok(LoweredExpr {
                         code: format!("noesis_kv_get({}, {})", rv.code, av[0].code),
                         ty: N3Ty::Raii(RaiiKind::String),
@@ -4300,7 +4379,7 @@ impl<'a> FnLowerer<'a> {
                 (RaiiKind::KvStore, "has") => {
                     check_arity(1, "KvStore::has")?;
                     let av = eval_args(self, stmt_temps)?;
-                    self.ml.require_extern("noesis_kv_has");
+                    self.ml.require_extern("noesis_kv_has", line);
                     return Ok(LoweredExpr {
                         code: format!("(noesis_kv_has({}, {}) != 0)", rv.code, av[0].code),
                         ty: N3Ty::Plain("bool".to_string()),
@@ -4310,7 +4389,7 @@ impl<'a> FnLowerer<'a> {
                 (RaiiKind::KvStore, "del") => {
                     check_arity(1, "KvStore::del")?;
                     let av = eval_args(self, stmt_temps)?;
-                    self.ml.require_extern("noesis_kv_del");
+                    self.ml.require_extern("noesis_kv_del", line);
                     return Ok(LoweredExpr {
                         code: format!("noesis_kv_del({}, {})", rv.code, av[0].code),
                         ty: N3Ty::Plain("i64".to_string()),
@@ -4319,7 +4398,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 (RaiiKind::KvStore, "count") => {
                     check_arity(0, "KvStore::count")?;
-                    self.ml.require_extern("noesis_kv_count");
+                    self.ml.require_extern("noesis_kv_count", line);
                     return Ok(LoweredExpr {
                         code: format!("noesis_kv_count({})", rv.code),
                         ty: N3Ty::Plain("i64".to_string()),
@@ -4329,7 +4408,7 @@ impl<'a> FnLowerer<'a> {
                 // HttpServer methods
                 (RaiiKind::HttpServer, "port") => {
                     check_arity(0, "HttpServer::port")?;
-                    self.ml.require_extern("noesis_http_port");
+                    self.ml.require_extern("noesis_http_port", line);
                     return Ok(LoweredExpr {
                         code: format!("noesis_http_port({})", rv.code),
                         ty: N3Ty::Plain("i64".to_string()),
@@ -4338,7 +4417,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 (RaiiKind::HttpServer, "accept") => {
                     check_arity(0, "HttpServer::accept")?;
-                    self.ml.require_extern("noesis_http_accept");
+                    self.ml.require_extern("noesis_http_accept", line);
                     return Ok(LoweredExpr {
                         code: format!("noesis_http_accept({})", rv.code),
                         ty: N3Ty::Raii(RaiiKind::HttpReq),
@@ -4348,7 +4427,7 @@ impl<'a> FnLowerer<'a> {
                 // HttpReq methods
                 (RaiiKind::HttpReq, "method") => {
                     check_arity(0, "HttpReq::method")?;
-                    self.ml.require_extern("noesis_http_req_method");
+                    self.ml.require_extern("noesis_http_req_method", line);
                     return Ok(LoweredExpr {
                         code: format!("noesis_http_req_method({})", rv.code),
                         ty: N3Ty::Raii(RaiiKind::String),
@@ -4357,7 +4436,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 (RaiiKind::HttpReq, "path") => {
                     check_arity(0, "HttpReq::path")?;
-                    self.ml.require_extern("noesis_http_req_path");
+                    self.ml.require_extern("noesis_http_req_path", line);
                     return Ok(LoweredExpr {
                         code: format!("noesis_http_req_path({})", rv.code),
                         ty: N3Ty::Raii(RaiiKind::String),
@@ -4366,7 +4445,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 (RaiiKind::HttpReq, "body") => {
                     check_arity(0, "HttpReq::body")?;
-                    self.ml.require_extern("noesis_http_req_body");
+                    self.ml.require_extern("noesis_http_req_body", line);
                     return Ok(LoweredExpr {
                         code: format!("noesis_http_req_body({})", rv.code),
                         ty: N3Ty::Raii(RaiiKind::String),
@@ -4379,7 +4458,7 @@ impl<'a> FnLowerer<'a> {
                     if let ExprKind::Var(req_name) = &recv.kind {
                         self.mark_var_consumed(req_name);
                     }
-                    self.ml.require_extern("noesis_http_respond");
+                    self.ml.require_extern("noesis_http_respond", line);
                     return Ok(LoweredExpr {
                         code: format!(
                             "noesis_http_respond({}, {}, {}, {})",
