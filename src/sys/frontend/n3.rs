@@ -43,6 +43,13 @@ pub fn is_n3_source(src: &str) -> bool {
 /// Lowers a `!N3` source string into canonical `!N2` IR and returns both the `!N2` source and
 /// its 1:1 `!N2 line -> !N3 line` source map.
 pub fn lower_n3_to_n2_with_map(src: &str) -> Result<N3LowerOutput, FrontendError> {
+    let desugared_buf;
+    let src = if super::n3_types::needs_composite_desugaring(src) {
+        desugared_buf = super::n3_types::desugar_n3_composite_types(src)?;
+        desugared_buf.as_str()
+    } else {
+        src
+    };
     let toks = tokenize(src)?;
     let module = Parser::new(toks).parse_module()?;
     let mut fn_sigs: HashMap<String, FnSig> = HashMap::new();

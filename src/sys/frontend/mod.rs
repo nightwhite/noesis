@@ -31,6 +31,7 @@ pub mod enums;
 pub mod generics;
 pub mod modules;
 pub mod n3;
+pub mod n3_types;
 pub mod structs;
 pub mod trusted;
 pub mod utf8;
