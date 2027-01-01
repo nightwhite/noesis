@@ -120,3 +120,20 @@ class ScoreTests(unittest.TestCase):
         with patch('worker.os.killpg',side_effect=AssertionError("signaled reaped process")):
             r=bounded(['/bin/true'],b'',1,64)
         self.assertEqual(r.rc,0)
+
+    def test_worker_protocol_faults_are_not_candidate_successes(self):
+        # A trusted stub exercises protocol boundaries in the real mandatory sandbox.
+        # These are controller tests, never behavioral evidence about Noesis.
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp)/'adapter'
+            for check, run, expected, diag in [
+                    ('exit 64', ':', 'static_reject', 'missing'),
+                    ('echo trailing; exit 64', ':', 'invalid_output', 'not_applicable'),
+                    (':', 'printf "0\\n0\\n"', 'invalid_output', 'not_applicable'),
+                    (':', 'exit 9', 'crash', 'not_applicable')]:
+                with self.subTest(check=check, run=run):
+                    stub.write_text('#!/bin/sh\ncase "$1" in\nprobe) exit 0;;\n'
+                                    f'check) {check};;\nrun) {run};;\nesac\n')
+                    stub.chmod(0o700)
+                    v=verdict(TASKS[0], 'noesis', '!N2\ninvalid', AI_EVAL_NOESIS_WORKER=str(stub))
+                    self.assertEqual((v['status'],v['diagnostics_state']),(expected,diag))

@@ -73,7 +73,7 @@ def bounded(argv, data, seconds, limit):
 def compile_status(r):
     if r.timeout:
         return 'timeout', 'not_applicable'
-    if r.overflow:
+    if r.overflow or (r.rc in (64,65) and r.out):
         return 'invalid_output', 'not_applicable'
     if r.rc in (64,65):
         return ('static_reject' if r.rc == 64 else 'entry_mismatch',
