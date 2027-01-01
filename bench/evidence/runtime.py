@@ -93,7 +93,7 @@ def collect(manifest, header, worker):
     for case,mode,phase,pair,order,lang in replay.keys(manifest,header):
         cmd = case["commands"][mode][lang]
         oracle = {"status": "not_run", "expected_sha256": case["oracles"][mode], "actual_sha256": None}
-        metrics = {"peak_rss": {"unit":"KiB","scope":"driver process lifetime; includes loader",
+        metrics = {"peak_rss": {"unit":"KiB","scope":"post-exec Linux VmHWM; driver address-space lifetime, includes loader",
                                 "value":None,"reason":"no worker report"},
                    "io": {"unit":"bytes","scope":"logical driver input plus output files; not physical disk I/O",
                           "value":None,"reason":"no worker report"}}
@@ -149,6 +149,21 @@ def build_case(wd, argv, log):
         raise ValueError("unexpected Noesis backend/cache report (see build.json)")
 
 
+def preflight_case(wd,cid,lang,cmd,golden,log,*,timeout=TIMEOUT):
+    """Full behavior gate before sampling; retain logs even for a killed worker."""
+    try:
+        status,stdout,stderr,_=execute(cmd,wd,timeout,bounded=True)
+    except subprocess.TimeoutExpired as exc:
+        log.append({"stage":"behavior_preflight","argv":cmd,"status":"timeout",
+                    "stdout":capture_text(exc.stdout),"stderr":capture_text(exc.stderr)})
+        raise
+    log.append({"stage":"behavior_preflight","argv":cmd,"exit_code":status,"stdout":stdout,"stderr":stderr})
+    result=wd/"result.bin"
+    if status or result.read_bytes()!=golden:
+        raise ValueError(f"failed full behavior preflight: {cid}/{lang} exit {status}: {stderr}")
+    result.unlink()
+
+
 def run(args):
     args.out.mkdir(parents=True,exist_ok=False)
     wd=args.out/"build"
@@ -159,6 +174,8 @@ def run(args):
     preflight={"ok":True,"reason":None}
     try:
         prereg=preregistered_paths(args.manifest)
+        if manifest["profile"].get("permitted_run_kind")!=args.mode:
+            raise ValueError("run kind differs from registered permitted_run_kind")
         if manifest["protocol_sha256"]!=replay.PROTOCOL_DIGEST or not equal(manifest["corpus"],frozen_corpus()):
             raise ValueError("protocol or frozen corpus digest mismatch")
         if not equal(manifest["cases"],manifest["corpus"]["cases"]) or manifest["corpus"]["source_hashes"]!=source_hashes():
@@ -166,7 +183,7 @@ def run(args):
         if not equal(manifest["corpus"],build_corpus()):
             raise ValueError("input/expected data differs from frozen corpus")
         core,=manifest["profile"]["host"]["affinity"]
-        got_profile=profile(args.noesis.resolve(),core)
+        got_profile=profile(args.noesis.resolve(),core,manifest["build_receipt"],args.mode)
         if not equal(got_profile,manifest["profile"]):
             raise ValueError("host or tool fingerprint differs: register a new manifest before timing")
         os.sched_setaffinity(0,{core})
@@ -186,17 +203,13 @@ def run(args):
             (wd/(cid+".input")).write_bytes(data)
             for lang,ext in (("rust",".rs"),("noesis",".noe")):
                 shutil.copyfile(FIXTURES/(cid+ext),wd/(cid+ext))
-                build_case(wd,case["build"][lang],buildlog)
+                argv=case["build"][lang][:]
+                if lang=="rust":
+                    argv[0]=got_profile["tools"]["rustc"]["path"]
+                build_case(wd,argv,buildlog)
                 so=lang+"-"+cid+".so"
                 artifact_digests[so]=file_sha(wd/so)
-                # Untimed behavior preflight: values used only to check full bytes.
-                status,stdout,stderr,_=execute(case["commands"]["execute"][lang],wd,TIMEOUT,bounded=True)
-                # Do not promote preflight durations to timing data.
-                buildlog.append({"stage":"behavior_preflight","argv":case["commands"]["execute"][lang],
-                                 "exit_code":status,"stdout":stdout,"stderr":stderr})
-                if status or (wd/"result.bin").read_bytes()!=golden:
-                    raise ValueError(f"failed full behavior preflight: {cid}/{lang} exit {status}: {stderr}")
-                (wd/"result.bin").unlink()
+                preflight_case(wd,cid,lang,case["commands"]["execute"][lang],golden,buildlog)
     except (ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError) as exc:
         preflight={"ok":False,"reason":str(exc)}
     header={"type":"header","schema":replay.SCHEMA,"run":str(uuid.uuid4()),"track":"runtime","kind":args.mode,

@@ -56,6 +56,13 @@ def envelope_errors(manifest, manifest_sha, header):
         if not sha(header.get(k),40):
             errors.append("invalid header."+k)
     errors.extend(profile_errors(manifest.get("profile"),PROTOCOL["pairing_seed"]))
+    # Optional, additive registration constraint. Legacy/compile manifests without
+    # this field retain the reviewed v1 contract.
+    profile=obj(manifest.get("profile"))
+    if "permitted_run_kind" in profile:
+        kind=profile["permitted_run_kind"]
+        if kind not in ("smoke","full") or not equal(kind,header.get("kind")):
+            errors.append("run kind differs from registered permitted_run_kind")
     preflight = obj(header.get("preflight"))
     if preflight.get("ok") is not True or "reason" not in preflight or preflight.get("reason") is not None:
         errors.append("preflight: " + str(preflight.get("reason") or "not verified"))

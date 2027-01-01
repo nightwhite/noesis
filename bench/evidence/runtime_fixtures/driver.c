@@ -5,7 +5,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 
@@ -32,6 +31,20 @@ static uint64_t now(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC,&ts)) fail("clock");
     return (uint64_t)ts.tv_sec*1000000000+ts.tv_nsec;
+}
+
+/* getrusage().ru_maxrss may include the large Python parent's pre-exec
+ * footprint after fork. /proc/self/status VmHWM measures this exec's mm. */
+static unsigned long long peak_rss_kib(void) {
+    FILE *status=fopen("/proc/self/status","r");
+    if (!status) fail("VmHWM unavailable");
+    char line[256];
+    unsigned long long kib=0;
+    while (fgets(line,sizeof line,status)) {
+        if (sscanf(line,"VmHWM: %llu kB",&kib)==1) break;
+    }
+    if (fclose(status) || !kib) fail("VmHWM unavailable");
+    return kib;
 }
 
 static void write_all(FILE *f,const void *p,size_t n) {
@@ -90,9 +103,7 @@ int main(int argc,char **argv) {
     write_all(out,dst.data,bytes);
     if (ring) write_all(out,aux.data,aux.len);
     if (fclose(out)) fail("output close");
-    struct rusage usage;
-    if (getrusage(RUSAGE_SELF,&usage)) fail("rusage");
-    printf("{\"kernel_ns\":%llu,\"peak_rss_kib\":%ld,\"output_bytes\":%zu}\n",
-           (unsigned long long)(stop-start),usage.ru_maxrss,bytes+(lz4?0:8)+(ring?aux.len:0));
+    printf("{\"kernel_ns\":%llu,\"peak_rss_kib\":%llu,\"output_bytes\":%zu}\n",
+           (unsigned long long)(stop-start),peak_rss_kib(),bytes+(lz4?0:8)+(ring?aux.len:0));
     return 0;
 }
