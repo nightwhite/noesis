@@ -1,0 +1,693 @@
+{
+  "cases": [
+    {
+      "backends": {
+        "clean": {
+          "noesis": "noesis-llvm",
+          "rust": "rustc-llvm"
+        },
+        "cold_edit": {
+          "noesis": "noesis-llvm",
+          "rust": "rustc-llvm"
+        },
+        "warm_edit": {
+          "noesis": "noesis-llvm",
+          "rust": "rustc-llvm"
+        },
+        "warm_noop": {
+          "noesis": "noesis-llvm",
+          "rust": "rustc-llvm"
+        }
+      },
+      "class": "direct-compile-to-executable",
+      "commands": {
+        "clean": {
+          "noesis": [
+            "{path}",
+            "build",
+            "{path}",
+            "--backend",
+            "llvm",
+            "--crate-type",
+            "bin",
+            "--cache-dir",
+            "{path}",
+            "-o",
+            "{path}"
+          ],
+          "rust": [
+            "{path}",
+            "--edition=2021",
+            "{path}",
+            "--crate-type",
+            "bin",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "target-cpu=native",
+            "-C",
+            "panic=abort",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "incremental={path}",
+            "-o",
+            "{path}"
+          ]
+        },
+        "cold_edit": {
+          "noesis": [
+            "{path}",
+            "build",
+            "{path}",
+            "--backend",
+            "llvm",
+            "--crate-type",
+            "bin",
+            "--cache-dir",
+            "{path}",
+            "-o",
+            "{path}"
+          ],
+          "rust": [
+            "{path}",
+            "--edition=2021",
+            "{path}",
+            "--crate-type",
+            "bin",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "target-cpu=native",
+            "-C",
+            "panic=abort",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "incremental={path}",
+            "-o",
+            "{path}"
+          ]
+        },
+        "warm_edit": {
+          "noesis": [
+            "{path}",
+            "build",
+            "{path}",
+            "--backend",
+            "llvm",
+            "--crate-type",
+            "bin",
+            "--cache-dir",
+            "{path}",
+            "-o",
+            "{path}"
+          ],
+          "rust": [
+            "{path}",
+            "--edition=2021",
+            "{path}",
+            "--crate-type",
+            "bin",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "target-cpu=native",
+            "-C",
+            "panic=abort",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "incremental={path}",
+            "-o",
+            "{path}"
+          ]
+        },
+        "warm_noop": {
+          "noesis": [
+            "{path}",
+            "build",
+            "{path}",
+            "--backend",
+            "llvm",
+            "--crate-type",
+            "bin",
+            "--cache-dir",
+            "{path}",
+            "-o",
+            "{path}"
+          ],
+          "rust": [
+            "{path}",
+            "--edition=2021",
+            "{path}",
+            "--crate-type",
+            "bin",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "target-cpu=native",
+            "-C",
+            "panic=abort",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "incremental={path}",
+            "-o",
+            "{path}"
+          ]
+        }
+      },
+      "exits": [
+        55,
+        56
+      ],
+      "id": "sum10",
+      "modes": [
+        "clean",
+        "warm_noop",
+        "cold_edit",
+        "warm_edit"
+      ],
+      "oracles": {
+        "clean": "ea228e08903c5e7c49774e879f3ef91335ac2f8f7228ebb0cee1e3d5df0625e9",
+        "cold_edit": "400b6d7820a8ebbdc073f869a5b488e79753817538c8f25cf6f0f681db15f629",
+        "warm_edit": "400b6d7820a8ebbdc073f869a5b488e79753817538c8f25cf6f0f681db15f629",
+        "warm_noop": "ea228e08903c5e7c49774e879f3ef91335ac2f8f7228ebb0cee1e3d5df0625e9"
+      },
+      "streams": {
+        "stderr": "",
+        "stdout": ""
+      },
+      "trees": {
+        "noesis": {
+          "base": {
+            "main.noe": "b44d64b61cc6215792227845ced2995b560e2787e98f94bb26d858d18401d666"
+          },
+          "edited": {
+            "main.noe": "731abec2391923b08bd92af11477ed770239ec752794daf3945867c0959cd302"
+          },
+          "invalid": {
+            "main.noe": "2b98d01ec43fc854e1cc7b8d2eb6c7d845f75dd09d38f99ed7cf032b96ec385a"
+          }
+        },
+        "rust": {
+          "base": {
+            "main.rs": "458fcefe2625d8151deaf6f97d5de60fb6f0e08d7032a97bc396b5272a319bd6"
+          },
+          "edited": {
+            "main.rs": "6f68a354932d62730dcee4885328b41cc7cafbc5970c2982b0d792db3c900480"
+          },
+          "invalid": {
+            "main.rs": "77a0b28a9afa971669de0cd907b6c6878d2f46751e8d506aa8aa4eae8a91ceb2"
+          }
+        }
+      },
+      "work_units": {
+        "count": 1,
+        "unit": "executable"
+      }
+    },
+    {
+      "backends": {
+        "clean": {
+          "noesis": "noesis-llvm",
+          "rust": "rustc-llvm"
+        },
+        "cold_edit": {
+          "noesis": "noesis-llvm",
+          "rust": "rustc-llvm"
+        },
+        "warm_edit": {
+          "noesis": "noesis-llvm",
+          "rust": "rustc-llvm"
+        },
+        "warm_noop": {
+          "noesis": "noesis-llvm",
+          "rust": "rustc-llvm"
+        }
+      },
+      "class": "direct-compile-to-executable",
+      "commands": {
+        "clean": {
+          "noesis": [
+            "{path}",
+            "build",
+            "{path}",
+            "--backend",
+            "llvm",
+            "--crate-type",
+            "bin",
+            "--cache-dir",
+            "{path}",
+            "-o",
+            "{path}"
+          ],
+          "rust": [
+            "{path}",
+            "--edition=2021",
+            "{path}",
+            "--crate-type",
+            "bin",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "target-cpu=native",
+            "-C",
+            "panic=abort",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "incremental={path}",
+            "-o",
+            "{path}"
+          ]
+        },
+        "cold_edit": {
+          "noesis": [
+            "{path}",
+            "build",
+            "{path}",
+            "--backend",
+            "llvm",
+            "--crate-type",
+            "bin",
+            "--cache-dir",
+            "{path}",
+            "-o",
+            "{path}"
+          ],
+          "rust": [
+            "{path}",
+            "--edition=2021",
+            "{path}",
+            "--crate-type",
+            "bin",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "target-cpu=native",
+            "-C",
+            "panic=abort",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "incremental={path}",
+            "-o",
+            "{path}"
+          ]
+        },
+        "warm_edit": {
+          "noesis": [
+            "{path}",
+            "build",
+            "{path}",
+            "--backend",
+            "llvm",
+            "--crate-type",
+            "bin",
+            "--cache-dir",
+            "{path}",
+            "-o",
+            "{path}"
+          ],
+          "rust": [
+            "{path}",
+            "--edition=2021",
+            "{path}",
+            "--crate-type",
+            "bin",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "target-cpu=native",
+            "-C",
+            "panic=abort",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "incremental={path}",
+            "-o",
+            "{path}"
+          ]
+        },
+        "warm_noop": {
+          "noesis": [
+            "{path}",
+            "build",
+            "{path}",
+            "--backend",
+            "llvm",
+            "--crate-type",
+            "bin",
+            "--cache-dir",
+            "{path}",
+            "-o",
+            "{path}"
+          ],
+          "rust": [
+            "{path}",
+            "--edition=2021",
+            "{path}",
+            "--crate-type",
+            "bin",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "target-cpu=native",
+            "-C",
+            "panic=abort",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "incremental={path}",
+            "-o",
+            "{path}"
+          ]
+        }
+      },
+      "exits": [
+        14,
+        21
+      ],
+      "id": "scale",
+      "modes": [
+        "clean",
+        "warm_noop",
+        "cold_edit",
+        "warm_edit"
+      ],
+      "oracles": {
+        "clean": "d5a04bcd895f74f994a2fc59481d4651b3c82c089a24b44da0a8f1caeefc2165",
+        "cold_edit": "8f57d2fd1a59b3ad99aa4ac781ad33a8846d1f2faeee2060032700a0fe9543e3",
+        "warm_edit": "8f57d2fd1a59b3ad99aa4ac781ad33a8846d1f2faeee2060032700a0fe9543e3",
+        "warm_noop": "d5a04bcd895f74f994a2fc59481d4651b3c82c089a24b44da0a8f1caeefc2165"
+      },
+      "streams": {
+        "stderr": "",
+        "stdout": ""
+      },
+      "trees": {
+        "noesis": {
+          "base": {
+            "helper.noe": "06362a12835b03abadbf17839c4522f0a9af871505fe075e498ba0cdbecc7885",
+            "main.noe": "4ec6545831639aeb4dbee5d36d622b093429ca49e9ff5c58ddf0a0935df7579b"
+          },
+          "edited": {
+            "helper.noe": "23384f27b7831ce52b02fe2e66b81cc5c93666cbaa4953375d5a8c8565d2623e",
+            "main.noe": "4ec6545831639aeb4dbee5d36d622b093429ca49e9ff5c58ddf0a0935df7579b"
+          },
+          "invalid": {
+            "helper.noe": "a7066b93774c02e506547b7158d103f634f371138c0a5ca14ba6ba7f9a3fa3b6",
+            "main.noe": "4ec6545831639aeb4dbee5d36d622b093429ca49e9ff5c58ddf0a0935df7579b"
+          }
+        },
+        "rust": {
+          "base": {
+            "helper.rs": "fe0d27b3b85b9e4a171d70929d5018edeec92f6be3a3e173918526d07e2f6fec",
+            "main.rs": "41663ce4099e5744b6c9dfab72061bf83df4d10c7c0072adb38cfd28fc9ada65"
+          },
+          "edited": {
+            "helper.rs": "f3b9bf0047f179d992fe8d1e9a1dffb4a127d63a2b4fd1f36ff2d97c8930d602",
+            "main.rs": "41663ce4099e5744b6c9dfab72061bf83df4d10c7c0072adb38cfd28fc9ada65"
+          },
+          "invalid": {
+            "helper.rs": "3168ba9aaf1fd785480f81bfd0916e37fffd877524734338384549dad4a57d5c",
+            "main.rs": "41663ce4099e5744b6c9dfab72061bf83df4d10c7c0072adb38cfd28fc9ada65"
+          }
+        }
+      },
+      "work_units": {
+        "count": 1,
+        "unit": "executable"
+      }
+    },
+    {
+      "backends": {
+        "clean": {
+          "noesis": "noesis-llvm",
+          "rust": "rustc-llvm"
+        },
+        "cold_edit": {
+          "noesis": "noesis-llvm",
+          "rust": "rustc-llvm"
+        },
+        "warm_edit": {
+          "noesis": "noesis-llvm",
+          "rust": "rustc-llvm"
+        },
+        "warm_noop": {
+          "noesis": "noesis-llvm",
+          "rust": "rustc-llvm"
+        }
+      },
+      "class": "direct-compile-to-executable",
+      "commands": {
+        "clean": {
+          "noesis": [
+            "{path}",
+            "build",
+            "{path}",
+            "--backend",
+            "llvm",
+            "--crate-type",
+            "bin",
+            "--cache-dir",
+            "{path}",
+            "-o",
+            "{path}"
+          ],
+          "rust": [
+            "{path}",
+            "--edition=2021",
+            "{path}",
+            "--crate-type",
+            "bin",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "target-cpu=native",
+            "-C",
+            "panic=abort",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "incremental={path}",
+            "-o",
+            "{path}"
+          ]
+        },
+        "cold_edit": {
+          "noesis": [
+            "{path}",
+            "build",
+            "{path}",
+            "--backend",
+            "llvm",
+            "--crate-type",
+            "bin",
+            "--cache-dir",
+            "{path}",
+            "-o",
+            "{path}"
+          ],
+          "rust": [
+            "{path}",
+            "--edition=2021",
+            "{path}",
+            "--crate-type",
+            "bin",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "target-cpu=native",
+            "-C",
+            "panic=abort",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "incremental={path}",
+            "-o",
+            "{path}"
+          ]
+        },
+        "warm_edit": {
+          "noesis": [
+            "{path}",
+            "build",
+            "{path}",
+            "--backend",
+            "llvm",
+            "--crate-type",
+            "bin",
+            "--cache-dir",
+            "{path}",
+            "-o",
+            "{path}"
+          ],
+          "rust": [
+            "{path}",
+            "--edition=2021",
+            "{path}",
+            "--crate-type",
+            "bin",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "target-cpu=native",
+            "-C",
+            "panic=abort",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "incremental={path}",
+            "-o",
+            "{path}"
+          ]
+        },
+        "warm_noop": {
+          "noesis": [
+            "{path}",
+            "build",
+            "{path}",
+            "--backend",
+            "llvm",
+            "--crate-type",
+            "bin",
+            "--cache-dir",
+            "{path}",
+            "-o",
+            "{path}"
+          ],
+          "rust": [
+            "{path}",
+            "--edition=2021",
+            "{path}",
+            "--crate-type",
+            "bin",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "target-cpu=native",
+            "-C",
+            "panic=abort",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "incremental={path}",
+            "-o",
+            "{path}"
+          ]
+        }
+      },
+      "exits": [
+        232,
+        248
+      ],
+      "id": "chain8",
+      "modes": [
+        "clean",
+        "warm_noop",
+        "cold_edit",
+        "warm_edit"
+      ],
+      "oracles": {
+        "clean": "c82b346b48a35e12508d72a37cb16afeadd2142866ff5831a449f55395ab114f",
+        "cold_edit": "bd42a88add7a852fef186180af44c8faef5b30c03aa00a9bb3542045747fedb8",
+        "warm_edit": "bd42a88add7a852fef186180af44c8faef5b30c03aa00a9bb3542045747fedb8",
+        "warm_noop": "c82b346b48a35e12508d72a37cb16afeadd2142866ff5831a449f55395ab114f"
+      },
+      "streams": {
+        "stderr": "",
+        "stdout": ""
+      },
+      "trees": {
+        "noesis": {
+          "base": {
+            "h1.noe": "beb1cbbd659cb3d21d8886da8b3171f40b1a0c0d59555e0e0d57c7ecec5b804b",
+            "h2.noe": "231f3c5bf91cd2cb50de5b915d6af87368fe2a35c93fcc8e25fba4d55af76901",
+            "h3.noe": "842cfa865044d48543b545da7e11b48200c5594bc38c98fd2233b1054444f0cc",
+            "h4.noe": "f61a55bd84784e3b9e26cadf6911e7780154adfeb483fae4b26aa2f5d5e05cae",
+            "h5.noe": "3357d37598143f43d2f43a661ada626b3a9624cede3de7899d4c7ee5b915731c",
+            "h6.noe": "b222de0408b3166d968bb90cb3067aa0b0b9b0ac125c0bc1ecd8eae065e0677a",
+            "h7.noe": "a619d98617f0a6367cbce74d625f5431c5f768fde4c49404fc553a3b2d391aec",
+            "main.noe": "9840d24a29cd2643c8bf18ecf7fe565e5c6e4d549ca410c01ec356800fbcd66c"
+          },
+          "edited": {
+            "h1.noe": "beb1cbbd659cb3d21d8886da8b3171f40b1a0c0d59555e0e0d57c7ecec5b804b",
+            "h2.noe": "231f3c5bf91cd2cb50de5b915d6af87368fe2a35c93fcc8e25fba4d55af76901",
+            "h3.noe": "842cfa865044d48543b545da7e11b48200c5594bc38c98fd2233b1054444f0cc",
+            "h4.noe": "f61a55bd84784e3b9e26cadf6911e7780154adfeb483fae4b26aa2f5d5e05cae",
+            "h5.noe": "3357d37598143f43d2f43a661ada626b3a9624cede3de7899d4c7ee5b915731c",
+            "h6.noe": "b222de0408b3166d968bb90cb3067aa0b0b9b0ac125c0bc1ecd8eae065e0677a",
+            "h7.noe": "679ad0538f49b921e3dea32f38f3d00509015ccc586bc21097a52260cb127dc0",
+            "main.noe": "9840d24a29cd2643c8bf18ecf7fe565e5c6e4d549ca410c01ec356800fbcd66c"
+          },
+          "invalid": {
+            "h1.noe": "beb1cbbd659cb3d21d8886da8b3171f40b1a0c0d59555e0e0d57c7ecec5b804b",
+            "h2.noe": "231f3c5bf91cd2cb50de5b915d6af87368fe2a35c93fcc8e25fba4d55af76901",
+            "h3.noe": "842cfa865044d48543b545da7e11b48200c5594bc38c98fd2233b1054444f0cc",
+            "h4.noe": "f61a55bd84784e3b9e26cadf6911e7780154adfeb483fae4b26aa2f5d5e05cae",
+            "h5.noe": "3357d37598143f43d2f43a661ada626b3a9624cede3de7899d4c7ee5b915731c",
+            "h6.noe": "b222de0408b3166d968bb90cb3067aa0b0b9b0ac125c0bc1ecd8eae065e0677a",
+            "h7.noe": "2cc0ed77948684ca96c1d163fc2bbda009fb5c193fad81e327b02771a2f3c846",
+            "main.noe": "9840d24a29cd2643c8bf18ecf7fe565e5c6e4d549ca410c01ec356800fbcd66c"
+          }
+        },
+        "rust": {
+          "base": {
+            "h1.rs": "239860a071764c1fbf76441732fffb435d1913957cd08b792298ab1fd2995da2",
+            "h2.rs": "159592dff08891f8824eee5998e9c040022664e29c54f57d71a919c37d169b97",
+            "h3.rs": "dff469e3a28303c9eba58d076d4f68c3d473815120414d6ae1ca0f5fe6af4333",
+            "h4.rs": "22f40a655ec740bf56bf04f77d96f94a6b708d62ea1b9e75c6a12a982e3e0590",
+            "h5.rs": "0e6e64555fc2483b048ef088425d0862a4af6e8085bd5f5c7a71a9384bf2c5c2",
+            "h6.rs": "317508edaed1546e60dd29568804b9a6c3caa4daecd89d5cb947ac05fbe6ab84",
+            "h7.rs": "b47e802f157948b3e5a9d144229196b237a142ca14f88fcc102df783ca580165",
+            "main.rs": "4f296ed26d9b5adc5c95815e4903aa1f6338cb47aa58cfb587f9dad92b505472"
+          },
+          "edited": {
+            "h1.rs": "239860a071764c1fbf76441732fffb435d1913957cd08b792298ab1fd2995da2",
+            "h2.rs": "159592dff08891f8824eee5998e9c040022664e29c54f57d71a919c37d169b97",
+            "h3.rs": "dff469e3a28303c9eba58d076d4f68c3d473815120414d6ae1ca0f5fe6af4333",
+            "h4.rs": "22f40a655ec740bf56bf04f77d96f94a6b708d62ea1b9e75c6a12a982e3e0590",
+            "h5.rs": "0e6e64555fc2483b048ef088425d0862a4af6e8085bd5f5c7a71a9384bf2c5c2",
+            "h6.rs": "317508edaed1546e60dd29568804b9a6c3caa4daecd89d5cb947ac05fbe6ab84",
+            "h7.rs": "6e17fbf949ae4390cdf41742db8e45cceb76088d8de274779ec99dc98814d499",
+            "main.rs": "4f296ed26d9b5adc5c95815e4903aa1f6338cb47aa58cfb587f9dad92b505472"
+          },
+          "invalid": {
+            "h1.rs": "239860a071764c1fbf76441732fffb435d1913957cd08b792298ab1fd2995da2",
+            "h2.rs": "159592dff08891f8824eee5998e9c040022664e29c54f57d71a919c37d169b97",
+            "h3.rs": "dff469e3a28303c9eba58d076d4f68c3d473815120414d6ae1ca0f5fe6af4333",
+            "h4.rs": "22f40a655ec740bf56bf04f77d96f94a6b708d62ea1b9e75c6a12a982e3e0590",
+            "h5.rs": "0e6e64555fc2483b048ef088425d0862a4af6e8085bd5f5c7a71a9384bf2c5c2",
+            "h6.rs": "317508edaed1546e60dd29568804b9a6c3caa4daecd89d5cb947ac05fbe6ab84",
+            "h7.rs": "6128ced6e8a5186fa39f5ce3cb483954c8072186137951e8a9eaa962186dd7b6",
+            "main.rs": "4f296ed26d9b5adc5c95815e4903aa1f6338cb47aa58cfb587f9dad92b505472"
+          }
+        }
+      },
+      "work_units": {
+        "count": 1,
+        "unit": "executable"
+      }
+    }
+  ],
+  "endpoints": {
+    "clean": "build_wall_ns",
+    "cold_edit": "artifact_verified_ns",
+    "warm_edit": "artifact_verified_ns",
+    "warm_noop": "build_wall_ns"
+  },
+  "generator_sha256": "e7b0d2979a8834d62ad0a657744bfcc6aa5feaceebb371a6f073849e5daf100d",
+  "limits": {
+    "address_space_bytes_per_process": 2147483648,
+    "seconds_per_member": 120
+  },
+  "profile": null,
+  "protocol_sha256": "60b625432959b252acf999e687c1bc11a23fc3a33135b9c42f5be4ebff7a9218",
+  "registration_required": true,
+  "schema": "noesis.compile-corpus/1",
+  "source_revision": "f355b280d8d1e2618ce0884a8791224009fdbb82",
+  "track": "compile"
+}
