@@ -15,7 +15,7 @@ from . import replay
 from .preregister_runtime import (ROOT, FIXTURES, SIZES, DRIVER, file_sha, sha,
                                   source_hashes, profile, case_spec, frozen_corpus, build_corpus)
 from .runtime_oracles import canonical, input_bytes, decode_block
-from .validation import equal, strict_json
+from .validation import equal, strict_json, sha as is_hex_sha
 
 LIMIT = 2**31
 TIMEOUT = 30
@@ -171,8 +171,13 @@ def run(args):
     manifest=strict_json(args.manifest.read_bytes())
     got_profile,buildlog,inputs,goldens,artifact_digests=None,[],{},{},{}
     prereg=None
+    runner_revision=None
     preflight={"ok":True,"reason":None}
     try:
+        revision=git("rev-parse","HEAD").decode().strip()
+        if not is_hex_sha(revision,40):
+            raise ValueError("cannot resolve runner Git revision")
+        runner_revision=revision
         prereg=preregistered_paths(args.manifest)
         if manifest["profile"].get("permitted_run_kind")!=args.mode:
             raise ValueError("run kind differs from registered permitted_run_kind")
@@ -211,11 +216,17 @@ def run(args):
                 artifact_digests[so]=file_sha(wd/so)
                 preflight_case(wd,cid,lang,case["commands"]["execute"][lang],golden,buildlog)
     except (ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError) as exc:
-        preflight={"ok":False,"reason":str(exc)}
+        reason=str(exc)
+        # A captured Git failure (e.g. container checkout ownership) must remain
+        # an explicit failed provenance gate rather than an uncaught exception.
+        stderr=capture_text(getattr(exc,"stderr",None)).strip()
+        if stderr:
+            reason+=": "+stderr
+        preflight={"ok":False,"reason":reason}
     header={"type":"header","schema":replay.SCHEMA,"run":str(uuid.uuid4()),"track":"runtime","kind":args.mode,
             "protocol_sha256":replay.PROTOCOL_DIGEST,"manifest_sha256":file_sha(args.manifest),
             "timestamp":datetime.now(timezone.utc).isoformat(),"profile":manifest["profile"],
-            "runner_revision":git("rev-parse","HEAD").decode().strip(),"manifest_revision":prereg,
+            "runner_revision":runner_revision,"manifest_revision":prereg,
             "artifact_sha256":artifact_digests,"preflight":preflight}
     (args.out/"build.json").write_text(json.dumps(buildlog,indent=2)+"\n")
     (args.out/"provenance.json").write_text(json.dumps({"header":header,"observed_profile":got_profile},indent=2)+"\n")

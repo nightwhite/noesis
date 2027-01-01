@@ -19,7 +19,7 @@ ROOT=Path(__file__).resolve().parents[1]
 class RuntimeProvenanceTest(unittest.TestCase):
     def test_ci_gate_rejects_failed_runner_even_with_complete_replay(self):
         workflow=(ROOT.parents[1]/".github/workflows/evidence-runtime-smoke.yml").read_text()
-        gate=workflow.split('cat "$E/runner.log"\n',1)[1].split('python3 - "$E/replay.json"',1)[0]
+        gate=workflow.split('cat "$E/replay.log"\n',1)[1].split('python3 - "$E/replay.json"',1)[0]
         shell=textwrap.dedent(gate)+"\necho accepted\n"
         for runner,reducer in ((1,0),(0,1),(1,1),(0,0)):
             p=subprocess.run(["bash","-e","-c",shell],env={**os.environ,"RUN_STATUS":str(runner),"REPLAY_STATUS":str(reducer)},capture_output=True,text=True)
@@ -141,12 +141,58 @@ class RuntimeProvenanceTest(unittest.TestCase):
             mf=root/"manifest.json"
             mf.write_text(json.dumps(manifest))
             args=SimpleNamespace(out=root/"run",manifest=mf,mode="full",noesis=Path("/usr/bin/true"))
-            # Stand in only for the commit check; the real collector, artifact
-            # writer and reducer run. No compiler or worker may execute.
-            with patch.object(runtime,"preregistered_paths",return_value="a"*40), patch.object(runtime,"execute",side_effect=AssertionError("worker started")):
+            # Stand in for the two Git provenance probes; the real collector,
+            # artifact writer and reducer run independently of checkout ownership.
+            with patch.object(runtime,"git",return_value=b"c"*40), patch.object(runtime,"preregistered_paths",return_value="a"*40), patch.object(runtime,"execute",side_effect=AssertionError("worker started")):
                 self.assertEqual(runtime.run(args),1)
             rows=replay.read_jsonl(args.out/"samples.jsonl")
             self.assertFalse(rows[0]["preflight"]["ok"])
             self.assertIn("kind",rows[0]["preflight"]["reason"])
             self.assertEqual(len(rows),1+66)
             self.assertTrue(all(row["status"]=="not_run" for row in rows[1:]))
+
+    def test_unavailable_git_revision_fails_closed_with_stderr_and_rows(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from bench.evidence import runtime
+        manifest=fixture()
+        manifest["profile"]["permitted_run_kind"]="smoke"
+        manifest["cases"]=manifest["cases"][:1]
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            mf=root/"manifest.json"
+            mf.write_text(json.dumps(manifest))
+            args=SimpleNamespace(out=root/"run",manifest=mf,mode="smoke",noesis=Path("/usr/bin/true"))
+            err=subprocess.CalledProcessError(128,["git","rev-parse","HEAD"],stderr=b"fatal: detected dubious ownership")
+            with patch.object(runtime,"git",side_effect=err), patch.object(runtime,"execute",side_effect=AssertionError("worker started")):
+                self.assertEqual(runtime.run(args),1)
+            rows=replay.read_jsonl(args.out/"samples.jsonl")
+            self.assertIsNone(rows[0]["runner_revision"])
+            self.assertFalse(rows[0]["preflight"]["ok"])
+            self.assertIn("dubious ownership",rows[0]["preflight"]["reason"])
+            self.assertEqual(len(rows),1+6)
+            self.assertTrue(all(row["status"]=="not_run" for row in rows[1:]))
+
+    def test_ci_stages_only_explicit_existing_evidence_and_uses_single_upload_path(self):
+        workflow=(ROOT.parents[1]/".github/workflows/evidence-runtime-smoke.yml").read_text()
+        self.assertIn("Stage allowlisted evidence",workflow)
+        stage=workflow.split("name: Stage allowlisted evidence",1)[1].split("      - name:",1)[0]
+        script=textwrap.dedent(stage.split("run: |\n",1)[1])
+        upload=workflow.split("uses: actions/upload-artifact@v4",1)[1]
+        self.assertIn("path: "+chr(36)+"{{ runner.temp }}/runtime-evidence-upload",upload)
+        self.assertNotIn("path: |",upload)
+        with tempfile.TemporaryDirectory() as tmp:
+            d=Path(tmp)
+            evidence=d/"runtime-evidence"
+            intended=["unit-tests.log","runner.log","runtime.json","registration.bundle",
+                      "reference/receipt.json","reference/cargo.stderr.log","run/samples.jsonl","run/summary.json"]
+            excluded=["reference/target/release/noesis","reference/cargo-home/credentials.toml",
+                      "run/build/noesis","reference/unexpected.json","private.txt"]
+            for name in intended+excluded:
+                path=evidence/name
+                path.parent.mkdir(parents=True,exist_ok=True)
+                path.write_text(name)
+            (evidence/"reference/cargo.stdout.log").symlink_to(evidence/"private.txt")
+            subprocess.run(["bash","-e","-c",script],env={**os.environ,"RUNNER_TEMP":tmp},check=True)
+            staged=d/"runtime-evidence-upload"
+            self.assertEqual(sorted(str(p.relative_to(staged)) for p in staged.rglob("*") if p.is_file()),sorted(intended))
