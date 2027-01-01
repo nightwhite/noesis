@@ -59,7 +59,7 @@ def freeze_protocol(config):
     for k in ("provider", "model_revision", "rust_toolchain"):
         require(identifier(c[k]), "missing exact " + k)
     revision = c["model_revision"].lower()
-    require(bool(re.search(r"[0-9]", revision)) and not re.search(r"(?:^|[-/:])(latest|current|preview)$", revision),
+    require(re.search(r"(?:[-/:@]|^)(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9a-f]{40}|[0-9a-f]{64})$", revision),
             "exact immutable provider snapshot required, not a rolling alias")
     for k in ("evaluator_revision", "compiler_revision"):
         require(hexid(c[k], 40) or hexid(c[k]), "pin " + k)

@@ -153,7 +153,10 @@ def replay_row(s, row, requests):
             issues.add("prompt_or_feedback_mismatch")
         if attempt > c["max_attempts_per_turn"]:
             issues.add("attempt_cap")
-        u = tokens(e["usage"], c["provider"])
+        observed = e["controls"] if isinstance(e["controls"], dict) else {}
+        u = tokens(e["usage"], observed.get("provider"))
+        if u is not None and e["usage"]["raw"].get("completion_tokens", 0) > c["output_cap"]:
+            issues.add("output_cap_exceeded")
         price = cost_micros(e["cost"], c["pricing_currency"])
         known += u or 0
         unknown += u is None

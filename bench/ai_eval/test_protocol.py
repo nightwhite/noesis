@@ -67,3 +67,7 @@ class ProtocolTests(TestCase):
                 with self.subTest(k=k), self.assertRaises(ValueError):
                     p.validate_approval(s, invalid)
             outbound.assert_not_called()
+
+    def test_rolling_alias_is_not_an_exact_snapshot(self):
+        with self.assertRaises(ValueError):
+            self.api().freeze_protocol(dict(config(), model_revision='model-4'))

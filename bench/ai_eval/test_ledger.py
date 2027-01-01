@@ -94,3 +94,21 @@ class LedgerTests(TestCase):
         self.assertEqual(tokens({'total_tokens':0}), 0)
         self.assertIsNone(tokens({'prompt_tokens':100}))
         self.assertIsNone(tokens({'total_tokens':42,'prompt_tokens':41,'completion_tokens':42}))
+
+    def test_actual_output_over_frozen_output_cap_invalidates_success(self):
+        ledger = self.api()
+        schedule, events = fixture()
+        e = next(e for e in events if e['verdict']['status'] == 'pass')
+        e['usage']['raw'] = dict(total_tokens=1100, prompt_tokens=99, completion_tokens=1001)
+        r = next(r for r in ledger.replay(schedule, events) if r['context_id'] == e['context_id'])
+        self.assertIn('output_cap_exceeded', r['issues'])
+        self.assertEqual((r['success'], r['known_tokens']), (False, 1600))
+
+    def test_expected_snapshot_is_not_observed_billing_provider(self):
+        ledger = self.api()
+        s, events = fixture()
+        e = events[0]
+        e['controls']['provider'] = 'different-provider'
+        row = next(r for r in ledger.replay(s, events) if r['context_id']==e['context_id'])
+        self.assertIsNone(row['requests'][0]['tokens'])
+        self.assertIn('control_mismatch', row['issues'])
