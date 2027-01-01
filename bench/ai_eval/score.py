@@ -1,5 +1,30 @@
 #!/usr/bin/env python3
-"""Score the submitted bytes, never a reference implementation. Offline only."""
+"""Score submitted bytes, never a reference implementation. Offline only.
+
+Pilot calibration on a Debian-style Linux x86-64 host:
+  cargo build --locked --example ai_eval_noesis_worker
+  python3 bench/ai_eval/score.py --manifest bench/ai_eval/v1/tasks.json \
+    --case-pack bench/ai_eval/v1/calibration.json \
+    --sha256 80bb6cbdc5086760c95bb68dcd03a58effe291465955bd64cf28a894816b5bb8 \
+    --task lower_bound_u64 --language rust --candidate submitted.rs
+
+Needs unprivileged user/net/PID/mount namespaces, bubblewrap with --disable-userns,
+util-linux prlimit/unshare, GCC+binutils, an official Linux GNU rustc with
+-C linker-features support, and the Noesis adapter above. A missing prerequisite
+is not a model failure. AI_EVAL_NOESIS_WORKER may select a trusted build of the
+adapter. The toolchain and controller must be installed by a trusted operator.
+
+Each phase gets a fresh namespace, a private 128 MiB scratch mount, non-root
+UID, no capabilities, no external network, 64 processes, 3 GiB address space per
+process and a 32 MiB file limit. Both arms have 30 s for the build and 5 s per
+case; Noesis rebuilds its JIT in each case. Elapsed time is NOT compile or runtime
+benchmark evidence. Only the rustc sysroot/link support and named system binaries
+are mounted, not the operator home, repo, environment, case pack or references.
+
+For campaign use, precommit a separate private case pack digest before collection
+and keep the pack outside prompts/model environments. The public calibration is
+not a secret holdout, a model trial, a leaderboard score, or evidence of 10×.
+"""
 import argparse
 from hashlib import sha256
 import json

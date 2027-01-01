@@ -23,6 +23,8 @@ class CorpusTests(unittest.TestCase):
             a, b = [self.public(self.c, task, lang) for lang in ('rust','noesis')]
             self.assertNotEqual(a.pop('entry'), b.pop('entry'))
             self.assertEqual(a, b)
+            self.assertIn("no_std", a.get("capabilities", ""))
+            self.assertIn("slice reads", a.get("capabilities", ""))
         maximum = 2**64 - 1
         for task, values, key, expected in [
             (IDS[0],[],maximum,0), (IDS[1],[],255,0),

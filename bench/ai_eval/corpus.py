@@ -61,4 +61,10 @@ def load_corpus(manifest_path, case_pack_path, expected_sha256):
 def public_task(corpus, task_id, language):
     t = corpus.tasks[task_id]
     return {"task": task_id, "semantics": t["semantics"], "examples": t["examples"],
-            "entry": t["entry"][language]}
+            "entry": t["entry"][language],
+            "capabilities": ("Pure local arithmetic, control flow, slice reads and internal "
+                             "helpers only. Rust: standalone ASCII no_std source with one "
+                             "monomorphic public entry; no attributes, macros, strings, "
+                             "lifetimes, block comments, imports or external modules. Noesis: "
+                             "!N2 text with verified read-only inputs; no cells, schemas, "
+                             "heap/arena, external functions or slice writes.")}

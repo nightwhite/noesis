@@ -114,3 +114,9 @@ class ScoreTests(unittest.TestCase):
             with patch('worker.bounded',side_effect=FileNotFoundError):
                 v=score(args)
             self.assertEqual((v['status'],v['static_ok']),('infrastructure_error',None))
+
+    def test_clean_worker_exit_does_not_signal_reaped_pid(self):
+        from worker import bounded
+        with patch('worker.os.killpg',side_effect=AssertionError("signaled reaped process")):
+            r=bounded(['/bin/true'],b'',1,64)
+        self.assertEqual(r.rc,0)

@@ -58,10 +58,12 @@ def bounded(argv, data, seconds, limit):
                 except subprocess.TimeoutExpired:
                     timeout = True
         finally:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            # Never signal a PID after wait() already reaped it: it can be reused.
+            if p.returncode is None:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             p.wait(timeout=5)
             p.stdout.close()
             p.stderr.close()
