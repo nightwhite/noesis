@@ -11,10 +11,16 @@ tool/source digest must fail, not create a publishable score.
 ## Reproduce
 
 Run from a clean checkout on Linux x86-64, with Python >=3.11, rustc, Cargo,
-Clang 19 and host GNU linker. Build the pinned baseline Noesis revision
-`f355b280d8d1e2618ce0884a8791224009fdbb82` from source in a separate checkout:
-`cargo build --locked --release --bin noesis`. Do not use a debug compiler, a
-different revision or a release package with unverifiable provenance.
+Clang 19 and host GNU linker. Create a pristine separate checkout of pinned Noesis revision
+`f355b280d8d1e2618ce0884a8791224009fdbb82`. The receipt builder uses an
+empty target/Cargo home, the actual sysroot rustc and Cargo behind any shim,
+and the locked optimized CLI build. It captures Cargo's real fresh release
+artifact event, successful build-finished record, source revision/tree,
+compiler identities and artifact and log digests. It refuses a dirty checkout
+or inherited Cargo config. Keep the source checkout and receipt available for
+registration and replayable runs; this is reproducibility evidence, not a
+signed supply-chain attestation. Arbitrary executable paths, debug builds,
+wrong commits and mismatched receipts are not accepted.
 
 Choose the actual CPU affinity and create a fresh host registration **before**
 looking at timings. Do not overwrite an earlier registration. On a different
@@ -23,9 +29,12 @@ files belong in the source tree.
 
 ```sh
 python3 -m unittest discover -s bench/evidence/tests -v
-NOESIS=/absolute/path/to/pinned/release/noesis
+BASE_SOURCE=/absolute/path/to/pristine/baseline/checkout
+REFERENCE=/tmp/noesis-reference-build
+python3 -m bench.evidence.build_reference --source "$BASE_SOURCE" --out "$REFERENCE"
+NOESIS="$REFERENCE/target/release/noesis"
 CPU=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
-python3 -m bench.evidence.preregister_runtime --noesis "$NOESIS" --cpu "$CPU" --out bench/evidence/v1/runtime.json
+python3 -m bench.evidence.preregister_runtime --noesis "$NOESIS" --cpu "$CPU" --receipt "$REFERENCE/receipt.json" --kind smoke --out bench/evidence/v1/runtime.json
 git add bench/evidence/v1/runtime.json
 git commit -m 'bench: preregister runtime baseline on this host'
 python3 -m bench.evidence.runtime --manifest bench/evidence/v1/runtime.json --mode smoke --noesis "$NOESIS" --out /tmp/noesis-runtime-smoke
@@ -39,8 +48,9 @@ records a throwaway committed registration on the CI host and retains the raw
 JSONL, logs, manifest and registration Git bundle as artifacts; it does not push
 that registration or publish a speed result.
 
-Only a dedicated stable machine with a pinned register and isolated benchmark
-slot should run `--mode full` (3 warmup + 30 measured pairs per case). Keep all
+Only a dedicated stable machine with a new committed `--kind full` registration
+and isolated benchmark slot should run `--mode full` (a smoke-only manifest
+cannot produce a full run) (3 warmup + 30 measured pairs per case). Keep all
 records and logs, including failures, and independently replay with the exact
 manifest. Compare only homogeneous class/mode on that machine. The initial v1
 full-run baseline remains **pending** until eligible raw evidence is obtained
@@ -63,6 +73,7 @@ aggregation does not pool CSV and in-memory cases.
 The trusted host driver supplies aligned nonoverlapping initialized slices and
 checks buffer canaries. Unsafe Rust is restricted to creating typed views at this
 C boundary. Native Noesis uses the checked CLI LLVM build without cache or bypass.
-The runner records driver-lifetime peak RSS and logical file bytes, not isolated
+The runner records post-exec driver-lifetime peak RSS (Linux VmHWM, excluding the inherited
+Python fork-parent high-water footprint) and logical file bytes, not isolated
 kernel-period memory or physical device I/O. No paid/external model trials or
 historical results are modified.

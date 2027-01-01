@@ -266,6 +266,7 @@
     "lz4": "greedy in-repository block format (not standard LZ4 interchange), canonical bytes and entire decoded payload; preallocated scratch/dst, scratch zeroing included",
     "optimization": "native -O3 with compiler-specific vector tuning, not isolated language effect",
     "ring": "one process sequential enqueue/dequeue batch, equal initial head/tail 1000, cap 1024, burst 64; verify checksum + messages + entire final ring; not concurrency",
+    "rss": "Linux /proc/self/status VmHWM for the post-exec driver address space; not inherited parent high-water RSS",
     "scope": "smoke never headline; full only on isolated preregistered host; no cross-host aggregate"
   },
   "protocol_sha256": "60b625432959b252acf999e687c1bc11a23fc3a33135b9c42f5be4ebff7a9218",
@@ -290,16 +291,18 @@
     }
   },
   "source_hashes": {
+    "build_reference.py": "162c8dff9ef9d7e10dda6e81946645fd49053424e7d50dc91fd0391ffd535633",
     "csv.noe": "5e88e0cd4b60884a43200983c02afb70e3b42e5e30f09cb83aa1df33bb9a9b7e",
     "csv.rs": "0ce133ac0a6b6ece88d75192c1f28a18c63f197b59fd10f7e4ab94a65630a33f",
-    "driver.c": "8c56f928b686fe8e02b78b33dfb18c9412ec0eb96ffa595196cca89c735a6cbb",
+    "driver.c": "e02d30cea561b00b91882afe8ca695d4df0acb1d2e67413af1ac1316b8dbcad4",
     "lz4.noe": "c38d1d347f23847ba75974ddfb1d31395593cd0d66c9c67d95e419abdfa9e344",
     "lz4.rs": "31f7a4c576b5fb9534f2857086452d32f1f4cb0e39e7375ceadbbf348c74a5bc",
     "pairing.py": "92e4f061e23b2fcc00350ee8fa8903168e8d63f00318921e391b5e0fe6a56509",
-    "preregister_runtime.py": "108b085ea9f3f59f6f20a99471189bef142dd00e37b8b7fdf5992316a74ce11c",
-    "replay.py": "0ea131dd3219574fce6f2d8bf3f8a951998a88a14f0af952eaed38518b9ec02b",
+    "preregister_runtime.py": "076c945049dd51e3b464ea1106a93d5a0b53bf87fc8ba989555fadbbe98c3f4d",
+    "replay.py": "4365ef6227e8230d75951feebf325a216689e0d2174e31bf8313ac6b575294e3",
     "ring.noe": "89ff30bda3e92a881e1b2f5ceec49996f88188bb02d14f9ec744c3a708f4c844",
     "ring.rs": "feafe8b42823eb94f65efae6b7a1892dfa4da999729df7fb0355b2601355e758",
+    "runtime.py": "1cc850313d9818cedc12e7c27425a437230890b5c7fa45d5b78189e98c2aafc4",
     "runtime_oracles.py": "b40bc1f3c54770d6a3801bfa90dd44cd7c4406f2256be5c98b067abaf6d887ff",
     "validation.py": "df83110896f8be2e9fa6b6b41d97c6a078fb2ee10bc08f695334d285105b1578"
   }
