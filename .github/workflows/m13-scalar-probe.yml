@@ -14,6 +14,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Direct original-coordinate RED
         run: cargo test --locked --test n3_frontend m13_scalar_match_arm_origins -- --exact --nocapture
+      - name: Recursive scalar composition RED
+        if: always()
+        run: cargo test --locked --test n3_frontend m13_scalar_match_recursive_origins -- --exact --nocapture
       - name: Real CLI and MCP original-coordinate RED
         if: always()
         run: cargo test --locked --test mcp_server m13_scalar_match_arm_entrypoints -- --exact --nocapture

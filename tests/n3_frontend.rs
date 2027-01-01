@@ -920,3 +920,31 @@ fn m13_scalar_match_arm_origins() {
         "incorrect original arm locations: {wrong:?}"
     );
 }
+
+#[test]
+fn m13_scalar_match_recursive_origins() {
+    let mut wrong = Vec::new();
+    for (label, src, line, functions) in [
+        ("nested", include_str!("fixtures/m13_scalar_match/nested.noe"), 11, 3),
+        ("cleanup", include_str!("fixtures/m13_scalar_match/cleanup.noe"), 7, 2),
+        ("wrapped", include_str!("fixtures/m13_scalar_match/wrapped.noe"), 10, 3),
+    ] {
+        let bad = lower_n3_to_n2_with_map(src).unwrap();
+        println!("NESTED_BAD_N2_BEGIN {label}\n{}NESTED_BAD_N2_END {label}", bad.n2_source);
+        let public = noesis::sys::frontend::n3_std_raii::desugar_n3_std_raii(src).unwrap();
+        println!("NESTED_PUBLIC_BEGIN {label}\n{public}NESTED_PUBLIC_END {label}");
+        assert_eq!(src.lines().nth(line - 1).unwrap().trim(), "a[i],");
+        let err = verify_sys_module(&parse_sys_noe(&bad.n2_source).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("UNPROVEN BOUNDS"));
+        let load = bad.n2_source.lines().position(|s| s.contains(":u64 = ld ")).unwrap();
+        let actual = bad.line_map[load];
+        if actual != line {
+            wrong.push((label, actual, line));
+        }
+        let good = lower_n3_to_n2_with_map(&src.replace("a[i]", "0")).unwrap();
+        println!("NESTED_GOOD_N2_BEGIN {label}\n{}NESTED_GOOD_N2_END {label}", good.n2_source);
+        let cert = verify_sys_module(&parse_sys_noe(&good.n2_source).unwrap()).unwrap();
+        assert_eq!((cert.functions.len(), cert.total_eliminated_bounds_checks()), (functions, 1));
+    }
+    assert!(wrong.is_empty(), "wrong recursive scalar-arm coordinates: {wrong:?}");
+}
