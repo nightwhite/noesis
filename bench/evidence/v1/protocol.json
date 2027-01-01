@@ -1,10 +1,21 @@
 {
   "schema": "noesis.bench-evidence/1",
-  "languages": ["rust", "noesis"],
+  "languages": [
+    "rust",
+    "noesis"
+  ],
   "pairing_seed": 106,
   "plans": {
-    "smoke": {"warmup": 1, "measured": 2, "headline_eligible": false},
-    "full": {"warmup": 3, "measured": 30, "headline_eligible": true}
+    "smoke": {
+      "warmup": 1,
+      "measured": 2,
+      "headline_eligible": false
+    },
+    "full": {
+      "warmup": 3,
+      "measured": 30,
+      "headline_eligible": true
+    }
   },
   "clock": "monotonic integer nanoseconds; wall time between declared endpoints",
   "order": "balanced first member with one extra rust-first for odd counts, shuffled per phase: Python Random(seed).shuffle; measure seed=106, warmup seed=107",
@@ -12,5 +23,61 @@
   "ratio": "Rust elapsed_ns / Noesis elapsed_ns within the same measured pair",
   "aggregate": "equal-weight geometric mean of paired-ratio p50s within a complete track, host, class and mode; never across runs",
   "failure": "a failed warmup or measured member invalidates its case and class/mode; unknown observations or provenance invalidate the run; preserve all failures, never replace a member",
-  "hashes": "sha256 raw file bytes for manifests, protocols, binaries and oracles; header context is sha256 of UTF8 sorted compact JSON (ensure_ascii=true)"
+  "hashes": "sha256 raw file bytes for manifests, protocols, binaries and oracles; header context is sha256 of UTF8 sorted compact JSON (ensure_ascii=true)",
+  "manifest_contract": {
+    "track": "runtime or compile",
+    "profile": {
+      "host": "nonempty system, machine, kernel, os, cpu; unique nonempty flags string array; nonnegative integer CPU affinity array; boot_fingerprint SHA-256",
+      "tools": "noesis, rustc, clang, linker: binary sha256 and version or Git revision. noesis.revision equals profile.source_revision",
+      "source_revision": "40 lowercase hex Git commit",
+      "effective_flags": "nonempty rust and noesis argv arrays, additional facts permitted",
+      "budgets": {
+        "seconds": "positive integer",
+        "address_space_bytes": "positive integer"
+      },
+      "input_seed": "nonnegative integer",
+      "pairing_seed": 106
+    },
+    "cases": "nonempty array; unique nonempty id and nonempty class; unique nonempty modes string array; commands[mode][language] exact argv (literal {path} slots for dynamic absolute paths); backends[mode][language] nonempty string; oracles[mode] expected sha256; work_units {unit:string,count:nonnegative integer}"
+  },
+  "header_contract": {
+    "type": "header",
+    "schema": "noesis.bench-evidence/1",
+    "track": "equals manifest.track",
+    "manifest_sha256": "actual SHA-256 of manifest raw bytes",
+    "protocol_sha256": "actual SHA-256 of protocol raw bytes",
+    "profile": "exactly manifest.profile (typed JSON equality)",
+    "run": "nonempty run identifier",
+    "kind": "smoke or full",
+    "timestamp": "ISO 8601 with UTC offset",
+    "runner_revision": "40 lowercase hex Git commit",
+    "manifest_revision": "40 lowercase hex Git commit",
+    "preflight": {
+      "ok": "true for eligible run",
+      "reason": "null for success, descriptive reason for failure"
+    }
+  },
+  "observation_contract": {
+    "type": "observation",
+    "run": "header.run",
+    "context_sha256": "digest of complete header",
+    "case": "registered ID",
+    "class": "registered class",
+    "mode": "registered mode",
+    "phase": "warmup or measured",
+    "pair": "zero-based int",
+    "language": "rust or noesis",
+    "order": "0 or 1 int",
+    "command": "registered argv (dynamic absolute path slots only)",
+    "backend": "registered backend",
+    "tool_sha256": "profile.tools.rustc.sha256 for Rust, profile.tools.noesis.sha256 for Noesis",
+    "work_units": "exactly registered work_units",
+    "elapsed_ns": "positive integer for successful member, null if unavailable",
+    "status": "ok for success, descriptive non-ok status otherwise",
+    "reason": "null for success, descriptive reason otherwise",
+    "metrics": "peak_rss and io entries, each integer value + named unit + scope, or null value + reason",
+    "oracle": "status ok and expected_sha256 and actual_sha256 both equal registered digest for success; null or failure data cannot pass",
+    "details": "object containing track-specific evidence"
+  },
+  "validation": "Reject invalid or duplicate JSON keys/records, nonfinite numbers, mismatched typed fields, duplicate case IDs, empty/duplicate modes, out-of-schedule observations and malformed profiles. Preserve parseable case/row failure details in partial output; no successful ratio for an invalid case or its class/mode."
 }

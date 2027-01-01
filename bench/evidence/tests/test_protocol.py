@@ -4,24 +4,22 @@ from collections import Counter
 
 from bench.evidence import replay
 from bench.evidence.pairing import schedule
+from bench.evidence.tests.test_replay_cli import fixture, BACKENDS
 
 
 class ProtocolTest(unittest.TestCase):
     def setUp(self):
-        self.profile={"host":{"cpu":"test"},"tools":{"cc":"test"},"effective_flags":{"cc":["-O"]},
-                      "budgets":{"seconds":1},"source_revision":"c"*40,"input_seed":7,"pairing_seed":106}
-        self.m={"track":"runtime","profile":self.profile,"cases":[
-            {"id":i,"class":"kernel","modes":["exec"],"commands":{"exec":{"rust":["test"],"noesis":["test"]}},
-             "oracles":{"exec":"e"*64},"work_units":{"unit":"bytes","count":8}} for i in ("a","b")]}
+        self.m=fixture()
+        self.profile=self.m["profile"]
         self.h={"type":"header","run":"u","schema":replay.SCHEMA,"track":"runtime","kind":"full",
                 "manifest_sha256":"1"*64,"protocol_sha256":replay.PROTOCOL_DIGEST,"profile":self.profile,
-                "timestamp":"2027-01-01T00:00:00Z","runner_revision":"2"*40,"preflight":{"ok":True,"reason":None}}
+                "timestamp":"2027-01-01T00:00:00Z","runner_revision":"2"*40,"manifest_revision":"3"*40,"preflight":{"ok":True,"reason":None}}
         self.rows=[]
         for c,m,ph,p,o,l in replay.keys(self.m,self.h):
             row={"type":"observation","run":"u","case":c["id"],"class":c["class"],"mode":m,"phase":ph,
                  "pair":p,"order":o,"language":l,"context_sha256":replay.digest(self.h),
                  "elapsed_ns":((100,90,400) if l=="rust" else (50,90,100))[p%3],
-                 "status":"ok","reason":None,"backend":"test","command":["test"],"work_units":c["work_units"],
+                 "status":"ok","reason":None,"backend":BACKENDS[l],"command":c["commands"][m][l],"tool_sha256":self.profile["tools"]["rustc" if l=="rust" else "noesis"]["sha256"],"work_units":c["work_units"],
                  "metrics":{"peak_rss":{"value":None,"reason":"test","unit":"KiB","scope":"worker"},
                             "io":{"value":None,"reason":"test","unit":"bytes","scope":"worker"}},
                  "details":{},"oracle":{"status":"ok","expected_sha256":"e"*64,"actual_sha256":"e"*64}}
