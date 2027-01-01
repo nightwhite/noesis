@@ -2091,7 +2091,6 @@ fn m13_raii_origin_entrypoints() {
             let exit = Some(i32::from(!valid));
             assert_eq!((h.status.code(), j.status.code()), (exit, exit));
             let r = report(&j);
-            println!("baseline valid={valid}: {}", String::from_utf8_lossy(&j.stdout));
             for inline in [false, true] {
                 let mut args = vec![("path", path.clone())];
                 if inline {
@@ -2190,4 +2189,63 @@ fn m13_raii_baseline_boundaries() {
         fs::remove_dir_all(dir).unwrap();
     }
     client.shutdown();
+}
+
+#[test]
+fn m13_raii_async_control() {
+    let async_src = include_str!("fixtures/m13_raii_origins/async.noe");
+    let pure_async = format!("{async_src}\n// source-coordinate probe\npub fn probe(a: ro<u64>, i: usize) -> u64 {{\n    ret a[i]\n}}\n");
+    check_m13_async_probe(&pure_async, true, 25, 6, 86);
+}
+
+#[test]
+fn m13_raii_mixed_async_control() {
+    let solo = include_str!("fixtures/m13_raii_origins/solo.noe");
+    let sync = solo.strip_prefix("!N3\n").unwrap();
+    let async_src = include_str!("fixtures/m13_raii_origins/async.noe");
+    let mixed = format!("{async_src}\n{sync}");
+    let lowered = noesis::sys::frontend::n3::lower_n3_to_n2_with_map(&mixed).unwrap();
+    assert_eq!(lowered.n2_source, include_str!("fixtures/m13_raii_origins/mixed.n2"));
+    check_m13_async_probe(&mixed, false, 29, 7, 87);
+}
+
+fn check_m13_async_probe(src: &str, linked: bool, line: usize, functions: usize, checks: usize) {
+    let dir = unique_tmp_dir("m13_async_control");
+    let entry = dir.join("main.noe");
+    let probe = if linked {
+        fs::write(&entry, "!N3\nuse helper probe\npub fn entry() -> u64 {\n ret 0\n}\n").unwrap();
+        dir.join("helper.noe")
+    } else {
+        entry.clone()
+    };
+    assert_eq!(src.lines().nth(line - 1).unwrap().trim(), "ret a[i]");
+    let mut client = McpClient::spawn();
+    client.initialize_newline();
+    for valid in [true, false] {
+        let source = if valid { src.replace("ret a[i]", "ret 0") } else { src.to_owned() };
+        fs::write(&probe, &source).unwrap();
+        let h = cli_check(&entry, false);
+        let j = cli_check(&entry, true);
+        let exit = Some(i32::from(!valid));
+        assert_eq!((h.status.code(), j.status.code()), (exit, exit));
+        let r = report(&j);
+        let args = JsonValue::object([("path", JsonValue::from(entry.to_str().unwrap()))]);
+        assert_eq!(tool_json(&client.call_tool(10 + i64::from(valid), "noesis_check", args)), r);
+        assert_eq!(r.get("ok").unwrap().as_bool(), Some(valid));
+        let ds = r.get("diagnostics").unwrap().as_array().unwrap();
+        if valid {
+            assert!(ds.is_empty());
+            assert_eq!(r.get("functions_verified").unwrap().as_usize(), Some(functions));
+            assert_eq!(r.get("eliminated_bounds_checks").unwrap().as_usize(), Some(checks));
+        } else {
+            assert_eq!(r.get("path").unwrap().as_str(), probe.to_str());
+            assert_eq!(ds.len(), 1);
+            assert_eq!(ds[0].get("code").unwrap().as_str(), Some("E3001"));
+            assert_eq!(ds[0].get("line").unwrap().as_usize(), Some(line));
+            assert!(ds[0].get("message").unwrap().as_str().unwrap().contains("UNPROVEN BOUNDS"));
+            assert!(String::from_utf8_lossy(&h.stderr).contains(&format!("{}:{line}:", probe.display())));
+        }
+    }
+    client.shutdown();
+    fs::remove_dir_all(dir).unwrap();
 }

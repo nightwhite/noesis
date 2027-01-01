@@ -4536,3 +4536,39 @@ fn format_match_pat(pat: &MatchPat) -> String {
         }
     }
 }
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn raii_reassignment_and_loop_exits_own_their_inserted_drops() {
+        let src = r#"!N3
+fn exercise(flag: bool) {
+    var label = "a"
+    while flag {
+        let held = "b"
+        if flag {
+            continue
+        }
+        label = "b"
+        break
+    }
+}
+"#;
+        let out = desugar_n3_std_raii_with_map(src).unwrap();
+        assert_eq!(out.text.lines().count(), out.input_lines.len());
+        let origins = |needle: &str| {
+            out.text.lines().zip(&out.input_lines)
+                .filter_map(|(s, line)| (s.trim() == needle).then_some(*line))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(origins("noesis_str_drop(held)"), [Some(7), Some(10)]);
+        assert_eq!(origins("noesis_str_drop(label)"), [Some(9), Some(12)]);
+        assert_eq!(origins("continue"), [Some(7)]);
+        assert_eq!(origins("break"), [Some(10)]);
+        for (text, origin) in out.text.lines().zip(&out.input_lines) {
+            assert_eq!(text.is_empty(), origin.is_none());
+        }
+    }
+}
