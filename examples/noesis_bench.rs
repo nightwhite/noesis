@@ -5,7 +5,6 @@
 //! RUSTFLAGS="-C target-cpu=native" cargo run --release --example noesis_bench -- --write-leaderboard
 //! cargo run --release --example noesis_bench -- --quick
 //! cargo run --release --example noesis_bench -- --task ray_sphere --quick
-//! cargo run --release --example noesis_bench -- --live --write-leaderboard
 //! ```
 
 #[path = "../bench/noesis_bench/mod.rs"]
@@ -28,7 +27,7 @@ fn print_usage() {
            --write-leaderboard   Write bench/leaderboard/LEADERBOARD.md and results.json\n  \
            --out-dir <DIR>       Override output directory for --write-leaderboard\n  \
            --quick               Run smaller workloads for fast local / CI checks\n  \
-           --live                Enable live 5-LLM API trials for configured env vars\n  \
+           --live                Retired: use paired behavioral evaluation in bench/ai_eval\n  \
            --task <SLUG>         Run only one task (json_parser, swisstable, quicksort,\n                        \
                                  lz4_compress, hnsw_rerank, btree_lookup, ringbuffer,\n                        \
                                  ray_sphere, csv_scanner, dex_reflex)\n  \
