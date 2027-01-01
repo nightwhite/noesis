@@ -2063,3 +2063,131 @@ fn rewrite_enum_make_target(
     };
     Ok(format!("{can}::{new_rest}"))
 }
+
+#[cfg(test)]
+mod linked_raii_tests {
+    use super::*;
+    use crate::sys::{parse_sys_noe, verify_sys_module};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const LABEL: &str = "pub fn label_len() -> i64 {\n let label = \"x\"\n ret label.len()\n}\n";
+
+    struct Project(PathBuf);
+    impl Project {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!("noesis_linked_raii_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+        fn put(&self, file: &str, src: &str) {
+            fs::write(self.0.join(file), src).unwrap();
+        }
+        fn resolve(&self, root: &str) -> Result<MappedModule, LocatedFrontendError> {
+            self.put("main.noe", root);
+            resolve_n3_files_with_origins(&self.0.join("main.noe"), root)
+        }
+    }
+    impl Drop for Project {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn m13_linked_raii_extern_diamond() {
+        let p = Project::new();
+        p.put("shared.noe", "!N3\npub fn id() -> i64 { ret 7 }\n");
+        for file in ["left.noe", "right.noe"] {
+            p.put(file, &format!("!N3\nuse shared id\n{LABEL}"));
+        }
+        let root = format!("!N3\nuse left label_len as left_len\nuse right label_len as right_len\n{LABEL}\nfn main() -> i64 {{ ret label_len() }}\n");
+        let resolve = || p.resolve(&root).unwrap_or_else(|e| panic!("{}", e.error));
+        let linked = resolve();
+        let again = resolve();
+        assert_eq!(linked.text, again.text);
+        assert_eq!(linked.origins, again.origins);
+        assert_eq!(linked.text.lines().count(), linked.origins.len());
+        let declarations: Vec<_> = linked.text.lines().zip(&linked.origins).filter(|(s, _)| s.starts_with("extern ")).collect();
+        let expected = [
+            ("extern fn noesis_str_drop i64 -> void", 5),
+            ("extern fn noesis_str_len i64 -> i64", 5),
+            ("extern fn noesis_str_new ro<u8> -> i64", 4),
+        ];
+        assert_eq!(declarations.len(), expected.len());
+        for ((s, origin), (want, line)) in declarations.into_iter().zip(expected) {
+            assert_eq!(s, want);
+            assert_eq!(origin, &Some((p.0.join("left.noe"), line)));
+        }
+        for ns in ["left__", "right__", ""] {
+            let name = format!("{ns}__noesis_lit_0");
+            assert!(linked.text.contains(&format!("fn {name} -> i64")));
+            assert!(linked.text.contains(&format!("= call {name}\n")));
+        }
+        assert!(linked.text.contains("call noesis_str_drop %0"));
+        assert!(linked.text.contains("= call noesis_str_len %0"));
+        let module = parse_sys_noe(&linked.text).unwrap();
+        assert_eq!(module.extern_fns.len(), 3);
+        assert_eq!(verify_sys_module(&module).unwrap().functions.len(), 8);
+    }
+
+    #[test]
+    fn m13_linked_raii_extern_scope_and_collisions() {
+        let p = Project::new();
+        p.put("helper.noe", &format!("!N3\n{LABEL}"));
+        for (extra, expected) in [
+            ("fn entry() -> i64 { ret noesis_str_len(0) }", "unknown function"),
+            ("fn noesis_str_len() -> i64 { ret 0 }", "collision"),
+            ("use helper noesis_str_len", "does not exist"),
+        ] {
+            let root = format!("!N3\nuse helper label_len\n{extra}\n");
+            let e = p.resolve(&root).err().expect("must reject").error;
+            assert!(e.message.contains(expected), "{e}");
+        }
+        // Extended N2 supports public re-exports; look up the name through that actual path.
+        p.put("bridge.noe", "!N2\npub use helper noesis_str_len as visible\npub fn wrapper -> i64\n ret 0\nend\n");
+        let e = p.resolve("!N3\nuse bridge wrapper\nfn entry() -> i64 { ret 0 }\n").err().expect("must reject re-export").error;
+        assert!(e.message.contains("does not exist"), "{e}");
+        p.put("helper.noe", "!N3\npub fn other() -> i64 { ret 0 }\n");
+        let root = format!("!N3\nuse helper other as noesis_str_len\n{LABEL}");
+        let e = p.resolve(&root).err().expect("alias collision").error;
+        assert!(e.message.contains("collides"), "{e}");
+        let root = format!("!N3\nuse helper other\n{LABEL}\nfn noesis_str_len(x: i64) -> i64 {{ ret x }}\n");
+        let e = p.resolve(&root).err().expect("local collision").error;
+        assert!(e.message.contains("duplicate"), "{e}");
+    }
+
+    #[test]
+    fn m13_linked_raii_extern_user_and_raw_declarations_stay_private() {
+        let p = Project::new();
+        let root = "!N3\nuse helper answer\nfn main() -> i64 { ret 1 }\n";
+        for decl in [
+            "extern fn noesis_str_len(x: i64) -> i64",
+            "pub extern fn noesis_str_len(x: i64) -> i64",
+            "extern fn other(x: i64) -> i64",
+            "extern fn broken(",
+        ] {
+            // A user declaration of even the exact runtime signature remains user-authored
+            // when RAII lowering suppresses the otherwise required generated declaration.
+            p.put("helper.noe", &format!("!N3\n{decl}\n{LABEL}pub fn answer() -> i64 {{ ret 1 }}\n"));
+            assert!(p.resolve(root).is_err(), "accepted {decl}");
+        }
+        p.put("helper.noe", "!N2\nextern fn noesis_str_len i64 -> i64\npub fn answer -> i64\n ret 1\nend\n");
+        assert!(p.resolve(root).is_err());
+        // Ordinary user FFI is still allowed on the existing standalone path.
+        let standalone = "!N3\nextern fn foreign(x: i64) -> i64\nfn main() -> i64 { ret foreign(1) }\n";
+        let single = p.resolve(standalone).unwrap_or_else(|e| panic!("{}", e.error));
+        verify_sys_module(&parse_sys_noe(&single.text).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn m13_linked_raii_extern_bad_call_reaches_prover() {
+        let p = Project::new();
+        p.put("helper.noe", &format!("!N3\n{LABEL}pub fn bad() -> i64 {{ ret noesis_str_len() }}\n"));
+        let root = "!N3\nuse helper bad\nfn main() -> i64 { ret 0 }\n";
+        let linked = p.resolve(root).unwrap_or_else(|e| panic!("{}", e.error));
+        let module = parse_sys_noe(&linked.text).unwrap();
+        let e = verify_sys_module(&module).unwrap_err().to_string();
+        assert!(e.contains("noesis_str_len"), "{e}");
+    }
+}
