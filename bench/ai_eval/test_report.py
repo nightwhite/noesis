@@ -139,3 +139,41 @@ class ReportTests(TestCase):
             report.custody(s, events[:1], approval, record)
         with self.assertRaises(ValueError):
             report.custody(s, events, dict(approval, max_tokens=10000), record)
+
+    def test_correct_timing_requires_protocol_eligible_pass(self):
+        report = self.api()
+        for mutation in ('output_exceeded','output_indeterminate','unknown_bill','control_mismatch','order'):
+            with self.subTest(mutation=mutation):
+                s, events = fixture()
+                e = next(e for e in events if e['verdict']['status']=='pass')
+                if mutation == 'output_exceeded':
+                    e['usage']['raw'] = {'total_tokens':1200,'prompt_tokens':100}
+                elif mutation == 'output_indeterminate':
+                    e['usage']['raw'] = {'total_tokens':1200}
+                elif mutation == 'unknown_bill':
+                    e['usage'] = None
+                elif mutation == 'control_mismatch':
+                    e['controls']['temperature'] = 1
+                else:
+                    # Shift both turns to overlap the preceding scheduled arm, preserving
+                    # their observed interval, and proving the post-replay invalidator.
+                    arm = [x for x in events if x['context_id'] == e['context_id']]
+                    earlier = max(x['started_ms'] for x in events
+                                  if x['context_id'] != e['context_id'] and x['started_ms'] < arm[0]['started_ms'])
+                    shift = arm[0]['started_ms'] - earlier
+                    for x in arm:
+                        for k in ('started_ms','received_ms','finished_ms'):
+                            x[k] -= shift
+                r = report.make_report(s, events)
+                a = r['arms']['noesis']
+                self.assertEqual(a['time_to_correct_ms'], [])
+                self.assertEqual(a['observed_time_to_correct_ms'], [230])
+                self.assertEqual(sorted(a['censored_ms']), [100,230])
+                self.assertIsNone(r['paired']['ratio'])
+                if mutation == 'output_exceeded':
+                    self.assertIn('output_cap_exceeded', r['ineligible_reasons'])
+                    self.assertEqual(a['total_tokens'],1880)
+                elif mutation == 'output_indeterminate':
+                    self.assertIn('output_cap_indeterminate', r['ineligible_reasons'])
+                    self.assertIsNone(a['passes_per_million_tokens'])
+                    self.assertEqual((a['total_tokens'],a['budget_indeterminate']), (1880,1))

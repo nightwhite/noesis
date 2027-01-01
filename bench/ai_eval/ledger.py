@@ -39,37 +39,60 @@ def repair_feedback(verdict):
     return {k: verdict[k] for k in ("status", "diagnostics_state")}
 
 
-def tokens(usage, provider):
-    """OpenAI Chat Completions: prompt+completion are disjoint; details are subsets.
-    Preserve raw projection in ledger. Unknown layouts, estimates and inconsistent totals
-    are explicitly unknown, never zero. No usage rule for another provider is inferred.
+def usage_bounds(usage, provider):
+    """Return (actual total, completion lower bound, completion upper bound).
+
+    OpenAI Chat Completions has disjoint prompt/completion totals; detail fields
+    are subsets, not extra charges. A subset provides a lower bound, but we do
+    not assume overlapping detail fields are additive. Missing bounds are not
+    zero. Reject contradictions even when a component is only implied by the
+    other component and the provider total.
     """
+    unknown = (None, 0, None)
     if not isinstance(usage, dict) or set(usage) != {"kind", "adapter", "raw"}:
-        return None
+        return unknown
     raw = usage["raw"]
     if (usage["kind"] != "actual" or usage["adapter"] != "openai-chat-usage-v1" or
         provider not in ("openai", "synthetic-provider") or not isinstance(raw, dict)):
-        return None
+        return unknown
     counts = {"total_tokens", "prompt_tokens", "completion_tokens"}
     details = {"prompt_tokens_details": {"cached_tokens", "audio_tokens"},
                "completion_tokens_details": {"reasoning_tokens", "audio_tokens",
                    "accepted_prediction_tokens", "rejected_prediction_tokens"}}
     if set(raw) - counts - details.keys() or any(not natural(raw[k]) for k in raw.keys() & counts):
-        return None
+        return unknown
     for k in raw.keys() & details.keys():
         d = raw[k]
         if (not isinstance(d, dict) or set(d) - details[k] or any(not natural(n) for n in d.values())):
-            return None
-        ceiling = raw.get(k.removesuffix("_details"), raw.get("total_tokens"))
-        if ceiling is not None and any(n > ceiling for n in d.values()):
-            return None
-    total = raw.get("total_tokens")
-    components = [raw[k] for k in ("prompt_tokens", "completion_tokens") if k in raw]
-    if total is None:
-        return sum(components) if len(components) == 2 else None
-    if sum(components) > total or (len(components) == 2 and sum(components) != total):
-        return None
-    return total
+            return unknown
+    total, prompt, completion = (raw.get(k) for k in ("total_tokens", "prompt_tokens", "completion_tokens"))
+    prompt_min = max(raw.get("prompt_tokens_details", {}).values(), default=0)
+    completion_min = max(raw.get("completion_tokens_details", {}).values(), default=0)
+    if prompt is not None:
+        if prompt < prompt_min:
+            return unknown
+        prompt_min = prompt
+    if completion is not None:
+        if completion < completion_min:
+            return unknown
+        completion_min = completion
+    if total is None and prompt is not None and completion is not None:
+        total = prompt + completion
+    completion_max = completion
+    if total is not None:
+        # With total = prompt + completion, each known prompt bound narrows
+        # the admissible completion range, including when one count is absent.
+        ceiling = total - prompt_min
+        completion_max = ceiling if completion is None else min(completion, ceiling)
+        if prompt is not None:
+            completion_min = max(completion_min, total - prompt)
+        if completion_min > completion_max:
+            return unknown
+    return total, completion_min, completion_max
+
+
+def tokens(usage, provider):
+    return usage_bounds(usage, provider)[0]
 
 
 def cost_micros(cost, currency):
@@ -123,7 +146,7 @@ def replay_row(s, row, requests):
     expected_controls = controls(s, row)
     prompt = initial_prompt(s, row)
     issues, details = set(), []
-    known = unknown = cost = unknown_cost = 0
+    known = unknown = cost = unknown_cost = cap_unknown = 0
     first_pass = first_turn_pass = initial = previous = None
     status = "unstarted"
     for e in requests:
@@ -155,9 +178,15 @@ def replay_row(s, row, requests):
         if attempt > c["max_attempts_per_turn"]:
             issues.add("attempt_cap")
         observed = e["controls"] if isinstance(e["controls"], dict) else {}
-        u = tokens(e["usage"], observed.get("provider"))
-        if u is not None and e["usage"]["raw"].get("completion_tokens", 0) > c["output_cap"]:
+        u, output_min, output_max = usage_bounds(e["usage"], observed.get("provider"))
+        if output_min > c["output_cap"]:
+            output_cap_state = "exceeded"
             issues.add("output_cap_exceeded")
+        elif output_max is not None and output_max <= c["output_cap"]:
+            output_cap_state = "within_cap"
+        else:
+            output_cap_state = "indeterminate"
+            cap_unknown += 1
         price = cost_micros(e["cost"], c["pricing_currency"])
         known += u or 0
         unknown += u is None
@@ -172,19 +201,23 @@ def replay_row(s, row, requests):
         # Keep local raw redacted receipt, not source or hidden case data in report.
         details.append({**{k: e[k] for k in ("request_id", "response_id", "turn", "attempt", "outcome",
             "started_ms", "received_ms", "finished_ms", "controls", "prompt_sha256", "feedback_sha256",
-            "verdict", "verdict_sha256", "usage", "cost")}, "tokens": u, "cost_micros": price})
+            "verdict", "verdict_sha256", "usage", "cost")}, "tokens": u, "cost_micros": price,
+            "output_cap_state": output_cap_state})
         previous = e
-    start = requests[0]["started_ms"] if requests else None
-    end = requests[-1]["finished_ms"] if requests else None
+    start = min(e["started_ms"] for e in requests) if requests else None
+    end = max(e["finished_ms"] for e in requests) if requests else None
     elapsed = end - start if requests else None
     if known > c["trial_token_cap"] or (requests and elapsed > c["trial_time_ms"]):
         issues.add("trial_cap_exceeded")
-    success = first_pass is not None and not issues and not unknown
+    success = first_pass is not None and not issues and not unknown and not cap_unknown
+    observed_time = (first_pass - start) if first_pass is not None else None
     return dict(row, status=status, issues=sorted(issues), requests=details, started_ms=start, finished_ms=end,
-                elapsed_ms=elapsed, time_to_correct_ms=(first_pass - start if first_pass is not None else None),
-                censored_ms=elapsed if first_pass is None else None, success=success, pass_at_1=bool(success and first_turn_pass),
+                elapsed_ms=elapsed, observed_time_to_correct_ms=observed_time,
+                time_to_correct_ms=observed_time if success else None,
+                censored_ms=None if success else elapsed, success=success, pass_at_1=bool(success and first_turn_pass),
                 after_repair=bool(success and not first_turn_pass), observed_pass=first_pass is not None,
-                budget_indeterminate=bool(unknown and not issues), known_tokens=known, unknown_receipts=unknown,
+                budget_indeterminate=bool((unknown or cap_unknown) and not issues),
+                output_cap_indeterminate_receipts=cap_unknown, known_tokens=known, unknown_receipts=unknown,
                 total_tokens=known if requests and not unknown else None, known_cost_micros=cost,
                 unknown_cost_receipts=unknown_cost, total_cost_micros=cost if requests and not unknown_cost else None)
 
@@ -215,7 +248,9 @@ def replay(schedule, events):
         if requests:
             if last_finish is not None and result["started_ms"] < last_finish:
                 result["issues"].append("preregistered_order")
-                result.update(success=False, pass_at_1=False, after_repair=False)
+                result.update(success=False, pass_at_1=False, after_repair=False,
+                              budget_indeterminate=False, time_to_correct_ms=None,
+                              censored_ms=result["elapsed_ms"])
             last_finish = max(last_finish or 0, result["finished_ms"])
         rows.append(result)
     return rows

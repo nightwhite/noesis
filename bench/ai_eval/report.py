@@ -20,6 +20,8 @@ def issues(rows):
         reasons.add("missing_scheduled_arm")
     if any(r["unknown_receipts"] for r in rows):
         reasons.add("unknown_usage")
+    if any(r["output_cap_indeterminate_receipts"] for r in rows):
+        reasons.add("output_cap_indeterminate")
     if any(r["status"] in INFRA for r in rows):
         reasons.add("infrastructure_or_api_failure")
     return sorted(reasons)
@@ -46,12 +48,16 @@ def summarize(rows):
         statuses=dict(Counter(r["status"] for r in rows)), pass_at_1=initial, pass_at_budget=passed,
         after_repair=sum(r["after_repair"] for r in rows), pass_at_budget_rate=passed/n if n else None,
         pass_at_1_rate=initial/n if n else None, rate_denominator="all scheduled arms; confirmed in-budget successes",
-        budget_indeterminate=sum(r["budget_indeterminate"] for r in rows), known_tokens=known,
+        budget_indeterminate=sum(r["budget_indeterminate"] for r in rows),
+        output_cap_indeterminate_receipts=sum(r["output_cap_indeterminate_receipts"] for r in rows),
+        known_tokens=known,
         total_tokens=total, unknown_receipts=unknown, known_receipts=requests-unknown,
         known_cost_micros=known_cost, unknown_cost_receipts=unknown_cost, known_cost_receipts=requests-unknown_cost,
         total_cost_micros=total_cost, ineligible_reasons=reasons,
         passes_per_million_tokens=1e6*passed/total if total and not reasons else None,
         time_to_correct_ms=[r["time_to_correct_ms"] for r in rows if r["time_to_correct_ms"] is not None],
+        observed_time_to_correct_ms=[r["observed_time_to_correct_ms"] for r in rows
+                                     if r["observed_time_to_correct_ms"] is not None],
         censored_ms=[r["censored_ms"] for r in rows if r["censored_ms"] is not None])
 
 

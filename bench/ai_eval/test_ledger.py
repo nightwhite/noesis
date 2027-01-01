@@ -124,3 +124,82 @@ class LedgerTests(TestCase):
         r = next(r for r in rows if r['context_id']==e['context_id'])
         self.assertIn('turn_cap_exceeded', r['issues'])
         self.assertEqual((r['success'], r['total_tokens'], len(r['requests'])), (False, 1260, 3))
+
+    def test_partial_components_can_prove_output_cap_violation(self):
+        ledger = self.api()
+        for raw in (
+            {'total_tokens':1200, 'prompt_tokens':100},
+            {'total_tokens':1200, 'completion_tokens_details':{'reasoning_tokens':1100}},
+        ):
+            with self.subTest(raw=raw):
+                s, events = fixture()
+                e = next(e for e in events if e['verdict']['status']=='pass')
+                e['usage']['raw'] = raw
+                r = next(r for r in ledger.replay(s, events) if r['context_id']==e['context_id'])
+                self.assertEqual(r['total_tokens'], 1700)
+                self.assertIn('output_cap_exceeded', r['issues'])
+                self.assertFalse(r['success'])
+
+    def test_partial_components_can_be_safe_or_indeterminate(self):
+        ledger = self.api()
+        for raw, eligible, total in (
+            ({'total_tokens':1100,'prompt_tokens':100}, True, 1600),
+            ({'total_tokens':1000}, True, 1500),
+            ({'total_tokens':1200,'prompt_tokens_details':{'cached_tokens':200}}, True, 1700),
+            ({'total_tokens':1200}, False, 1700),
+            ({'total_tokens':1200,'completion_tokens_details':{'reasoning_tokens':900}}, False, 1700),
+        ):
+            with self.subTest(raw=raw):
+                s, events = fixture()
+                e = next(e for e in events if e['verdict']['status']=='pass')
+                e['usage']['raw'] = raw
+                r = next(r for r in ledger.replay(s, events) if r['context_id']==e['context_id'])
+                self.assertEqual((r['success'], r['total_tokens'], r['budget_indeterminate']),
+                                 (eligible, total, not eligible))
+                self.assertEqual(r['output_cap_indeterminate_receipts'], int(not eligible))
+
+    def test_details_contradicting_inferred_components_are_unknown(self):
+        ledger = self.api()
+        for raw in (
+            {'total_tokens':100,'prompt_tokens':100,'completion_tokens_details':{'reasoning_tokens':50}},
+            {'total_tokens':100,'completion_tokens':100,'prompt_tokens_details':{'cached_tokens':10}},
+            {'total_tokens':100,'prompt_tokens_details':{'cached_tokens':60},
+             'completion_tokens_details':{'reasoning_tokens':50}},
+        ):
+            with self.subTest(raw=raw):
+                s, events = fixture()
+                e = next(e for e in events if e['verdict']['status']=='pass')
+                e['usage']['raw'] = raw
+                r = next(r for r in ledger.replay(s, events) if r['context_id']==e['context_id'])
+                self.assertEqual((r['known_tokens'],r['unknown_receipts'],r['total_tokens']), (500,1,None))
+                self.assertFalse(r['success'])
+
+    def test_completion_cap_can_be_proven_even_when_total_bill_is_missing(self):
+        ledger = self.api()
+        s, events = fixture()
+        e = next(e for e in events if e['verdict']['status']=='pass')
+        e['usage']['raw'] = {'completion_tokens_details':{'reasoning_tokens':1100}}
+        r = next(r for r in ledger.replay(s, events) if r['context_id']==e['context_id'])
+        self.assertIn('output_cap_exceeded', r['issues'])
+        self.assertEqual((r['success'],r['known_tokens'],r['unknown_receipts'],r['total_tokens']),
+                         (False,500,1,None))
+
+    def test_small_integer_receipt_bounds_against_exhaustive_decompositions(self):
+        from itertools import product
+        ledger = self.api()
+        for total, prompt, completion, prompt_detail, completion_detail in product(
+                range(4), [None,0,1,2,3], [None,0,1,2,3], range(4), range(4)):
+            raw = dict(total_tokens=total, prompt_tokens_details={'cached_tokens':prompt_detail},
+                       completion_tokens_details={'reasoning_tokens':completion_detail})
+            if prompt is not None:
+                raw['prompt_tokens'] = prompt
+            if completion is not None:
+                raw['completion_tokens'] = completion
+            possible = [c for c in range(total+1)
+                        if c >= completion_detail and total-c >= prompt_detail
+                        and (prompt is None or total-c == prompt)
+                        and (completion is None or c == completion)]
+            actual = ledger.usage_bounds(
+                dict(kind='actual',adapter='openai-chat-usage-v1',raw=raw),'synthetic-provider')
+            expected = (total,min(possible),max(possible)) if possible else (None,0,None)
+            self.assertEqual(actual, expected, raw)
