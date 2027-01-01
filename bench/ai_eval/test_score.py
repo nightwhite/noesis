@@ -1,0 +1,116 @@
+from argparse import Namespace
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from test_corpus import ROOT, PACK, MANIFEST, DIGEST
+
+TASKS = ("lower_bound_u64","count_byte_runs")
+N2 = ["""!N2
+fn lower_bound_u64 %0:ro<u64> %1:u64 -> u64
+ %2:usize = len %0
+ %3:u64 = reduce_add 0 %2 %4
+   %5:u64 = ld %0 %4
+   %6:bool = lt %5 %1
+   %7:u64 = sel %6 1 0
+   yield %7
+ ret %3
+end
+""","""!N2
+fn count_byte_runs %0:ro<u8> %1:u8 -> u64
+ %2:usize = len %0
+ var %3:u64 = 0
+ var %4:bool = false
+ for_range %5 0 %2
+   %6:u8 = ld %0 %5
+   %7:bool = eq %6 %1
+   %8:bool = eq %4 false
+   %9:bool = and %7 %8
+   %10:u64 = sel %9 1 0
+   %11:u64 = add %3 %10
+   set %3 = %11
+   set %4 = %7
+ end
+ ret %3
+end
+"""]
+RS = ["pub fn lower_bound_u64(a:&[u64],k:u64)->u64 { a.partition_point(|v| *v < k) as u64 }",
+      "pub fn count_byte_runs(a:&[u8],k:u8)->u64 {let mut n=0; let mut prev=false; for &v in a {if v==k && !prev {n+=1;} prev=v==k;} n}"]
+
+
+def verdict(task,lang,code,**env):
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp)/'candidate'
+        p.write_text(code)
+        r = subprocess.run([sys.executable,str(ROOT/'score.py'),'--manifest',str(MANIFEST),
+                            '--case-pack',str(PACK),'--sha256',DIGEST,'--task',task,
+                            '--language',lang,'--candidate',str(p)],
+                           capture_output=True,check=True,env={**os.environ,**env},timeout=120)
+    v = json.loads(r.stdout)
+    assert set(v) == {'schema','task','language','source_sha256','corpus_sha256',
+                      'status','static_ok','diagnostics_state','elapsed_ms'}
+    assert v['schema'] == 'ai-verdict-v1' and v['corpus_sha256'] == DIGEST
+    assert v['source_sha256'] == sha256(code.encode()).hexdigest()
+    return v
+
+
+class ScoreTests(unittest.TestCase):
+    def setUp(self):
+        self.assertTrue((ROOT/'score.py').is_file(),"missing behavior scorer")
+
+    def test_candidate_not_reference(self):
+        for i,(name,ty) in enumerate(zip(TASKS,('u64','u8'))):
+            for lang,good,bad in [
+                ('rust',RS[i],f'pub fn {name}(_:&[{ty}],_:{ty})->u64 {{0}}'),
+                ('noesis',N2[i],f'!N2\nfn {name} %0:ro<{ty}> %1:{ty} -> u64\n ret 0\nend\n')]:
+                for code, status in [(good,'pass'),(bad,'wrong_output')]:
+                    with self.subTest(task=name,lang=lang,status=status):
+                        v = verdict(name,lang,code)
+                        self.assertEqual((v['status'],v['static_ok']),(status,True),v)
+
+    def test_signature_is_exact(self):
+        for lang,template in [('rust','pub fn NAME(_:&[EL],_:u64)->RET {0}'),
+                              ('noesis','!N2\nfn NAME %0:ro<EL> %1:u64 -> RET\n ret 0\nend\n')]:
+            for name,el,ret in [('other','u64','u64'),(TASKS[0],'u8','u64'),(TASKS[0],'u64','u8')]:
+                src = template.replace('NAME',name).replace('EL',el).replace('RET',ret)
+                with self.subTest(lang=lang,src=src):
+                    self.assertEqual(verdict(TASKS[0],lang,src)['status'],'entry_mismatch')
+        for src in ['pub fn lower_bound_u64<T>(_:&[T],_:T)->u64 {0}',
+                    'pub const lower_bound_u64: fn(&[u64],u64)->u64 = |_,_| 0;']:
+            self.assertEqual(verdict(TASKS[0],'rust',src)['status'],'entry_mismatch')
+
+    def test_limits_and_failure_evidence(self):
+        from worker import bounded, Receipt, compile_status
+        from score import decode_output
+        self.assertEqual(compile_status(Receipt(64,b'',b'')),('static_reject','missing'))
+        self.assertEqual(compile_status(Receipt(64,b'',b'invalid')),('static_reject','present'))
+        for bad in [b'0\n0\n',b'-1\n',b'18446744073709551616\n',b'[]']:
+            with self.assertRaises(ValueError): decode_output(bad)
+        self.assertTrue(bounded(['/bin/sleep','1'],b'',.05,64).timeout)
+        v = verdict(TASKS[0],'noesis',N2[0],AI_EVAL_NOESIS_WORKER='/missing/worker')
+        self.assertEqual((v['status'],v['static_ok']),('infrastructure_error',None))
+        for src,status,static in [
+            ('pub fn lower_bound_u64(_:&[u64],_:u64)->u64 {loop{}}','timeout',True),
+            ('pub fn lower_bound_u64(a:&[u64],_:u64)->u64 {a[0]}','crash',True),
+            ('fn (','static_reject',False),
+            ('extern crate std;','static_reject',False)]:
+            with self.subTest(status=status):
+                v=verdict(TASKS[0],'rust',src)
+                self.assertEqual((v['status'],v['static_ok']),(status,static),v)
+
+    def test_unavailable_isolation_cannot_be_a_model_defect(self):
+        from score import score
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)/'bad'
+            p.write_text('unsafe')
+            args=Namespace(candidate=p,manifest=MANIFEST,case_pack=PACK,sha256=DIGEST,
+                           task=TASKS[0],language='rust')
+            with patch('worker.bounded',side_effect=FileNotFoundError):
+                v=score(args)
+            self.assertEqual((v['status'],v['static_ok']),('infrastructure_error',None))

@@ -790,3 +790,14 @@ fn test_19_checked_in_leaderboard_artifacts_exist_and_parse() {
     assert!(md.contains("offline-deterministic-simulation"));
     assert!(md.contains("10 / 10 (100% Exact)"));
 }
+
+#[test]
+fn legacy_live_requires_behavior_protocol() {
+    let config = HarnessConfig {
+        quick: true,
+        live_api: true,
+        task_filter: Some(TaskId::RaySphere),
+    };
+    let err = run_full_harness(&config).err().expect("must reject --live");
+    assert!(err.contains("paired behavioral"), "{err}");
+}

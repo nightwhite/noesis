@@ -1,0 +1,198 @@
+"""Linux x86-64 sandbox for the paired pilot. Never fall back to a host process."""
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import platform
+import re
+import selectors
+import signal
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+BUILD_TIME, CASE_TIME = 30, 5
+BINARY_LIMIT = 8 << 20
+
+
+@dataclass
+class Receipt:
+    rc: int
+    out: bytes
+    err: bytes
+    timeout: bool = False
+    overflow: bool = False
+
+
+def bounded(argv, data, seconds, limit):
+    """Use pipes with a combined byte cap, an external clock, and a reaped process group."""
+    with tempfile.TemporaryFile() as inp, selectors.DefaultSelector() as sel:
+        inp.write(data)
+        inp.seek(0)
+        p = subprocess.Popen(argv, stdin=inp, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             env={'PATH':'/usr/bin:/bin','LC_ALL':'C'}, start_new_session=True)
+        streams, timeout, overflow = [bytearray(), bytearray()], False, False
+        deadline = time.monotonic() + seconds
+        try:
+            for i, s in enumerate((p.stdout, p.stderr)):
+                sel.register(s, selectors.EVENT_READ, i)
+            while sel.get_map():
+                dt = deadline - time.monotonic()
+                if dt <= 0:
+                    timeout = True
+                    break
+                for key, _ in sel.select(dt):
+                    buf = os.read(key.fd, 16384)
+                    if not buf:
+                        sel.unregister(key.fileobj)
+                    elif sum(map(len, streams)) + len(buf) > limit:
+                        overflow = True
+                        break
+                    else:
+                        streams[key.data].extend(buf)
+                if overflow:
+                    break
+            if not (overflow or timeout):
+                try:
+                    p.wait(timeout=max(0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    timeout = True
+        finally:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait(timeout=5)
+            p.stdout.close()
+            p.stderr.close()
+    return Receipt(p.returncode, *map(bytes, streams), timeout, overflow)
+
+
+def compile_status(r):
+    if r.timeout:
+        return 'timeout', 'not_applicable'
+    if r.overflow:
+        return 'invalid_output', 'not_applicable'
+    if r.rc in (64,65):
+        return ('static_reject' if r.rc == 64 else 'entry_mismatch',
+                'present' if r.err.strip() else 'missing')
+    if r.rc == 70:
+        return 'infrastructure_error', 'not_applicable'
+    return ('crash' if r.rc else 'pass'), 'not_applicable'
+
+
+# This trusted guard executes before any compiler or candidate in every invocation.
+GATE = r'''
+set -eu
+for kind in net user pid mnt; do
+    [ "$(/bin/readlink "/proc/self/ns/$kind")" != "$1" ] || exit 70
+    shift
+done
+while read -r iface rest; do
+    case "$iface" in Inter-*|face|lo:) ;; *) exit 70;; esac
+done </proc/net/dev
+caps= nnp= uid=
+while read -r k v rest; do
+  case "$k" in CapEff:) caps=$v;; NoNewPrivs:) nnp=$v;; Uid:) uid=$v;; esac
+done </proc/self/status
+[ "$caps:$nnp:$uid" = '0000000000000000:1:1000' ] || exit 70
+printf 'isolated-v1\n' >&2
+exec "$@"
+'''
+
+
+class Sandbox:
+    def __init__(self, language):
+        if (platform.system(), platform.machine()) != ('Linux','x86_64'):
+            raise OSError('unsupported host')
+        self.binds = {}
+        for src, dst in [('/bin/sh','/bin/sh'),('/usr/bin/readlink','/bin/readlink'),
+                         ('/usr/bin/prlimit','/bin/prlimit'),
+                         ('/lib64/ld-linux-x86-64.so.2','/lib64/ld-linux-x86-64.so.2')]:
+            self.bind(src,dst)
+        multi = Path('/usr/lib/x86_64-linux-gnu')
+        libs = ['libc.so.6','libm.so.6','libgcc_s.so.1','libstdc++.so.6',
+                'libdl.so.2','libpthread.so.0','librt.so.1','libsmartcols.so.1']
+        if language == 'rust':
+            root = Path(subprocess.check_output(['rustc','--print','sysroot'],text=True,timeout=5).strip())
+            self.bind(root/'bin/rustc','/rust/bin/rustc')
+            for lib in (root/'lib').glob('*.so*'):
+                self.bind(lib,'/rust/lib/'+lib.name)
+            triple = 'lib/rustlib/x86_64-unknown-linux-gnu/lib'
+            self.bind(root/triple,'/rust/'+triple)
+            self.bind('/usr/bin/cc','/usr/bin/cc')
+            self.bind('/usr/bin/ld','/bin/ld')
+            self.bind('/bin/cat','/bin/cat')
+            gccroot = Path(subprocess.check_output(['/usr/bin/cc','-print-libgcc-file-name'],
+                                                   text=True,timeout=5).strip()).parent
+            self.bind(gccroot,str(gccroot))
+            collect = Path(subprocess.check_output(['/usr/bin/cc','-print-prog-name=collect2'],
+                                                   text=True, timeout=5).strip())
+            self.bind(collect,str(collect))
+            plugin = collect.with_name('liblto_plugin.so')
+            if plugin.is_file():
+                self.bind(plugin,str(plugin))
+            libs += ['*crt*.o','libc.so','libc_nonshared.a','libm.so','libmvec.so*',
+                     'libdl.a','libpthread.a','librt.a','libutil.a','libgcc_s.so*',
+                     'ld-linux-x86-64.so.2','libbfd-*-system.so','libctf.so*',
+                     'libsframe.so*','libz.so*','libzstd.so*','libjansson.so*']
+        else:
+            base = Path(os.environ.get('CARGO_TARGET_DIR',ROOT/'target'))
+            self.bind(os.environ.get('AI_EVAL_NOESIS_WORKER',base/'debug/examples/ai_eval_noesis_worker'),'/noesis')
+        for pattern in libs:
+            for f in multi.glob(pattern):
+                self.bind(f,str(f))
+
+    def bind(self, src, dst):
+        self.binds[dst] = str(Path(src).resolve(strict=True))
+
+    def run(self, command, files=None, data=b'', seconds=BUILD_TIME, limit=65536):
+        ns = [os.readlink('/proc/self/ns/'+k) for k in ('net','user','pid','mnt')]
+        opts = ['/usr/bin/unshare','--user','--map-current-user','--net','--','/usr/bin/bwrap',
+                '--unshare-user','--disable-userns','--uid','1000','--gid','1000',
+                '--unshare-pid','--unshare-ipc','--unshare-uts','--cap-drop','ALL',
+                '--die-with-parent','--new-session','--clearenv','--setenv','PATH','/bin',
+                '--setenv','TMPDIR','/work','--setenv','LC_ALL','C','--symlink','usr/lib','/lib',
+                '--proc','/proc','--dev','/dev','--size',str(128<<20),'--tmpfs','/work']
+        for dst,src in {**self.binds, **(files or {})}.items():
+            opts += ['--ro-bind',str(src),dst]
+        opts += ['--remount-ro','/','--chdir','/work','--','/bin/prlimit','--as=3221225472',
+                 '--nproc=64','--fsize=33554432','--core=0','--nofile=64',
+                 '--','/bin/sh','-c',GATE,'gate',*ns,*command]
+        r = bounded(opts,data,seconds,limit)
+        marker = b'isolated-v1\n'
+        if not r.err.startswith(marker):
+            raise OSError('sandbox setup failed')
+        r.err = r.err[len(marker):]
+        return r
+
+
+def rust_policy(src):
+    # Forbid attributes, macros, external modules/crates, strings, and foreign
+    # calls even in safe Rust. Positive restriction on comments avoids ambiguous
+    # token boundaries. rustc separately forbids unsafe in the no_std crate.
+    code = re.sub(r'//[^\n]*','',src)
+    return (code.isascii() and not re.search(
+        r'''/\*|[#"'$\\]|\b(?:unsafe|extern|mod|use|macro_rules|asm|std)\b|!\s*[({\[]''',code))
+
+
+RUST_BUILD = '''
+set -eu
+/rust/bin/rustc --edition=2021 --forbid=unsafe_code --crate-name candidate --crate-type=rlib /input -o libcandidate.rlib || { s=$?; [ "$s" = 1 ] && exit 64; exit 70; }
+/rust/bin/rustc --edition=2021 --emit=metadata /adapter.rs --extern candidate=libcandidate.rlib || { s=$?; [ "$s" = 1 ] && exit 65; exit 70; }
+/rust/bin/rustc --edition=2021 -C linker=/usr/bin/cc -C linker-features=-lld -C strip=symbols /adapter.rs --extern candidate=libcandidate.rlib -o program || exit 70
+exec /bin/cat program
+'''
+
+
+def rust_adapter(task):
+    ty = 'u64' if task == 'lower_bound_u64' else 'u8'
+    return f'''use std::io::Read;
+fn main() {{
+    let f: fn(&[{ty}], {ty}) -> u64 = candidate::{task};
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input).unwrap();
+    let mut nums = input.split_ascii_whitespace().map(|s| s.parse::<{ty}>().unwrap());
+    let k = nums.next().unwrap();
+    println!("{{}}", f(&nums.collect::<Vec<_>>(), k));
+}}'''
