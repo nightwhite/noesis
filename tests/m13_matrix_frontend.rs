@@ -253,7 +253,7 @@ fn typed_extern_n3_matches_explicit_lower() {
         .extern_fn("external_value")
         .expect("must retain typed extern");
     let ty = noesis::nir::NirType::Scalar(noesis::sys::ScalarType::I64);
-    assert_eq!(ext.params, [ty.clone()]);
+    assert_eq!(ext.params.as_slice(), std::slice::from_ref(&ty));
     assert_eq!(ext.ret_type, ty);
 }
 
