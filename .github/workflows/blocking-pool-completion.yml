@@ -23,7 +23,9 @@ permissions:
 jobs:
   completion:
     name: Deterministic completion publication and coroutine integration
-    runs-on: ubuntu-latest
+    # Native locked suite needs baseline x86-64 CRT objects for the N3 probe.
+    # General CI separately covers ubuntu-latest with the pinned guest sysroot/QEMU.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
