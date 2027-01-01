@@ -129,7 +129,12 @@ impl RaiiRewrite {
 
     fn append(&mut self, section: Self) {
         let offset = self.input_lines.len();
-        self.splits.extend(section.splits.into_iter().map(|(line, anchors)| (line + offset, anchors)));
+        self.splits.extend(
+            section
+                .splits
+                .into_iter()
+                .map(|(line, anchors)| (line + offset, anchors)),
+        );
         self.generated_externs.extend(
             section
                 .generated_externs
@@ -152,7 +157,11 @@ impl RaiiRewrite {
             return Ok(self);
         }
         if self.input_lines.len() != self.text.lines().count()
-            || self.input_lines.iter().flatten().any(|line| !(1..=original_line_count).contains(line))
+            || self
+                .input_lines
+                .iter()
+                .flatten()
+                .any(|line| !(1..=original_line_count).contains(line))
         {
             return Err(inconsistent_scalar_projection());
         }
@@ -169,7 +178,8 @@ impl RaiiRewrite {
                 if anchors.is_some() || origin.is_none() {
                     return Err(inconsistent_scalar_projection());
                 }
-                out.generated_externs.insert(out.input_lines.len() + 1, declaration);
+                out.generated_externs
+                    .insert(out.input_lines.len() + 1, declaration);
             }
             if let Some(anchors) = anchors {
                 if anchors.is_empty() || origin.is_none() {
@@ -178,7 +188,9 @@ impl RaiiRewrite {
                 let mut start = 0;
                 let mut source_origin = origin;
                 for anchor in anchors {
-                    let fragment = text.get(start..anchor.offset).ok_or_else(inconsistent_scalar_projection)?;
+                    let fragment = text
+                        .get(start..anchor.offset)
+                        .ok_or_else(inconsistent_scalar_projection)?;
                     if fragment.trim().is_empty()
                         || anchor.offset >= text.len()
                         || !(1..=original_line_count).contains(&anchor.origin)
@@ -189,7 +201,9 @@ impl RaiiRewrite {
                     start = anchor.offset;
                     source_origin = Some(anchor.origin);
                 }
-                let fragment = text.get(start..).ok_or_else(inconsistent_scalar_projection)?;
+                let fragment = text
+                    .get(start..)
+                    .ok_or_else(inconsistent_scalar_projection)?;
                 if fragment.trim().is_empty() {
                     return Err(inconsistent_scalar_projection());
                 }
@@ -198,7 +212,10 @@ impl RaiiRewrite {
                 out.push(text, origin);
             }
         }
-        if !splits.is_empty() || !externs.is_empty() || out.input_lines.len() != out.text.lines().count() {
+        if !splits.is_empty()
+            || !externs.is_empty()
+            || out.input_lines.len() != out.text.lines().count()
+        {
             return Err(inconsistent_scalar_projection());
         }
         Ok(out)
@@ -2607,7 +2624,10 @@ impl AnnotatedCode {
 
 impl From<String> for AnnotatedCode {
     fn from(text: String) -> Self {
-        Self { text, splits: Vec::new() }
+        Self {
+            text,
+            splits: Vec::new(),
+        }
     }
 }
 
@@ -2639,10 +2659,12 @@ impl CodePiece for &AnnotatedCode {
     fn append_to(self, output: &mut AnnotatedCode) {
         let base = output.text.len();
         output.text.push_str(&self.text);
-        output.splits.extend(self.splits.iter().map(|anchor| SplitAnchor {
-            offset: base + anchor.offset,
-            origin: anchor.origin,
-        }));
+        output
+            .splits
+            .extend(self.splits.iter().map(|anchor| SplitAnchor {
+                offset: base + anchor.offset,
+                origin: anchor.origin,
+            }));
     }
 }
 
@@ -2931,7 +2953,10 @@ impl<'a> FnLowerer<'a> {
 
                 // Special case: `let x = match scrut { ... }` where match arms may produce
                 // RAII Strings or temporary Strings.
-                if let ExprKind::Match { scrutinee, arms, .. } = &expr.kind {
+                if let ExprKind::Match {
+                    scrutinee, arms, ..
+                } = &expr.kind
+                {
                     if self.match_needs_stmt_lowering(arms, annotated_ty.as_ref()) {
                         return self.lower_match_binding(name, line, annotated_ty, scrutinee, arms);
                     }
@@ -2998,7 +3023,10 @@ impl<'a> FnLowerer<'a> {
                         (val.code, false)
                     };
 
-                    self.emit_line(line, code![format!("{kw} {lowered_name}: i64 = "), &rhs_code]);
+                    self.emit_line(
+                        line,
+                        code![format!("{kw} {lowered_name}: i64 = "), &rhs_code],
+                    );
                     self.drop_stmt_temps(&temps, line);
                     if let Some(scope) = self.scopes.last_mut() {
                         scope.vars.insert(
@@ -3021,7 +3049,10 @@ impl<'a> FnLowerer<'a> {
                 }
 
                 if let Some(lt) = final_ty.lowered_str() {
-                    self.emit_line(line, code![format!("{kw} {lowered_name}: {lt} = "), &val.code]);
+                    self.emit_line(
+                        line,
+                        code![format!("{kw} {lowered_name}: {lt} = "), &val.code],
+                    );
                 } else {
                     self.emit_line(line, code![format!("{kw} {lowered_name} = "), &val.code]);
                 }
@@ -3088,7 +3119,10 @@ impl<'a> FnLowerer<'a> {
                             };
 
                             let new_tmp = self.fresh_tmp("rebind");
-                            self.emit_line(line, code![format!("let {new_tmp}: i64 = "), &new_code]);
+                            self.emit_line(
+                                line,
+                                code![format!("let {new_tmp}: i64 = "), &new_code],
+                            );
                             self.drop_stmt_temps(&temps, line);
                             if entry.owned_local && !entry.moved_or_consumed {
                                 self.emit_drop_call(&entry.lowered, kind, line);
@@ -3242,7 +3276,10 @@ impl<'a> FnLowerer<'a> {
             StmtKind::Ret { expr } => {
                 if let Some(e) = expr {
                     // Check for `ret match scrut { ... }` when arms use RAII/temporaries.
-                    if let ExprKind::Match { scrutinee, arms, .. } = &e.kind {
+                    if let ExprKind::Match {
+                        scrutinee, arms, ..
+                    } = &e.kind
+                    {
                         if self.match_needs_stmt_lowering(arms, Some(&self.ret_ty)) {
                             let rtmp = self.fresh_tmp("mret");
                             let rty_low = self
@@ -3353,7 +3390,10 @@ impl<'a> FnLowerer<'a> {
             }
             StmtKind::Eval { expr } => {
                 // Match statement (`match s { ... }`)
-                if let ExprKind::Match { scrutinee, arms, .. } = &expr.kind {
+                if let ExprKind::Match {
+                    scrutinee, arms, ..
+                } = &expr.kind
+                {
                     let mut st_temps = Vec::new();
                     let sv = self.lower_expr(scrutinee, &mut st_temps)?;
                     self.emit_line(line, code!["match ", &sv.code, " {"]);
@@ -3903,7 +3943,13 @@ impl<'a> FnLowerer<'a> {
                 let av = self.lower_expr(ar, stmt_temps)?;
                 let cv = self.lower_expr(cnt, stmt_temps)?;
                 Ok(LoweredExpr {
-                    code: code![format!("arena_alloc<{elem}>("), &av.code, ", ", &cv.code, ")"],
+                    code: code![
+                        format!("arena_alloc<{elem}>("),
+                        &av.code,
+                        ", ",
+                        &cv.code,
+                        ")"
+                    ],
                     ty: N3Ty::Plain(format!("mut<{elem}>")),
                     owned: false,
                 })
@@ -3963,7 +4009,13 @@ impl<'a> FnLowerer<'a> {
                         self.ml.require_extern("noesis_str_eq", line);
                         let cmp = if op == "==" { "!=" } else { "==" };
                         return Ok(LoweredExpr {
-                            code: code!["(noesis_str_eq(", &av.code, ", ", &bv.code, format!(") {cmp} 0)")],
+                            code: code![
+                                "(noesis_str_eq(",
+                                &av.code,
+                                ", ",
+                                &bv.code,
+                                format!(") {cmp} 0)")
+                            ],
                             ty: N3Ty::Plain("bool".to_string()),
                             owned: false,
                         });
@@ -4002,7 +4054,11 @@ impl<'a> FnLowerer<'a> {
                     fparts.push(code![format!("{fname}: "), &fv.code]);
                 }
                 Ok(LoweredExpr {
-                    code: code![format!("{sname} {{ "), AnnotatedCode::join(fparts, ", "), " }"],
+                    code: code![
+                        format!("{sname} {{ "),
+                        AnnotatedCode::join(fparts, ", "),
+                        " }"
+                    ],
                     ty: N3Ty::Plain(sname.clone()),
                     owned: false,
                 })
@@ -4021,12 +4077,18 @@ impl<'a> FnLowerer<'a> {
             ExprKind::Method(recv, mname, args) => {
                 self.lower_method(recv, mname, args, stmt_temps, line)
             }
-            ExprKind::Match { scrutinee, arms, close_line } => {
+            ExprKind::Match {
+                scrutinee,
+                arms,
+                close_line,
+            } => {
                 let sv = self.lower_expr(scrutinee, stmt_temps)?;
                 let mut rendered = code!["match ", &sv.code, " { "];
                 // Only scalar pattern syntax gains new source boundaries. Enum and
                 // block-arm lowering retains its existing path and semantics.
-                let scalar = arms.iter().all(|arm| !matches!(&arm.pat, MatchPat::Variant { .. }));
+                let scalar = arms
+                    .iter()
+                    .all(|arm| !matches!(&arm.pat, MatchPat::Variant { .. }));
                 for (index, arm) in arms.iter().enumerate() {
                     if index != 0 {
                         ", ".append_to(&mut rendered);
@@ -4034,10 +4096,14 @@ impl<'a> FnLowerer<'a> {
                     let p = format_match_pat(&arm.pat);
                     if let ArmBody::Expr(e) = &arm.body {
                         let ev = self.lower_expr(e, stmt_temps)?;
-                        if scalar { rendered.split_at_origin(arm.line); }
+                        if scalar {
+                            rendered.split_at_origin(arm.line);
+                        }
                         p.append_to(&mut rendered);
                         " => ".append_to(&mut rendered);
-                        if scalar { rendered.split_at_origin(e.line); }
+                        if scalar {
+                            rendered.split_at_origin(e.line);
+                        }
                         ev.code.append_to(&mut rendered);
                     } else {
                         return Err(FrontendError::at_line(
@@ -4048,7 +4114,9 @@ impl<'a> FnLowerer<'a> {
                     }
                 }
                 " ".append_to(&mut rendered);
-                if scalar { rendered.split_at_origin(*close_line); }
+                if scalar {
+                    rendered.split_at_origin(*close_line);
+                }
                 "}".append_to(&mut rendered);
                 Ok(LoweredExpr {
                     code: rendered,
@@ -4098,7 +4166,11 @@ impl<'a> FnLowerer<'a> {
             .unwrap_or(N3Ty::Unknown);
         let owned = ret_ty.raii_kind().is_some();
         Ok(LoweredExpr {
-            code: code![format!("{name}("), AnnotatedCode::join(arg_codes, ", "), ")"],
+            code: code![
+                format!("{name}("),
+                AnnotatedCode::join(arg_codes, ", "),
+                ")"
+            ],
             ty: ret_ty,
             owned,
         })
@@ -4359,7 +4431,14 @@ impl<'a> FnLowerer<'a> {
                     N3Ty::Plain("bool".to_string())
                 };
                 return Ok(LoweredExpr {
-                    code: code![&rv_raw.code, format!(".{mname}("), &p.code, ", ", encode_str_literal(bs), ")"],
+                    code: code![
+                        &rv_raw.code,
+                        format!(".{mname}("),
+                        &p.code,
+                        ", ",
+                        encode_str_literal(bs),
+                        ")"
+                    ],
                     ty: ret_ty,
                     owned: false,
                 });
@@ -4439,7 +4518,13 @@ impl<'a> FnLowerer<'a> {
                     let av = eval_args(self, stmt_temps)?;
                     self.ml.require_extern("noesis_str_starts_with", line);
                     return Ok(LoweredExpr {
-                        code: code!["(noesis_str_starts_with(", &rv.code, ", ", &av[0].code, ") != 0)"],
+                        code: code![
+                            "(noesis_str_starts_with(",
+                            &rv.code,
+                            ", ",
+                            &av[0].code,
+                            ") != 0)"
+                        ],
                         ty: N3Ty::Plain("bool".to_string()),
                         owned: false,
                     });
@@ -4449,7 +4534,13 @@ impl<'a> FnLowerer<'a> {
                     let av = eval_args(self, stmt_temps)?;
                     self.ml.require_extern("noesis_str_contains", line);
                     return Ok(LoweredExpr {
-                        code: code!["(noesis_str_contains(", &rv.code, ", ", &av[0].code, ") != 0)"],
+                        code: code![
+                            "(noesis_str_contains(",
+                            &rv.code,
+                            ", ",
+                            &av[0].code,
+                            ") != 0)"
+                        ],
                         ty: N3Ty::Plain("bool".to_string()),
                         owned: false,
                     });
@@ -4459,7 +4550,15 @@ impl<'a> FnLowerer<'a> {
                     let av = eval_args(self, stmt_temps)?;
                     self.ml.require_extern("noesis_str_slice", line);
                     return Ok(LoweredExpr {
-                        code: code!["noesis_str_slice(", &rv.code, ", ", self.coerce_i64_arg(&av[0]), ", ", self.coerce_i64_arg(&av[1]), ")"],
+                        code: code![
+                            "noesis_str_slice(",
+                            &rv.code,
+                            ", ",
+                            self.coerce_i64_arg(&av[0]),
+                            ", ",
+                            self.coerce_i64_arg(&av[1]),
+                            ")"
+                        ],
                         ty: N3Ty::Raii(RaiiKind::String),
                         owned: true,
                     });
@@ -4469,7 +4568,13 @@ impl<'a> FnLowerer<'a> {
                     let av = eval_args(self, stmt_temps)?;
                     self.ml.require_extern("noesis_str_byte_at", line);
                     return Ok(LoweredExpr {
-                        code: code!["noesis_str_byte_at(", &rv.code, ", ", self.coerce_i64_arg(&av[0]), ")"],
+                        code: code![
+                            "noesis_str_byte_at(",
+                            &rv.code,
+                            ", ",
+                            self.coerce_i64_arg(&av[0]),
+                            ")"
+                        ],
                         ty: N3Ty::Plain("i64".to_string()),
                         owned: false,
                     });
@@ -4498,7 +4603,13 @@ impl<'a> FnLowerer<'a> {
                     let av = eval_args(self, stmt_temps)?;
                     self.ml.require_extern("noesis_vec_push", line);
                     return Ok(LoweredExpr {
-                        code: code!["noesis_vec_push(", &rv.code, ", ", self.coerce_i64_arg(&av[0]), ")"],
+                        code: code![
+                            "noesis_vec_push(",
+                            &rv.code,
+                            ", ",
+                            self.coerce_i64_arg(&av[0]),
+                            ")"
+                        ],
                         ty: N3Ty::Plain("void".to_string()),
                         owned: false,
                     });
@@ -4517,7 +4628,13 @@ impl<'a> FnLowerer<'a> {
                     let av = eval_args(self, stmt_temps)?;
                     self.ml.require_extern("noesis_vec_get", line);
                     return Ok(LoweredExpr {
-                        code: code!["noesis_vec_get(", &rv.code, ", ", self.coerce_i64_arg(&av[0]), ")"],
+                        code: code![
+                            "noesis_vec_get(",
+                            &rv.code,
+                            ", ",
+                            self.coerce_i64_arg(&av[0]),
+                            ")"
+                        ],
                         ty: N3Ty::Plain("i64".to_string()),
                         owned: false,
                     });
@@ -4527,7 +4644,15 @@ impl<'a> FnLowerer<'a> {
                     let av = eval_args(self, stmt_temps)?;
                     self.ml.require_extern("noesis_vec_set", line);
                     return Ok(LoweredExpr {
-                        code: code!["noesis_vec_set(", &rv.code, ", ", self.coerce_i64_arg(&av[0]), ", ", self.coerce_i64_arg(&av[1]), ")"],
+                        code: code![
+                            "noesis_vec_set(",
+                            &rv.code,
+                            ", ",
+                            self.coerce_i64_arg(&av[0]),
+                            ", ",
+                            self.coerce_i64_arg(&av[1]),
+                            ")"
+                        ],
                         ty: N3Ty::Plain("void".to_string()),
                         owned: false,
                     });
@@ -4547,7 +4672,15 @@ impl<'a> FnLowerer<'a> {
                     let av = eval_args(self, stmt_temps)?;
                     self.ml.require_extern("noesis_map_set", line);
                     return Ok(LoweredExpr {
-                        code: code!["noesis_map_set(", &rv.code, ", ", &av[0].code, ", ", self.coerce_i64_arg(&av[1]), ")"],
+                        code: code![
+                            "noesis_map_set(",
+                            &rv.code,
+                            ", ",
+                            &av[0].code,
+                            ", ",
+                            self.coerce_i64_arg(&av[1]),
+                            ")"
+                        ],
                         ty: N3Ty::Plain("void".to_string()),
                         owned: false,
                     });
@@ -4597,7 +4730,15 @@ impl<'a> FnLowerer<'a> {
                     let av = eval_args(self, stmt_temps)?;
                     self.ml.require_extern("noesis_kv_put", line);
                     return Ok(LoweredExpr {
-                        code: code!["noesis_kv_put(", &rv.code, ", ", &av[0].code, ", ", &av[1].code, ")"],
+                        code: code![
+                            "noesis_kv_put(",
+                            &rv.code,
+                            ", ",
+                            &av[0].code,
+                            ", ",
+                            &av[1].code,
+                            ")"
+                        ],
                         ty: N3Ty::Plain("i64".to_string()),
                         owned: false,
                     });
@@ -4696,7 +4837,17 @@ impl<'a> FnLowerer<'a> {
                     }
                     self.ml.require_extern("noesis_http_respond", line);
                     return Ok(LoweredExpr {
-                        code: code!["noesis_http_respond(", &rv.code, ", ", self.coerce_i64_arg(&av[0]), ", ", &av[1].code, ", ", &av[2].code, ")"],
+                        code: code![
+                            "noesis_http_respond(",
+                            &rv.code,
+                            ", ",
+                            self.coerce_i64_arg(&av[0]),
+                            ", ",
+                            &av[1].code,
+                            ", ",
+                            &av[2].code,
+                            ")"
+                        ],
                         ty: N3Ty::Plain("i64".to_string()),
                         owned: false,
                     });
@@ -4808,23 +4959,98 @@ mod scalar_match_projection_tests {
     #[test]
     fn m13_scalar_projection_rejects_invalid_origins() {
         for (key, origin, anchors, mark) in [
-            (1, Some(1), vec![SplitAnchor { offset: 0, origin: 2 }], false),
-            (1, Some(1), vec![SplitAnchor { offset: 3, origin: 2 }], false), // at EOF
-            (1, Some(1), vec![SplitAnchor { offset: 2, origin: 2 }, SplitAnchor { offset: 1, origin: 3 }], false),
-            (1, Some(1), vec![SplitAnchor { offset: 1, origin: 0 }], false),
-            (1, Some(1), vec![SplitAnchor { offset: 1, origin: 9 }], false),
-            (2, Some(1), vec![SplitAnchor { offset: 1, origin: 2 }], false),
-            (1, None, vec![SplitAnchor { offset: 1, origin: 2 }], false),
+            (
+                1,
+                Some(1),
+                vec![SplitAnchor {
+                    offset: 0,
+                    origin: 2,
+                }],
+                false,
+            ),
+            (
+                1,
+                Some(1),
+                vec![SplitAnchor {
+                    offset: 3,
+                    origin: 2,
+                }],
+                false,
+            ), // at EOF
+            (
+                1,
+                Some(1),
+                vec![
+                    SplitAnchor {
+                        offset: 2,
+                        origin: 2,
+                    },
+                    SplitAnchor {
+                        offset: 1,
+                        origin: 3,
+                    },
+                ],
+                false,
+            ),
+            (
+                1,
+                Some(1),
+                vec![SplitAnchor {
+                    offset: 1,
+                    origin: 0,
+                }],
+                false,
+            ),
+            (
+                1,
+                Some(1),
+                vec![SplitAnchor {
+                    offset: 1,
+                    origin: 9,
+                }],
+                false,
+            ),
+            (
+                2,
+                Some(1),
+                vec![SplitAnchor {
+                    offset: 1,
+                    origin: 2,
+                }],
+                false,
+            ),
+            (
+                1,
+                None,
+                vec![SplitAnchor {
+                    offset: 1,
+                    origin: 2,
+                }],
+                false,
+            ),
             (1, Some(1), vec![], false),
-            (1, Some(1), vec![SplitAnchor { offset: 1, origin: 2 }], true),
+            (
+                1,
+                Some(1),
+                vec![SplitAnchor {
+                    offset: 1,
+                    origin: 2,
+                }],
+                true,
+            ),
         ] {
             let mut rewrite = RaiiRewrite::default();
             rewrite.push("abc", origin);
             rewrite.splits.insert(key, anchors);
             if mark {
-                rewrite.generated_externs.insert(1, "extern fn noesis_str_empty() -> i64");
+                rewrite
+                    .generated_externs
+                    .insert(1, "extern fn noesis_str_empty() -> i64");
             }
-            let err = rewrite.into_composite_view(3).err().expect("fail closed on invalid metadata");
+            let err = rewrite
+                .into_composite_view(3)
+                .err()
+                .expect("fail closed on invalid metadata");
             assert_eq!(err.line, None);
             assert_eq!(err.kind, FrontendErrorKind::ParseError);
             assert!(err.message.contains("inconsistent"));
@@ -4845,7 +5071,10 @@ mod scalar_match_projection_tests {
         rewrite.push(declaration, Some(5));
         rewrite.generated_externs.insert(3, declaration);
         let out = rewrite.into_composite_view(5).unwrap();
-        assert_eq!(out.input_lines, [Some(1), Some(2), Some(3), Some(4), Some(5)]);
+        assert_eq!(
+            out.input_lines,
+            [Some(1), Some(2), Some(3), Some(4), Some(5)]
+        );
         assert_eq!(out.generated_externs, BTreeMap::from([(5, declaration)]));
         assert_eq!(out.text.lines().nth(4), Some(declaration));
     }

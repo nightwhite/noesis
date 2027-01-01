@@ -4876,23 +4876,42 @@ fn expr_contains_ret(expr: &Expr) -> bool {
 #[cfg(test)]
 mod scalar_projection_token_tests {
     use super::{tokenize, TokKind};
-    use crate::sys::frontend::n3_std_raii;
     use crate::sys::frontend::n3;
+    use crate::sys::frontend::n3_std_raii;
 
     #[test]
     fn m13_scalar_projection_preserves_significant_token_order() {
-        let prelude = "!N3\nfn label_len() -> i64 {\n    let label = \"x\"\n    ret label.len()\n}\n\n";
+        let prelude =
+            "!N3\nfn label_len() -> i64 {\n    let label = \"x\"\n    ret label.len()\n}\n\n";
         let mut samples = vec![
             format!("{prelude}fn probe(a: ro<u64>, i: usize, f: bool) -> u64 {{\n    ret match f {{\n        true =>\n            a[i],\n        _ => 0,\n    }}\n}}\n"),
             format!("{prelude}fn probe(a: ro<u64>, i: usize, f: bool) -> u64 {{\n    ret match f {{\n        _ => 0,\n        true => 1,\n    }}\n}}\n"),
         ];
-        samples.extend([
-            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/m13_scalar_match/nested.noe")),
-            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/m13_scalar_match/cleanup.noe")),
-            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/m13_scalar_match/wrapped.noe")),
-        ].into_iter().map(str::to_owned));
+        samples.extend(
+            [
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/m13_scalar_match/nested.noe"
+                )),
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/m13_scalar_match/cleanup.noe"
+                )),
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/m13_scalar_match/wrapped.noe"
+                )),
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
         let significant = |source: &str| {
-            tokenize(source).unwrap().into_iter().map(|tok| tok.kind).filter(|kind| *kind != TokKind::Nl).collect::<Vec<_>>()
+            tokenize(source)
+                .unwrap()
+                .into_iter()
+                .map(|tok| tok.kind)
+                .filter(|kind| *kind != TokKind::Nl)
+                .collect::<Vec<_>>()
         };
         for src in samples {
             let public = n3_std_raii::desugar_n3_std_raii(&src).unwrap();
@@ -4904,7 +4923,10 @@ mod scalar_projection_token_tests {
             assert!(!n3_std_raii::needs_std_raii_desugaring(&view.text));
             // Both views must retain the real verdict and canonical N2 output.
             // Locations differ (the whole reason for the projection), not semantics.
-            match (n3::lower_n3_to_n2_with_map(&public), n3::lower_n3_to_n2_with_map(&view.text)) {
+            match (
+                n3::lower_n3_to_n2_with_map(&public),
+                n3::lower_n3_to_n2_with_map(&view.text),
+            ) {
                 (Ok(old), Ok(new)) => assert_eq!(old.n2_source, new.n2_source),
                 (Err(old), Err(new)) => {
                     assert_eq!(old.kind, new.kind);

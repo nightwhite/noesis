@@ -936,12 +936,20 @@ fn m13_scalar_match_recursive_origins() {
                 "wrapped" => include_str!("fixtures/m13_scalar_match/wrapped.desugared.n3"),
                 _ => unreachable!(),
             };
-            let public = noesis::sys::frontend::n3_std_raii::desugar_n3_std_raii(&case.source).unwrap();
+            let public =
+                noesis::sys::frontend::n3_std_raii::desugar_n3_std_raii(&case.source).unwrap();
             assert_eq!(public, public_golden, "{}", case.name);
-            assert_eq!(case.source.lines().nth(case.line - 1).unwrap().trim(), case.target);
+            assert_eq!(
+                case.source.lines().nth(case.line - 1).unwrap().trim(),
+                case.target
+            );
             let err = verify_sys_module(&module).unwrap_err();
             assert!(err.to_string().contains("UNPROVEN BOUNDS"));
-            let load = out.n2_source.lines().position(|s| s.contains(":u64 = ld ")).unwrap();
+            let load = out
+                .n2_source
+                .lines()
+                .position(|s| s.contains(":u64 = ld "))
+                .unwrap();
             let actual = out.line_map[load];
             println!("{} source line {actual} expected {}", case.name, case.line);
             if actual != case.line {
@@ -955,5 +963,8 @@ fn m13_scalar_match_recursive_origins() {
             );
         }
     }
-    assert!(wrong.is_empty(), "wrong recursive scalar-arm coordinates: {wrong:?}");
+    assert!(
+        wrong.is_empty(),
+        "wrong recursive scalar-arm coordinates: {wrong:?}"
+    );
 }

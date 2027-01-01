@@ -123,7 +123,11 @@ pub fn recursive_cases() -> Vec<Case> {
         for valid in [true, false] {
             cases.push(Case {
                 name: format!("{name}/valid={valid}"),
-                source: if valid { src.replace("a[i]", "0") } else { src.to_owned() },
+                source: if valid {
+                    src.replace("a[i]", "0")
+                } else {
+                    src.to_owned()
+                },
                 fault: (!valid).then_some(Fault::Bounds),
                 line,
                 target: if valid { "0," } else { "a[i]," },
