@@ -1,0 +1,42 @@
+name: Blocking pool completion
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/blocking-pool-completion.yml'
+      - 'src/async_rt/**'
+      - 'tests/r2_async_coro.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/blocking-pool-completion.yml'
+      - 'src/async_rt/**'
+      - 'tests/r2_async_coro.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+
+permissions:
+  contents: read
+
+jobs:
+  completion:
+    name: Deterministic completion publication and coroutine integration
+    # Native locked suite needs baseline x86-64 CRT objects for the N3 probe.
+    # General CI separately covers ubuntu-latest with the pinned guest sysroot/QEMU.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Deterministic completion publication
+        run: cargo test --locked --lib async_rt::reactor::tests
+      - name: Existing coroutine and blocking pool behavior
+        run: cargo test --locked --test r2_async_coro
+      - name: Locked Clippy across all targets
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Locked full repository tests
+        run: cargo test --locked

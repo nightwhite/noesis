@@ -1,0 +1,9 @@
+!N3
+fn label_len() -> i64 {
+    let label = "x"
+    ret label.len()
+}
+
+fn probe(a: ro<u64>, i: usize) -> u64 {
+    ret a[i]
+}

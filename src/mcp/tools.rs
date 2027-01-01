@@ -25,7 +25,7 @@ use crate::nir::{
 use crate::sys::ast::{
     bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits, ScalarType,
 };
-use crate::sys::diag::{apply_diagnostic_patch, check_source_report};
+use crate::sys::diag::{apply_diagnostic_patch, check_n3_file_report, check_source_report};
 use crate::sys::mask::{emit_llm_prompt_card, emit_n2_gbnf, AdvanceStatus, MaskEngine};
 use crate::sys::{emit_native_sources, parse_sys_noe, render_sys_lens_report, verify_sys_module};
 use crate::tune::{
@@ -73,7 +73,7 @@ pub fn tool_definitions() -> Vec<JsonValue> {
     vec![
         tool_def(
             "noesis_check",
-            "Verify a Noesis !N2 systems module or !N1 reflex capsule via the formal Octagon/Presburger bounds, linear capability, ownership, and contract prover (--diag json v2 with concrete witness & minimal 1-turn patch).",
+            "Check !N3, !N2 or !N1 text (--diag json v2), or inspect binary capsule integrity. File-backed !N3 resolves imports relative to the entry file; inline source never loads imports. One-turn patches apply only to !N2 source.",
             JsonValue::object([
                 ("type", JsonValue::from("object")),
                 (
@@ -448,12 +448,25 @@ fn tool_check(args: &BTreeMap<String, JsonValue>) -> Result<ToolOutput, ToolErro
             }
         }
         LoadedInput::Text { logical_path, src } => {
-            let report = check_source_report(&logical_path, &src);
+            // A display path accompanying inline source is not permission to load its imports.
+            let report = if opt_str(args, "source")?.is_none()
+                && crate::sys::frontend::n3::is_n3_source(&src)
+            {
+                check_n3_file_report(Path::new(&logical_path), &src)
+            } else {
+                check_source_report(&logical_path, &src)
+            };
             let mut root = parse_json(&report.to_json())
                 .map_err(|e| ToolError::Execution(format!("internal report JSON error: {e}")))?;
 
             if apply_patch && !report.ok {
-                if let Some(patch) = report.diagnostics.first().and_then(|d| d.patch.as_ref()) {
+                // Suggested IR edits are never edits to original N3 source.
+                if let Some(patch) = report
+                    .diagnostics
+                    .first()
+                    .filter(|_| report.dialect == "!N2")
+                    .and_then(|d| d.patch.as_ref())
+                {
                     let patched_source = apply_diagnostic_patch(&src, patch);
                     let recheck = check_source_report(&logical_path, &patched_source);
                     let recheck_json = parse_json(&recheck.to_json()).map_err(|e| {

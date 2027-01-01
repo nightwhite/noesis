@@ -83,9 +83,41 @@ Measured on Intel Xeon Platinum 8581C (`x86_64`, AVX-512, Linux `io_uring`, Clan
 
 ## Quick Start
 
+### From a release: Linux x86-64
+
+The GNU/Linux x86-64 package gate targets Ubuntu 24.04 LTS (glibc 2.39,
+the support floor) and Debian 13 (glibc 2.41). This applies to candidates
+built with the new gate, **not v1.2.0**, whose published x64 binary requires
+glibc 2.43. Until a gated release is published, build from source on these
+distributions. This gate does not cover ARM, musl, Windows or macOS.
+
+Once a gated release is available, select its exact published tag and install
+the checksum-verified archive from that same release, then try this in an
+empty directory. No checkout, Rust, C compiler or LLVM is needed
+for this JIT example.
+
+```sh
+TAG=vX.Y.Z # replace with the exact gated release tag (not v1.2.0)
+curl -fsSL "https://github.com/nightwhite/noesis/releases/download/${TAG}/install.sh" -o install.sh &&
+  sh install.sh --version "$TAG" --verify-checksum
+export PATH="$HOME/.noesis/bin:$PATH"
+printf '!N3\nfn main() -> i64 { ret 7 }\n' > hello.noe
+noesis check hello.noe
+noesis run --jit hello.noe --fn main
+# First result line: 7
+```
+
+### From a source checkout
+
+Clone the repository to use Cargo and the examples below. The LLVM AOT
+backend additionally needs a compatible Clang; it is not required for the
+binary quick start.
+
 ```bash
-# Install via POSIX installer or build from source (0 external Cargo dependencies)
-curl -fsSL https://raw.githubusercontent.com/nightwhite/noesis/main/scripts/install.sh | sh
+git clone https://github.com/nightwhite/noesis.git
+cd noesis
+cargo build --release --locked
+export PATH="$PWD/target/release:$PATH"
 cargo test
 
 # Print the built-in Coding Agent SKILL.md or start the single-binary MCP server

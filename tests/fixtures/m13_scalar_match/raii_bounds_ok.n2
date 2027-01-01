@@ -1,0 +1,29 @@
+!N2
+extern fn noesis_str_drop i64 -> void
+extern fn noesis_str_len i64 -> i64
+extern fn noesis_str_new ro<u8> -> i64
+fn label_len -> i64
+  %0:i64 = call __noesis_lit_0
+  %1:i64 = call noesis_str_len %0
+  call noesis_str_drop %0
+  ret %1
+end
+fn probe %0:ro<u64> %1:usize %2:bool -> u64
+  var %3:u64 = 0
+  %4:bool = eq %2 true
+  if_cond %4
+    set %3 = 0
+  else_br
+    set %3 = 0
+  end
+  ret %3
+end
+fn __noesis_lit_0 -> i64
+  own_alloc %0:own<u8> 1
+  own_mut %1:mut<u8> %0
+  st %1 0 120
+  own_ro %2:ro<u8> %0
+  %3:i64 = call noesis_str_new %2
+  own_free %0
+  ret %3
+end

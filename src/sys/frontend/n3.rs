@@ -14,8 +14,12 @@
 //! - **Zero-cost compile-time byte/slice intrinsics:** `buf.at(pos, "lit")`, `buf.at_ci(pos, "lit")`,
 //!   `out.put(pos, "lit")`, and `arr.swap(i, j)` expand directly into statically bounds-proven `!N2`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use super::n3_types::{
+    desugar_n3_composite_types_with_map, desugar_n3_composite_types_without_stub_bodies,
+    CompositeRewrite,
+};
 use super::{FrontendError, FrontendErrorKind};
 
 /// Output of lowering a `!N3` source module into canonical `!N2` IR.
@@ -43,23 +47,160 @@ pub fn is_n3_source(src: &str) -> bool {
 /// Lowers a `!N3` source string into canonical `!N2` IR and returns both the `!N2` source and
 /// its 1:1 `!N2 line -> !N3 line` source map.
 pub fn lower_n3_to_n2_with_map(src: &str) -> Result<N3LowerOutput, FrontendError> {
-    let raii_buf;
-    let src = if super::n3_std_raii::needs_std_raii_desugaring(src) {
-        raii_buf = super::n3_std_raii::desugar_n3_std_raii(src)?;
-        raii_buf.as_str()
+    lower_n3(src, None)
+}
+
+/// Canonical N2 declaration line -> expected canonical declaration from the RAII catalog.
+/// This sidecar, unlike an original source location, distinguishes generated and user externs.
+pub(super) type GeneratedExterns = BTreeMap<usize, String>;
+
+pub(super) fn lower_n3_for_resolver(
+    src: &str,
+) -> Result<(N3LowerOutput, GeneratedExterns), FrontendError> {
+    let mut generated = GeneratedExterns::new();
+    let lowered = lower_n3(src, Some(&mut generated))?;
+    Ok((lowered, generated))
+}
+
+fn lower_n3(
+    src: &str,
+    generated: Option<&mut GeneratedExterns>,
+) -> Result<N3LowerOutput, FrontendError> {
+    if !super::n3_std_raii::needs_std_raii_desugaring(src) {
+        return lower_after_raii(src);
+    }
+    // Parsing the RAII source already reports input coordinates. Only the
+    // downstream result refers to rewritten text.
+    let rewritten = super::n3_std_raii::desugar_n3_std_raii_with_map(src)?;
+    let count = src.lines().count();
+    if rewritten.input_lines.len() != rewritten.text.lines().count()
+        || rewritten
+            .input_lines
+            .iter()
+            .flatten()
+            .any(|line| !(1..=count).contains(line))
+    {
+        return Err(inconsistent_raii_map());
+    }
+    // Scalar arm coordinates are finer-grained than canonical RAII physical
+    // lines. Only the ordinary composite path consumes their projected view;
+    // the async bridge and all public text keep the original canonical input.
+    let rewritten = if !crate::async_rt::has_async_or_defer_syntax(&rewritten.text)
+        && super::n3_types::needs_composite_desugaring(&rewritten.text)
+    {
+        rewritten.into_composite_view(count)?
     } else {
-        src
+        rewritten
     };
+    let result = lower_after_raii(&rewritten.text);
+    if let (Some(generated), Ok(out)) = (generated, &result) {
+        // Project the emission marks BEFORE composition. Several generated and user
+        // constructs may share an original location, but each catalog declaration
+        // occupied its own physical line in rewritten N3.
+        let mut marks = rewritten.generated_externs;
+        for (i, (n2, intermediate)) in out.n2_source.lines().zip(&out.line_map).enumerate() {
+            if let Some(catalog) = marks.remove(intermediate) {
+                let expected = Parser::new(tokenize(catalog)?)
+                    .parse_extern_fn()?
+                    .canonical_declaration();
+                if n2 != expected {
+                    return Err(inconsistent_raii_map());
+                }
+                generated.insert(i + 1, expected);
+            }
+        }
+        if !marks.is_empty() {
+            return Err(inconsistent_raii_map());
+        }
+    }
+    compose_raii_origins(result, &rewritten.input_lines, count)
+}
+
+fn inconsistent_raii_map() -> FrontendError {
+    FrontendError::new(
+        FrontendErrorKind::ParseError,
+        "internal: inconsistent N3 RAII source map",
+    )
+}
+
+fn compose_raii_origins(
+    result: Result<N3LowerOutput, FrontendError>,
+    input_lines: &[Option<usize>],
+    original_line_count: usize,
+) -> Result<N3LowerOutput, FrontendError> {
+    let origin = |line: usize| {
+        let mapped = line
+            .checked_sub(1)
+            .and_then(|index| input_lines.get(index))
+            .copied()
+            .ok_or_else(inconsistent_raii_map)?;
+        if mapped.is_some_and(|line| !(1..=original_line_count).contains(&line)) {
+            return Err(inconsistent_raii_map());
+        }
+        Ok(mapped)
+    };
+    match result {
+        Ok(mut output) => {
+            if output.line_map.len() != output.n2_source.lines().count() {
+                return Err(inconsistent_raii_map());
+            }
+            for line in &mut output.line_map {
+                *line = origin(*line)?.ok_or_else(inconsistent_raii_map)?;
+            }
+            Ok(output)
+        }
+        Err(mut error) => {
+            if let Some(line) = error.line {
+                error.line = origin(line)?;
+            }
+            Err(error)
+        }
+    }
+}
+
+fn lower_after_raii(src: &str) -> Result<N3LowerOutput, FrontendError> {
     if crate::async_rt::has_async_or_defer_syntax(src) {
         return crate::async_rt::lower_n3_with_async_and_defer(src);
     }
-    let desugared_buf;
-    let src = if super::n3_types::needs_composite_desugaring(src) {
-        desugared_buf = desugar_composite_preserving_externs(src)?;
-        desugared_buf.as_str()
-    } else {
-        src
+    if !super::n3_types::needs_composite_desugaring(src) {
+        return lower_plain_n3(src);
+    }
+
+    // Errors in the composite pass already refer to its input. Only map errors
+    // from the next pass, whose tokens refer to the rewritten N3.
+    let rewritten = desugar_composite_preserving_externs(src)?;
+    if rewritten.input_lines.len() != rewritten.text.lines().count() {
+        return Err(inconsistent_composite_map());
+    }
+    let origin = |line: usize| {
+        line.checked_sub(1)
+            .and_then(|i| rewritten.input_lines.get(i))
+            .copied()
+            .ok_or_else(inconsistent_composite_map)
     };
+    let mut out = lower_plain_n3(&rewritten.text).map_err(|mut err| {
+        if let Some(line) = err.line {
+            match origin(line) {
+                Ok(original) => err.line = Some(original),
+                Err(missing) => return missing,
+            }
+        }
+        err
+    })?;
+    for line in &mut out.line_map {
+        *line = origin(*line)?;
+    }
+    Ok(out)
+}
+
+fn inconsistent_composite_map() -> FrontendError {
+    FrontendError::new(
+        FrontendErrorKind::ParseError,
+        "internal: inconsistent N3 composite source map",
+    )
+}
+
+fn lower_plain_n3(src: &str) -> Result<N3LowerOutput, FrontendError> {
     let toks = tokenize(src)?;
     let module = Parser::new(toks).parse_module()?;
     let mut fn_sigs: HashMap<String, FnSig> = HashMap::new();
@@ -94,17 +235,7 @@ pub fn lower_n3_to_n2_with_map(src: &str) -> Result<N3LowerOutput, FrontendError
     }
 
     for ef in &module.extern_fns {
-        let raw = if ef.params.is_empty() {
-            format!("extern fn {} -> {}", ef.name, ef.ret_ty)
-        } else {
-            format!(
-                "extern fn {} {} -> {}",
-                ef.name,
-                ef.params.join(" "),
-                ef.ret_ty
-            )
-        };
-        out_lines.push(raw);
+        out_lines.push(ef.canonical_declaration());
         line_map.push(ef.line);
     }
 
@@ -127,18 +258,18 @@ pub fn lower_n3_to_n2_with_map(src: &str) -> Result<N3LowerOutput, FrontendError
 
 /// Runs `n3_types::desugar_n3_composite_types` while preserving top-level `extern fn`
 /// declarations and providing exact stub signatures so `n3_types` infers exact return types.
-fn desugar_composite_preserving_externs(src: &str) -> Result<String, FrontendError> {
-    let mut extern_lines: Vec<String> = Vec::new();
-    let mut stub_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+fn desugar_composite_preserving_externs(src: &str) -> Result<CompositeRewrite, FrontendError> {
+    let mut extern_lines = Vec::new();
+    let mut stub_names = HashSet::new();
     let mut rewritten_lines: Vec<String> = Vec::new();
 
-    for raw_line in src.lines() {
+    for (i, raw_line) in src.lines().enumerate() {
         let trimmed = raw_line.trim();
         if trimmed.starts_with("extern fn ") {
             if let Ok(toks) = tokenize(trimmed) {
                 let mut p = Parser::new(toks);
                 if let Ok(ef) = p.parse_extern_fn() {
-                    extern_lines.push(trimmed.to_string());
+                    extern_lines.push((i + 1, trimmed));
                     stub_names.insert(ef.name.clone());
                     let params_str = ef
                         .params
@@ -168,63 +299,28 @@ fn desugar_composite_preserving_externs(src: &str) -> Result<String, FrontendErr
     }
 
     if extern_lines.is_empty() {
-        return super::n3_types::desugar_n3_composite_types(src);
+        return desugar_n3_composite_types_with_map(src);
     }
 
     let mut stubbed = rewritten_lines.join("\n");
     stubbed.push('\n');
-    let lowered = super::n3_types::desugar_n3_composite_types(&stubbed)?;
-
-    // Strip stub `fn <name>(...) { ... }` blocks and re-insert `extern fn` declarations after `!N3`.
-    let mut out_lines: Vec<String> = Vec::new();
-    let mut inserted_externs = false;
-    let lines_vec: Vec<&str> = lowered.lines().collect();
-    let mut i = 0usize;
-    while i < lines_vec.len() {
-        let line = lines_vec[i];
-        let trimmed = line.trim();
-        if !inserted_externs && trimmed == "!N3" {
-            out_lines.push(line.to_string());
-            for el in &extern_lines {
-                out_lines.push(el.clone());
-            }
-            inserted_externs = true;
-            i += 1;
-            continue;
-        }
-        if !line.starts_with(' ') && !line.starts_with('\t') {
-            if let Some(rest) = line.strip_prefix("fn ") {
-                if let Some(paren_pos) = rest.find('(') {
-                    let fname = rest[..paren_pos].trim();
-                    if stub_names.contains(fname) {
-                        let mut depth = 0i32;
-                        let mut saw_open = false;
-                        while i < lines_vec.len() {
-                            for ch in lines_vec[i].chars() {
-                                if ch == '{' {
-                                    depth += 1;
-                                    saw_open = true;
-                                } else if ch == '}' {
-                                    depth -= 1;
-                                }
-                            }
-                            i += 1;
-                            if saw_open && depth <= 0 {
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                }
-            }
-        }
-        out_lines.push(line.to_string());
-        i += 1;
+    let lowered = desugar_n3_composite_types_without_stub_bodies(&stubbed, &stub_names)?;
+    if lowered.input_lines.len() != lowered.text.lines().count() {
+        return Err(inconsistent_composite_map());
     }
 
-    let mut result = out_lines.join("\n");
-    result.push('\n');
-    Ok(result)
+    // The composite lowerer has already omitted the synthetic callable bodies.
+    // Reinsert the extern declarations and their original lines after the header.
+    let mut out = CompositeRewrite::default();
+    for (i, (text, line)) in lowered.text.lines().zip(lowered.input_lines).enumerate() {
+        out.push(text, line);
+        if i == 0 {
+            for &(origin, declaration) in &extern_lines {
+                out.push(declaration, origin);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Convenience wrapper returning only the lowered canonical `!N2` source string.
@@ -593,6 +689,15 @@ struct N3ExternFn {
     params: Vec<String>,
     ret_ty: String,
     line: usize,
+}
+
+impl N3ExternFn {
+    fn canonical_declaration(&self) -> String {
+        let mut tokens = vec!["extern", "fn", self.name.as_str()];
+        tokens.extend(self.params.iter().map(String::as_str));
+        tokens.extend(["->", self.ret_ty.as_str()]);
+        tokens.join(" ")
+    }
 }
 
 struct N3Fn {
@@ -2761,6 +2866,32 @@ impl<'a> FnLowerer<'a> {
                 line,
                 format!("unknown built-in method `.{mname}`"),
             )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod raii_origin_tests {
+    use super::*;
+
+    #[test]
+    fn m13_raii_composition_rejects_missing_origin() {
+        let origins = [Some(5), None, Some(0)];
+        for line in [0, 2, 3, 4] {
+            let output = N3LowerOutput {
+                n2_source: "!N2\n".into(),
+                line_map: vec![line],
+            };
+            let error = compose_raii_origins(Ok(output), &origins, 5).unwrap_err();
+            assert_eq!(error.line, None);
+            assert!(error.message.contains("inconsistent"));
+        }
+        for (line, inconsistent) in [(2, false), (4, true)] {
+            let input =
+                FrontendError::at_line(FrontendErrorKind::ParseError, line, "parse failure");
+            let error = compose_raii_origins(Err(input), &origins, 5).unwrap_err();
+            assert_eq!(error.line, None);
+            assert_eq!(error.message.contains("inconsistent"), inconsistent);
         }
     }
 }
