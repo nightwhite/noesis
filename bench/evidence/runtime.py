@@ -145,6 +145,8 @@ def build_case(wd, argv, log):
     log.append({"argv":argv,"exit_code":status,"stdout":stdout,"stderr":stderr})
     if status:
         raise ValueError(f"build failed: {argv[0]} (see build.json)")
+    if argv[0]=="./noesis" and "backend=llvm, cache=off," not in stdout:
+        raise ValueError("unexpected Noesis backend/cache report (see build.json)")
 
 
 def run(args):
@@ -191,7 +193,7 @@ def run(args):
                 status,stdout,stderr,_=execute(case["commands"]["execute"][lang],wd,TIMEOUT,bounded=True)
                 # Do not promote preflight durations to timing data.
                 buildlog.append({"stage":"behavior_preflight","argv":case["commands"]["execute"][lang],
-                                 "exit_code":status,"stderr":stderr})
+                                 "exit_code":status,"stdout":stdout,"stderr":stderr})
                 if status or (wd/"result.bin").read_bytes()!=golden:
                     raise ValueError(f"failed full behavior preflight: {cid}/{lang} exit {status}: {stderr}")
                 (wd/"result.bin").unlink()

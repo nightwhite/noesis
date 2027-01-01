@@ -106,3 +106,17 @@ class RuntimeRunnerTest(unittest.TestCase):
             with self.assertRaises(subprocess.TimeoutExpired) as ctx:
                 execute(["/bin/sh","-c","echo started; sleep 5 & wait"],wd,0.15,bounded=True)
             self.assertIn(b"started",ctx.exception.output)
+
+    def test_cli_build_must_report_verified_llvm_without_cache(self):
+        from bench.evidence.runtime import build_case
+        with tempfile.TemporaryDirectory() as tmp:
+            wd=Path(tmp)
+            cli=wd/"noesis"
+            cli.write_text("#!/bin/sh\necho 'compiled (backend=native, cache=hit)'\n")
+            os.chmod(cli,0o755)
+            logs=[]
+            with self.assertRaisesRegex(ValueError,"backend/cache"):
+                build_case(wd,["./noesis","build"],logs)
+            self.assertIn("backend=native",logs[0]["stdout"])
+            cli.write_text("#!/bin/sh\necho 'compiled (backend=llvm, cache=off, 4 bounds checks statically eliminated)'\n")
+            build_case(wd,["./noesis","build"],logs)
