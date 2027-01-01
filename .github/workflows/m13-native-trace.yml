@@ -1,0 +1,89 @@
+# Evidence for the isolated draft; this is not a release or cross-OS support gate.
+name: M13 native artifact verification
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  native-trace:
+    if: github.event.pull_request.number == 125
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: '1.101.0'
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Check out the exact candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Verify revision and host tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PR_HEAD"
+          printf 'Testing %s on %s\n' "$PR_HEAD" "$(uname -srm)"
+          test "$(uname -m)" = x86_64
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --component rustfmt
+          rustc --version
+          cargo --version
+          clang --version
+          python3 --version
+          if ! command -v strace >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install --no-install-recommends -y strace
+          fi
+          strace --version
+
+      - name: Build the CLI once
+        run: cargo build --locked --bin noesis
+
+      - name: Trace an uncached native build and execute its output
+        shell: bash
+        run: |
+          set -euo pipefail
+          cli="$GITHUB_WORKSPACE/target/debug/noesis"
+          dir=$(mktemp -d "$RUNNER_TEMP/m13-native.XXXXXX")
+          cd "$dir"
+          mkdir home
+          printf '!N3\nfn main() -> i64 {\n    ret 7\n}\n' > tiny.noe
+
+          # Leave PATH usable: absolute paths, wrappers, unsuccessful attempts and
+          # descendants are all visible. Suppress signals/exit notices, not execs.
+          HOME="$dir/home" XDG_CACHE_HOME="$dir/home/.cache" \
+            strace -f -qq -s 4096 -e trace=execve,execveat -e signal=none -o trace.log \
+            "$cli" build tiny.noe --backend native --target x86_64 --crate-type bin \
+            --no-cache --cache-dir "$dir/cache" -o app
+          cat trace.log
+          python3 - "$cli" <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          lines = Path("trace.log").read_text().splitlines()
+          # Fail closed even on a failed or interrupted second exec, or an empty log.
+          entry = r'\s*(?:\d+\s+)?execve\("' + re.escape(sys.argv[1]) + r'", \[.*\], .*\)\s+= 0'
+          if len(lines) != 1 or not re.fullmatch(entry, lines[0]):
+              sys.exit("Expected exactly the successful initial Noesis execve; inspect trace above")
+          PY
+
+          status=0
+          ./app || status=$?
+          printf 'Native Linux x86_64 executable exit: %s (expected 7)\n' "$status"
+          test "$status" -eq 7
+
+      - name: Locked targeted regressions
+        run: |
+          cargo test --locked --test m13_native_artifacts -- --nocapture
+          cargo test --locked --test multi_arch_native --test zero_llvm_native
+
+      - name: Formatting and locked all-target Clippy
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
