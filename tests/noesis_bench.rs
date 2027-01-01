@@ -821,6 +821,6 @@ fn legacy_live_requires_behavior_protocol() {
         live_api: true,
         task_filter: Some(TaskId::RaySphere),
     };
-    let err = run_full_harness(&config).err().expect("must reject --live");
+    let err = run_full_harness(&config).expect_err("must reject --live");
     assert!(err.contains("paired behavioral"), "{err}");
 }
