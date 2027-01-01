@@ -10,11 +10,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 0adbde2d2c6a5b63305cb3cec539282cc3373268
+          ref: eb459b2a0394799a638e3444dad7f97920fcf352
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - name: Exact tested SHA
         run: git rev-parse HEAD
-      - run: cargo test --locked --lib m13_linked_raii_extern_ -- --nocapture
+      - name: Targeted entrypoints
+        run: cargo test --locked --test mcp_server m13_linked_raii_extern_entrypoints -- --exact --nocapture
+      - name: Typed resolver boundaries
+        if: always()
+        run: cargo test --locked --lib m13_linked_raii_extern_ -- --nocapture
+      - name: Formatting patch for maintainer review
+        if: always()
+        run: |
+          cargo fmt --all
+          git diff --no-color > /tmp/m13-138-format.patch
+          base64 -w 0 /tmp/m13-138-format.patch
+          echo
