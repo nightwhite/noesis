@@ -31,7 +31,11 @@ impl Executable {
         let runtime = if module.extern_fns.is_empty() {
             None
         } else {
-            Some(crate::rt_c::runtime_object(&driver, &opts.target, &mut digests)?)
+            Some(crate::rt_c::runtime_object(
+                &driver,
+                &opts.target,
+                &mut digests,
+            )?)
         };
         let mut args: Vec<String> = vec!["-x".into(), "ir".into(), "-".into()];
         let rt_path = runtime
@@ -178,7 +182,9 @@ mod m13_digest_tests {
                 Some(17)
             );
         }
-        assert!(read_counts.iter().all(|(_, reads, unique)| reads == unique),
-                "every preparation must hash each distinct file once: {read_counts:?}");
+        assert!(
+            read_counts.iter().all(|(_, reads, unique)| reads == unique),
+            "every preparation must hash each distinct file once: {read_counts:?}"
+        );
     }
 }

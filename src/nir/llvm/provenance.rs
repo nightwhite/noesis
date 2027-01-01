@@ -23,10 +23,24 @@ fn unavailable(msg: impl Into<String>) -> LlvmError {
     LlvmError::ToolchainNotFound(format!("executable provenance: {}", msg.into()))
 }
 
-// One preparation's digest reader. Initially every open still gets a full
-// content read; the RED counters below distinguish the redundant work.
+// Deduplicate only identical opened tool files during a single preparation.
+// Preserve each tool's invocation path/argv[0] and all other witness fields.
+// Inputs must remain stable during one build (the existing recipe assumption).
+// A fresh reader is created for each preparation; nothing survives across calls.
 #[derive(Default)]
-pub(crate) struct ToolDigests {}
+pub(crate) struct ToolDigests {
+    #[cfg(unix)]
+    entries: Vec<OpenedDigest>,
+}
+
+#[cfg(unix)]
+struct OpenedDigest {
+    identity: (u64, u64),
+    digest: [u8; 32],
+    // Keep the original opened file alive until the end of preparation so an
+    // unlinked inode cannot be recycled and mistaken for this file.
+    _file: fs::File,
+}
 
 impl ToolDigests {
     fn digest(&mut self, path: &Path) -> Result<[u8; 32], LlvmError> {
@@ -34,6 +48,23 @@ impl ToolDigests {
             .map_err(|e| unavailable(format!("read {}: {e}", path.display())))?;
         #[cfg(test)]
         instrumentation::tool_open(&file);
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            // fstat the open descriptor, never canonicalize/remember a path,
+            // infer from size/mtime, or use stat on a separate path lookup.
+            file.metadata()
+                .ok()
+                .filter(|meta| meta.is_file() && meta.ino() != 0)
+                .map(|meta| (meta.dev(), meta.ino()))
+        };
+        #[cfg(unix)]
+        if let Some(identity) = identity {
+            if let Some(entry) = self.entries.iter().find(|entry| entry.identity == identity) {
+                return Ok(entry.digest);
+            }
+        }
+        // Unknown identity (including non-Unix) retains the full content read.
         let mut h = Blake3Hasher::new();
         let mut buf = [0; 65536];
         #[cfg(test)]
@@ -53,7 +84,16 @@ impl ToolDigests {
         }
         #[cfg(test)]
         instrumentation::tool_read(bytes);
-        Ok(h.finalize())
+        let digest = h.finalize();
+        #[cfg(unix)]
+        if let Some(identity) = identity {
+            self.entries.push(OpenedDigest {
+                identity,
+                digest,
+                _file: file,
+            });
+        }
+        Ok(digest)
     }
 }
 
@@ -121,11 +161,7 @@ impl Tool {
         Ok(env::split_paths(dirs).filter(|p| p.is_absolute()).collect())
     }
 
-    pub fn jobs(
-        &self,
-        args: &[String],
-        digests: &mut ToolDigests,
-    ) -> Result<Vec<Job>, LlvmError> {
+    pub fn jobs(&self, args: &[String], digests: &mut ToolDigests) -> Result<Vec<Job>, LlvmError> {
         let out = Command::new(&self.path)
             .arg("-###")
             .args(args)
@@ -471,7 +507,6 @@ impl Drop for Scratch {
     }
 }
 
-
 /// Only unit-test instrumentation. Counts successful process launches/outputs
 /// and completed full content reads, not wall time or sensitive paths.
 #[cfg(test)]
@@ -603,11 +638,21 @@ mod m13_digest_tests {
         let mut bh = Blake3Hasher::new();
         first.identify(&mut ah);
         second.identify(&mut bh);
-        assert_ne!(ah.finalize(), bh.finalize(), "invocation spelling is part of witness");
+        assert_ne!(
+            ah.finalize(),
+            bh.finalize(),
+            "invocation spelling is part of witness"
+        );
         assert_eq!(Command::new(&first.path).status().unwrap().code(), Some(17));
-        assert_eq!(Command::new(&second.path).status().unwrap().code(), Some(29));
+        assert_eq!(
+            Command::new(&second.path).status().unwrap().code(),
+            Some(29)
+        );
         assert_eq!(counts.tool_opens, 2);
-        assert_eq!(counts.tool_reads, 1, "same-file aliases must share only content reads");
+        assert_eq!(
+            counts.tool_reads, 1,
+            "same-file aliases must share only content reads"
+        );
         assert_eq!(counts.tool_bytes, script.len() as u64);
     }
 
@@ -627,8 +672,14 @@ mod m13_digest_tests {
         symlink(&new, &link).unwrap();
         let second = Tool::resolve(link.to_str().unwrap(), &mut digests).unwrap();
         assert_eq!(first.path, second.path);
-        assert_ne!(first.digest, second.digest, "retarget to different identity needs fresh digest");
-        assert_eq!(Command::new(&second.path).status().unwrap().code(), Some(29));
+        assert_ne!(
+            first.digest, second.digest,
+            "retarget to different identity needs fresh digest"
+        );
+        assert_eq!(
+            Command::new(&second.path).status().unwrap().code(),
+            Some(29)
+        );
         let counts = instrumentation::take();
         assert_eq!(counts.tool_reads, 2);
         drop(digests);
@@ -637,9 +688,18 @@ mod m13_digest_tests {
         // after a rewrite must consume bytes instead of trusting old metadata.
         let modified_time = fs::metadata(&new).unwrap().modified().unwrap();
         fixture(&new, b"#!/bin/sh\nexit 41\n");
-        fs::File::open(&new).unwrap().set_modified(modified_time).unwrap();
-        assert_eq!(fs::metadata(&old).unwrap().len(), fs::metadata(&new).unwrap().len());
-        assert_eq!(fs::metadata(&new).unwrap().modified().unwrap(), modified_time);
+        fs::File::open(&new)
+            .unwrap()
+            .set_modified(modified_time)
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&old).unwrap().len(),
+            fs::metadata(&new).unwrap().len()
+        );
+        assert_eq!(
+            fs::metadata(&new).unwrap().modified().unwrap(),
+            modified_time
+        );
         let third = Tool::resolve(link.to_str().unwrap(), &mut ToolDigests::default()).unwrap();
         assert_ne!(third.digest, second.digest);
         assert_eq!(Command::new(&third.path).status().unwrap().code(), Some(41));

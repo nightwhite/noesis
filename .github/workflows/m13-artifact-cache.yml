@@ -44,9 +44,12 @@ jobs:
           clang-18 --version
           ld.bfd --version
           readelf --version
+      - name: Actual scoped tool digest-read counters and invocation identity
+        shell: bash
+        run: cargo test --locked --lib m13_digest -- --test-threads=1 --nocapture
       - name: Focused cache integration regressions
         shell: bash
-        run: cargo test --locked --test m13_artifact_cache -- --nocapture
+        run: cargo test --locked --test m13_artifact_cache --test content_pkg --test incremental_registry --test zero_llvm_native --test m12_rt_link -- --nocapture
       - name: Real A/A/B/B runtime upgrade (source and binary input)
         shell: bash
         run: |
