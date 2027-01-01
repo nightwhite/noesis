@@ -127,6 +127,8 @@ def build(case, lang, variant, work, tool, deadline, details):
         raise Failure("build_error", f"compiler exited {driver['exit_code']}")
     details["artifact_kind"] = executable(out)
     result, _ = invoke([str(out)], work, deadline, "program", details)
+    if result["exit_code"] < 0:
+        raise Failure("program_error", f"artifact terminated by signal {-result['exit_code']}")
     oracle = {k:result[k] for k in ("exit_code", "stdout", "stderr")}
     actual = replay.digest(oracle)
     details["actual_sha256"] = actual
@@ -199,7 +201,17 @@ def negative_control(case_id, language, workspace, timeout_s, *, tool=None):
         proc, _ = invoke(command(language,tool,work), work, deadline, "build", d)
         diag = proc["stderr"].lower()
         d["artifact_present"] = os.path.lexists(out)
-        if not (proc["exit_code"] > 0 and not d["artifact_present"] and
+        invalid_tree = case["trees"][language]["invalid"]
+        leaf, = (name for name, digest in invalid_tree.items() if case["trees"][language]["base"][name] != digest)
+        module = Path(leaf).stem
+        if language == "rust":
+            location = re.search(r"(?m)^\s*--> .*?/" + re.escape(leaf) + r":\d+:\d+", diag)
+        else:
+            # Baseline N3 lowerer namespaces imported functions; do not credit an
+            # unrelated bool/i64 error from the root or another dependency.
+            fn = "main" if module=="main" else module+"__"+module+"_fn"
+            location = f"in `fn {fn}`" in diag
+        if not (proc["exit_code"] > 0 and not d["artifact_present"] and location and
                 re.search(r"\bbool(?:ean)?\b", diag) and "i64" in diag and "expected" in diag):
             raise Failure("negative_failed", "invalid source did not yield an attributable type rejection and no artifact")
         d["ok"] = True

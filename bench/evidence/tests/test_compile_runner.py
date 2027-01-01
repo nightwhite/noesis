@@ -19,6 +19,8 @@ class CompileRunner(unittest.TestCase):
             subprocess.run(["cc",*args,"-xc","-","-o",str(self.tmp/name)],
                            input=f"int main(void){{return {14 if name=='lib' else name};}}",
                            text=True, check=True)
+        subprocess.run(["cc","-xc","-","-o",str(self.tmp/"signals")],
+                       input="#include <signal.h>\nint main(void){raise(SIGTERM);}",text=True,check=True)
         self.tool = self.tmp/"compiler"
         self.tool.write_text("""#!/usr/bin/python3
 import pathlib, sys, shutil, time
@@ -26,14 +28,16 @@ args=sys.argv[1:]; root=pathlib.Path(args[1]); out=pathlib.Path(args[-1])
 cache=pathlib.Path(args[args.index('--cache-dir')+1]); here=pathlib.Path(__file__).parent
 flag=(here/'mode').read_text(); code=(root.parent/'helper.noe').read_text()
 if 'true' in code and flag!='wrong-negative':
- print('expected i64; bool found' if flag!='unrelated' else 'linker not found', file=sys.stderr); sys.exit(1)
+ if flag=='error-with-output': shutil.copy2(here/'14',out)
+ msg={'unrelated':'linker not found','different-source':'elsewhere.rs: expected i64; bool found'}.get(flag,"error in `fn helper__helper_fn`: expected i64; bool found")
+ print(msg, file=sys.stderr); sys.exit(1)
 key='21' if 'x * 3' in code else '14'
 hit=(cache/key).exists()
 if flag=='stale': key='14'
 if flag=='wait': time.sleep(3)
 if flag=='delay': time.sleep(.08)
 if flag=='ir': out.write_text('declare i32 @main()'); out.chmod(0o755)
-elif flag!='omit': shutil.copy2(here/('lib' if flag=='dylib' else key),out)
+elif flag!='omit': shutil.copy2(here/({'dylib':'lib','signal':'signals'}.get(flag,key)),out)
 (cache/key).touch()
 print('target=x86_64-pc-linux-gnu, backend=llvm, cache='+('off' if flag=='off' else ('hit' if hit else 'miss'))+', 0 bounds checks statically eliminated')
 """)
@@ -63,14 +67,15 @@ print('target=x86_64-pc-linux-gnu, backend=llvm, cache='+('off' if flag=='off' e
     def test_stale_missing_wrong_kind_disabled_and_timeout_never_score(self):
         for fault, status, scenario in (("stale","wrong_output","warm_edit"),("omit","artifact_error","clean"),
                                         ("ir","artifact_error","clean"),("dylib","artifact_error","clean"),
-                                        ("off","cache_mismatch","clean"),("wait","build_timeout","clean")):
+                                        ("off","cache_mismatch","clean"),("wait","build_timeout","clean"),
+                                        ("signal","program_error","clean")):
             with self.subTest(fault=fault):
                 row=self.run_case(fault,scenario,.4 if fault=="wait" else 5)
                 self.assertEqual(row["status"], status, row)
                 self.assertIsNone(row["elapsed_ns"])
 
     def test_invalid_after_valid_needs_type_diagnostic_and_no_artifact(self):
-        for mode, expected in (("ok",True),("wrong-negative",False),("unrelated",False)):
+        for mode, expected in (("ok",True),("wrong-negative",False),("unrelated",False),("different-source",False),("error-with-output",False)):
             with self.subTest(mode=mode):
                 control=self.run_case(mode,control=True)
                 self.assertEqual(control["ok"], expected, control)
