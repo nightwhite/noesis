@@ -1,0 +1,72 @@
+{
+  "schema": "noesis.cache-latency/1",
+  "refs": {
+    "historical": "f355b280d8d1e2618ce0884a8791224009fdbb82",
+    "correct": "2e5c01720329fa67b04267f774e1fd6f27f65419",
+    "candidate": "2e5c01720329fa67b04267f774e1fd6f27f65419"
+  },
+  "comparison": "Noesis vs Noesis only; correct vs candidate is an A/A control, not an optimization",
+  "seed": 106,
+  "full": [
+    3,
+    30
+  ],
+  "smoke": [
+    1,
+    2
+  ],
+  "timeout_s": 120,
+  "per_process_address_limit_bytes": 2147483648,
+  "release_argv": [
+    "cargo",
+    "build",
+    "--release",
+    "--locked",
+    "--bin",
+    "noesis"
+  ],
+  "build_argv": [
+    "build",
+    "main.noe",
+    "--backend",
+    "llvm",
+    "--crate-type",
+    "bin",
+    "--cache-dir",
+    "cache",
+    "-o",
+    "out"
+  ],
+  "runtime_path": "/usr/bin:/bin",
+  "scenarios": {
+    "cold": "miss",
+    "noop": "hit",
+    "edit": "miss",
+    "off": "off"
+  },
+  "fixtures": {
+    "plain": "!N2\nfn main -> i64\n  %0:i64 = const 17\n  ret %0\nend\n",
+    "runtime": "!N2\nextern fn noesis_rt_live_allocs -> i64\nfn main -> i64\n  %0:i64 = call noesis_rt_live_allocs\n  %1:i64 = const 17\n  %2:i64 = add %0 %1\n  ret %2\nend\n"
+  },
+  "endpoints": [
+    "build_wall_ns",
+    "artifact_verified_ns"
+  ],
+  "host": "Linux x86-64, one pinned logical CPU, fixed system tool PATH, no instrumentation; full evidence requires an operator-attested dedicated idle host. Shared or virtual hosted runs are diagnostic. Only build caches cold, never OS pages.",
+  "variance": "Show order, raw differences/ratios, both side quantiles, 95% seeded paired percentile-bootstrap intervals for median difference/ratio; no exclusions, no pooling, no inference from smoke or across hosts. Independent reproduction required.",
+  "warm_p50": [
+    1.25,
+    5000000
+  ],
+  "warm_p95": [
+    1.5,
+    10000000
+  ],
+  "other_p50": [
+    1.25,
+    10000000
+  ],
+  "bootstrap_resamples": 2000,
+  "quantiles": "linear interpolation at p*(n-1)",
+  "gate": "Historical/noop per fixture: both quantiles must fit max(factor*reference, reference+additive_ns); correctness/cold,edit,off: flag p50 exceeding both limits. No other gate; no automatic merge."
+}
