@@ -827,3 +827,57 @@ fn m13_raii_headerless_public_api() {
     let cert = verify_sys_module(&parse_sys_noe(&good).unwrap()).unwrap();
     assert_eq!(cert.functions.len(), 3);
 }
+
+#[path = "fixtures/m13_scalar_match/cases.rs"]
+mod scalar_match_cases;
+
+#[test]
+fn m13_scalar_match_arm_origins() {
+    use noesis::sys::frontend::FrontendErrorKind;
+    use scalar_match_cases::{cases, Fault};
+
+    let mut wrong = Vec::new();
+    for case in cases() {
+        let loc = match case.fault {
+            Some(Fault::Unreachable) => {
+                let err = lower_n3_to_n2_with_map(&case.source).unwrap_err();
+                assert_eq!(err.kind, FrontendErrorKind::DuplicateMatchArm, "{}", case.name);
+                assert!(err.message.contains("unreachable match arm after wildcard"), "{err}");
+                err.line
+            }
+            _ => {
+                let mapped = lower_n3_to_n2_with_map(&case.source).unwrap();
+                assert_eq!(mapped.n2_source, case.snapshot.unwrap(), "{}", case.name);
+                assert_eq!(mapped.line_map.len(), mapped.n2_source.lines().count());
+                let module = parse_sys_noe(&mapped.n2_source).unwrap();
+                if let Some(Fault::Bounds) = case.fault {
+                    let err = verify_sys_module(&module).unwrap_err();
+                    assert!(err.to_string().contains("UNPROVEN BOUNDS"), "{err}");
+                    let ld = mapped.n2_source.lines().enumerate()
+                        .skip_while(|(_, s)| !s.starts_with("fn probe "))
+                        .take_while(|(_, s)| *s != "end")
+                        .find(|(_, s)| s.contains(":u64 = ld "))
+                        .expect("the real probe bounds load").0;
+                    Some(mapped.line_map[ld])
+                } else {
+                    let cert = verify_sys_module(&module).unwrap();
+                    assert_eq!(
+                        (cert.functions.len(), cert.total_eliminated_bounds_checks()),
+                        (case.functions, case.checks), "{}",
+                        case.name
+                    );
+                    continue;
+                }
+            }
+        };
+        assert_eq!(
+            case.source.lines().nth(case.line - 1).unwrap().trim(),
+            case.target.trim()
+        );
+        println!("{}: actual={loc:?} expected={} ({})", case.name, case.line, case.target);
+        if loc != Some(case.line) {
+            wrong.push((case.name, loc, case.line));
+        }
+    }
+    assert!(wrong.is_empty(), "incorrect original arm locations: {wrong:?}");
+}

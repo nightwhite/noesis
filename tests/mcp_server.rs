@@ -2218,3 +2218,82 @@ fn check_m13_async_probe(src: &str, linked: bool, line: usize, functions: usize,
     client.shutdown();
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[path = "fixtures/m13_scalar_match/cases.rs"]
+mod scalar_match_cases;
+
+#[test]
+fn m13_scalar_match_arm_entrypoints() {
+    use scalar_match_cases::{cases, Fault};
+
+    let dir = unique_tmp_dir("m13_scalar_match");
+    let entry = dir.join("main.noe");
+    let path = JsonValue::from(entry.to_str().unwrap());
+    let mut client = McpClient::spawn();
+    client.initialize_newline();
+    let mut id = 10;
+    let mut call = |args| {
+        id += 1;
+        tool_json(&client.call_tool(id, "noesis_check", JsonValue::object(args)))
+    };
+    let mut wrong = Vec::new();
+    for case in cases() {
+        let bytes = case.source.as_bytes();
+        fs::write(&entry, bytes).unwrap();
+        let h = cli_check(&entry, false);
+        let j = cli_check(&entry, true);
+        let valid = case.fault.is_none();
+        let exit = Some(i32::from(!valid));
+        assert_eq!((h.status.code(), j.status.code()), (exit, exit), "{}", case.name);
+        let r = report(&j);
+        assert_eq!(r.get("ok").unwrap().as_bool(), Some(valid));
+        assert_eq!(r.get("dialect").unwrap().as_str(), Some("!N3"));
+        assert_eq!(r.get("path").unwrap().as_str(), entry.to_str());
+        for inline in [false, true] {
+            let mut args = vec![("path", path.clone())];
+            if inline {
+                args.push(("source", case.source.as_str().into()));
+            }
+            assert_eq!(call(args.clone()), r, "{}", case.name);
+            if !valid {
+                args.push(("apply_patch", true.into()));
+                let patched = call(args);
+                assert_eq!(patched.get("patch_applied").unwrap().as_bool(), Some(false));
+                assert!(patched.get("patched_source").is_none());
+            }
+        }
+        assert_eq!(fs::read(&entry).unwrap(), bytes);
+        if let Some(snapshot) = case.snapshot {
+            let lower = Command::new(noesis_bin()).arg("lower").arg(&entry).output().unwrap();
+            assert!(lower.status.success(), "{}", case.name);
+            assert_eq!(lower.stdout, snapshot.as_bytes(), "{}", case.name);
+        }
+
+        let ds = r.get("diagnostics").unwrap().as_array().unwrap();
+        if let Some(fault) = case.fault {
+            let (code, phase, keyword) = match fault {
+                Fault::Bounds => ("E3001", "prover", "UNPROVEN BOUNDS"),
+                Fault::Unreachable => ("E1001", "parse", "unreachable match arm after wildcard"),
+            };
+            assert_eq!(ds.len(), 1);
+            assert_eq!(ds[0].get("code").unwrap().as_str(), Some(code));
+            assert_eq!(ds[0].get("phase").unwrap().as_str(), Some(phase));
+            assert!(ds[0].get("message").unwrap().as_str().unwrap().contains(keyword));
+            assert_eq!(case.source.lines().nth(case.line - 1).unwrap().trim(), case.target.trim());
+            let stderr = String::from_utf8(h.stderr).unwrap();
+            let location = format!("{}:{}:", entry.display(), case.line);
+            let actual = ds[0].get("line").unwrap().as_usize();
+            println!("{}: actual={actual:?} expected={}; stderr={stderr}", case.name, case.line);
+            if actual != Some(case.line) || !stderr.contains(&location) {
+                wrong.push((case.name, actual, case.line));
+            }
+        } else {
+            assert!(ds.is_empty());
+            assert_eq!(r.get("functions_verified").unwrap().as_usize(), Some(case.functions));
+            assert_eq!(r.get("eliminated_bounds_checks").unwrap().as_usize(), Some(case.checks));
+        }
+    }
+    client.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(wrong.is_empty(), "incorrect original CLI/MCP arm locations: {wrong:?}");
+}

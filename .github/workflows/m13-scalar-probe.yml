@@ -1,0 +1,24 @@
+# Temporary test-only fixture probe; no production code is changed in the PR.
+name: M13 scalar-match RED and private-view decision
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  prove:
+    if: github.head_ref == 'dot/m13-140'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Direct original-coordinate RED
+        run: cargo test --locked --test n3_frontend m13_scalar_match_arm_origins -- --exact --nocapture
+      - name: Real CLI and MCP original-coordinate RED
+        if: always()
+        run: cargo test --locked --test mcp_server m13_scalar_match_arm_entrypoints -- --exact --nocapture
+      - name: Test-only private view through actual lexer, bridge and prover
+        if: always()
+        run: |
+          cat tests/fixtures/m13_scalar_match/design_probe.inc >> src/sys/frontend/n3_types.rs
+          cargo test --locked --lib m13_scalar_match_private_view_probe -- --nocapture
