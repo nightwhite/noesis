@@ -737,8 +737,8 @@ impl WebDevServer {
         let watch_dir = project_dir.clone();
         let watch_dist = temp_dist.clone();
 
+        let mut last_sig = compute_dir_fingerprint(&watch_dir);
         let watcher_thread = thread::spawn(move || {
-            let mut last_sig = compute_dir_fingerprint(&watch_dir);
             while !stop_watch.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(35));
                 if stop_watch.load(Ordering::Relaxed) {
