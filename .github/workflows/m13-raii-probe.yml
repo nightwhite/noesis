@@ -15,6 +15,16 @@ jobs:
         run: |
           cargo fmt --all
           git diff --no-color --no-ext-diff -- '*.rs'
+      - name: Baseline headerless public API
+        run: |
+          git fetch --no-tags origin c443ce9c070976ca0f18f8f085b4a876356b7c14
+          base="$RUNNER_TEMP/raii-headerless-baseline"
+          git worktree add --detach "$base" c443ce9c070976ca0f18f8f085b4a876356b7c14
+          cp tests/n3_frontend.rs "$base/tests/"
+          cp -r tests/fixtures/m13_raii_origins "$base/tests/fixtures/"
+          cargo test --locked --manifest-path "$base/Cargo.toml" --test n3_frontend m13_raii_headerless_public_api -- --exact --nocapture
+      - name: Candidate headerless public API
+        run: cargo test --locked --test n3_frontend m13_raii_headerless_public_api -- --exact --nocapture
       - name: Direct source map
         run: cargo test --locked --test n3_frontend m13_raii_map_ -- --nocapture
       - name: CLI and MCP source locations

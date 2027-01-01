@@ -710,17 +710,27 @@ fn m13_raii_map_minimal() {
     for (prefix, expected) in [("", 8), ("// leading comment\n\n", 10)] {
         let src = format!("{prefix}{template}");
         let out = lower_n3_to_n2_with_map(&src).unwrap();
-        assert_eq!(out.n2_source, include_str!("fixtures/m13_raii_origins/solo.n2"));
+        assert_eq!(
+            out.n2_source,
+            include_str!("fixtures/m13_raii_origins/solo.n2")
+        );
         let module = parse_sys_noe(&out.n2_source).unwrap();
         let err = verify_sys_module(&module).unwrap_err();
         assert!(err.to_string().contains("UNPROVEN BOUNDS"), "{err}");
         let good = lower_n3_to_n2_with_map(&src.replace("ret a[i]", "ret 0")).unwrap();
         let cert = verify_sys_module(&parse_sys_noe(&good.n2_source).unwrap()).unwrap();
         assert_eq!(cert.functions.len(), 3);
-        let load = out.n2_source.lines().position(|s| s.contains(":u64 = ld ")).unwrap();
+        let load = out
+            .n2_source
+            .lines()
+            .position(|s| s.contains(":u64 = ld "))
+            .unwrap();
         assert_eq!(out.line_map[load], expected);
         assert_eq!(out.line_map.len(), out.n2_source.lines().count());
-        assert!(out.line_map.iter().all(|n| (1..=src.lines().count()).contains(n)));
+        assert!(out
+            .line_map
+            .iter()
+            .all(|n| (1..=src.lines().count()).contains(n)));
     }
 }
 
@@ -728,9 +738,15 @@ fn m13_raii_map_minimal() {
 fn m13_raii_map_expansions() {
     let src = include_str!("fixtures/m13_raii_origins/cleanup.noe");
     let output = lower_n3_to_n2_with_map(src).unwrap();
-    assert_eq!(output.n2_source, include_str!("fixtures/m13_raii_origins/cleanup.n2"));
+    assert_eq!(
+        output.n2_source,
+        include_str!("fixtures/m13_raii_origins/cleanup.n2")
+    );
     let cert = verify_sys_module(&parse_sys_noe(&output.n2_source).unwrap()).unwrap();
-    assert_eq!((cert.functions.len(), cert.total_eliminated_bounds_checks()), (2, 1));
+    assert_eq!(
+        (cert.functions.len(), cert.total_eliminated_bounds_checks()),
+        (2, 1)
+    );
     // Exercise an explicit return snapshot, natural branch cleanup, first literal
     // deduplication and each runtime declaration's first requiring construct.
     let mut expected = vec![2, 3, 9, 10, 6, 5, 6, 7, 8, 9, 7, 10, 10, 10, 5];
@@ -748,22 +764,43 @@ fn m13_raii_map_expansions() {
 #[test]
 fn m13_raii_map_composite_and_errors() {
     let src = include_str!("fixtures/m13_raii_origins/solo.noe");
-    let composite = src.replace("fn label_len", "struct Pair { x: u64 }\nfn label_len")
-        .replace("    ret a[i]", "    let pair = Pair { x: 7 }\n    ret a[i] + pair.x");
+    let composite = src
+        .replace("fn label_len", "struct Pair { x: u64 }\nfn label_len")
+        .replace(
+            "    ret a[i]",
+            "    let pair = Pair { x: 7 }\n    ret a[i] + pair.x",
+        );
     let physical = src.replace("\"x\"", "\"x\\\ny\"");
     for (input, snapshot, expected, checks) in [
-        (composite, include_str!("fixtures/m13_raii_origins/composite.n2"), 10, 1),
-        (physical, include_str!("fixtures/m13_raii_origins/physical.n2"), 9, 3),
+        (
+            composite,
+            include_str!("fixtures/m13_raii_origins/composite.n2"),
+            10,
+            1,
+        ),
+        (
+            physical,
+            include_str!("fixtures/m13_raii_origins/physical.n2"),
+            9,
+            3,
+        ),
     ] {
         let out = lower_n3_to_n2_with_map(&input).unwrap();
         assert_eq!(out.n2_source, snapshot);
-        let load = out.n2_source.lines().position(|s| s.contains(":u64 = ld ")).unwrap();
+        let load = out
+            .n2_source
+            .lines()
+            .position(|s| s.contains(":u64 = ld "))
+            .unwrap();
         assert_eq!(out.line_map[load], expected);
         let err = verify_sys_module(&parse_sys_noe(&out.n2_source).unwrap()).unwrap_err();
         assert!(err.to_string().contains("UNPROVEN BOUNDS"));
         let good = lower_n3_to_n2_with_map(&input.replace("ret a[i]", "ret 0")).unwrap();
         let cert = verify_sys_module(&parse_sys_noe(&good.n2_source).unwrap()).unwrap();
-        assert_eq!((cert.functions.len(), cert.total_eliminated_bounds_checks()), (3, checks));
+        assert_eq!(
+            (cert.functions.len(), cert.total_eliminated_bounds_checks()),
+            (3, checks)
+        );
     }
 
     for (statement, keyword) in [("ret )", "in expression"), ("guard true", "comparison")] {
@@ -771,4 +808,16 @@ fn m13_raii_map_composite_and_errors() {
         assert_eq!(err.line, Some(8), "{err:?}");
         assert!(err.message.contains(keyword), "{err:?}");
     }
+}
+
+#[test]
+fn m13_raii_headerless_public_api() {
+    let solo = include_str!("fixtures/m13_raii_origins/solo.noe");
+    let src = format!("// an implicit module\n\n{}", solo.strip_prefix("!N3\n").unwrap());
+    let expected = include_str!("fixtures/m13_raii_origins/solo.n2");
+    let mapped = lower_n3_to_n2_with_map(&src).expect("headerless RAII previously lowered");
+    assert_eq!(mapped.n2_source, expected);
+    assert_eq!(lower_n3_to_n2(&src).unwrap(), expected);
+    let good = lower_n3_to_n2(&src.replace("ret a[i]", "ret 0")).unwrap();
+    assert_eq!(verify_sys_module(&parse_sys_noe(&good).unwrap()).unwrap().functions.len(), 3);
 }

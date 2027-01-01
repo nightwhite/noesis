@@ -1209,7 +1209,10 @@ impl Parser {
         }
         Ok(ImplBlock {
             line,
-            close_line: self.toks[self.i - 1].line, target, methods })
+            close_line: self.toks[self.i - 1].line,
+            target,
+            methods,
+        })
     }
 
     fn parse_impl_method(&mut self) -> Result<ImplMethod, FrontendError> {
@@ -1345,7 +1348,10 @@ impl Parser {
             }
             stmts.push(self.parse_stmt()?);
         }
-        Ok(Block { stmts, close_line: self.toks[self.i - 1].line })
+        Ok(Block {
+            stmts,
+            close_line: self.toks[self.i - 1].line,
+        })
     }
 
     fn parse_expr_no_struct(&mut self) -> Result<Expr, FrontendError> {
@@ -1366,7 +1372,10 @@ impl Parser {
 
     fn parse_stmt(&mut self) -> Result<Stmt, FrontendError> {
         let line = self.cur().line;
-        Ok(Stmt { line, kind: self.parse_stmt_kind()? })
+        Ok(Stmt {
+            line,
+            kind: self.parse_stmt_kind()?,
+        })
     }
 
     fn parse_stmt_kind(&mut self) -> Result<StmtKind, FrontendError> {
@@ -1460,9 +1469,19 @@ impl Parser {
                 self.skip_nl();
                 if self.is_ident("if") {
                     let nested = self.parse_stmt()?;
-                    let StmtKind::If { then_b, else_b, .. } = &nested.kind else { unreachable!() };
-                    let close_line = else_b.as_ref().map_or(then_b.close_line, |(_, b)| b.close_line);
-                    Some((else_line, Block { stmts: vec![nested], close_line }))
+                    let StmtKind::If { then_b, else_b, .. } = &nested.kind else {
+                        unreachable!()
+                    };
+                    let close_line = else_b
+                        .as_ref()
+                        .map_or(then_b.close_line, |(_, b)| b.close_line);
+                    Some((
+                        else_line,
+                        Block {
+                            stmts: vec![nested],
+                            close_line,
+                        },
+                    ))
                 } else {
                     Some((else_line, self.parse_block()?))
                 }
@@ -2053,12 +2072,15 @@ impl Parser {
             let stmt_line = e.line;
             if self.match_op("=") {
                 let rhs = self.parse_expr_with_struct()?;
-                ArmBody::Stmt(Box::new(Stmt {line: stmt_line, kind: StmtKind::Assign {
-                    lhs: e,
-                    op: None,
-                    rhs,
-                    line,
-                }}))
+                ArmBody::Stmt(Box::new(Stmt {
+                    line: stmt_line,
+                    kind: StmtKind::Assign {
+                        lhs: e,
+                        op: None,
+                        rhs,
+                        line,
+                    },
+                }))
             } else {
                 let compound_ops = ["+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "<<=", ">>="];
                 let mut found = None;
@@ -2070,12 +2092,15 @@ impl Parser {
                 }
                 if let Some(op) = found {
                     let rhs = self.parse_expr_with_struct()?;
-                    ArmBody::Stmt(Box::new(Stmt {line: stmt_line, kind: StmtKind::Assign {
-                        lhs: e,
-                        op: Some(op),
-                        rhs,
-                        line,
-                    }}))
+                    ArmBody::Stmt(Box::new(Stmt {
+                        line: stmt_line,
+                        kind: StmtKind::Assign {
+                            lhs: e,
+                            op: Some(op),
+                            rhs,
+                            line,
+                        },
+                    }))
                 } else {
                     ArmBody::Expr(e)
                 }
@@ -2258,7 +2283,10 @@ impl ModuleLowerer {
             let vis = if s.pub_vis { "pub " } else { "" };
             out.push(&format!("{vis}struct {} {{", s.name), Some(s.line));
             for (fname, fty, line) in &s.fields {
-                out.push(&format!("    {fname}: {},", lower_type_str(fty)), Some(*line));
+                out.push(
+                    &format!("    {fname}: {},", lower_type_str(fty)),
+                    Some(*line),
+                );
             }
             out.push("}", Some(s.close_line));
             body_sections.push(out);
@@ -2274,7 +2302,10 @@ impl ModuleLowerer {
                 } else {
                     let ptys: Vec<String> =
                         v.payload_tys.iter().map(|t| lower_type_str(t)).collect();
-                    out.push(&format!("    {}({}),", v.name, ptys.join(", ")), Some(v.line));
+                    out.push(
+                        &format!("    {}({}),", v.name, ptys.join(", ")),
+                        Some(v.line),
+                    );
                 }
             }
             out.push("}", Some(e.close_line));
@@ -2312,7 +2343,9 @@ impl ModuleLowerer {
                 };
                 out.push(&header, Some(m.line));
                 let body_lines = fl.lower_fn_body(&m.body, 2)?;
-                for (line, origin) in body_lines { out.push(&line, Some(origin)); }
+                for (line, origin) in body_lines {
+                    out.push(&line, Some(origin));
+                }
                 out.push("    }", Some(m.body.close_line));
             }
             out.push("}", Some(imp.close_line));
@@ -2341,7 +2374,9 @@ impl ModuleLowerer {
             let mut out = RaiiRewrite::default();
             out.push(&header, Some(f.line));
             let body_lines = fl.lower_fn_body(&f.body, 1)?;
-            for (line, origin) in body_lines { out.push(&line, Some(origin)); }
+            for (line, origin) in body_lines {
+                out.push(&line, Some(origin));
+            }
             out.push("}", Some(f.body.close_line));
             body_sections.push(out);
         }
@@ -2362,11 +2397,14 @@ impl ModuleLowerer {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            final_out.push(&format!(
-                "extern fn {}({p_str}) -> {}",
-                ef.name,
-                lower_type_str(&ef.ret_ty)
-            ), Some(ef.line));
+            final_out.push(
+                &format!(
+                    "extern fn {}({p_str}) -> {}",
+                    ef.name,
+                    lower_type_str(&ef.ret_ty)
+                ),
+                Some(ef.line),
+            );
         }
         for (sym, line) in &self.needed_externs {
             if self.existing_externs.contains(sym) {
@@ -2383,7 +2421,10 @@ impl ModuleLowerer {
         for (name, bs, line) in &self.lit_defs {
             final_out.push("", None);
             final_out.push(&format!("fn {name}() -> i64 {{"), Some(*line));
-            final_out.push(&format!("    ret __noesis_str_from_lit({})", encode_str_literal(bs)), Some(*line));
+            final_out.push(
+                &format!("    ret __noesis_str_from_lit({})", encode_str_literal(bs)),
+                Some(*line),
+            );
             final_out.push("}", Some(*line));
         }
         Ok(final_out)
@@ -2696,13 +2737,7 @@ impl<'a> FnLowerer<'a> {
                 // RAII Strings or temporary Strings.
                 if let ExprKind::Match { scrutinee, arms } = &expr.kind {
                     if self.match_needs_stmt_lowering(arms, annotated_ty.as_ref()) {
-                        return self.lower_match_binding(
-                            name,
-                            line,
-                            annotated_ty,
-                            scrutinee,
-                            arms,
-                        );
+                        return self.lower_match_binding(name, line, annotated_ty, scrutinee, arms);
                     }
                 }
 
@@ -2808,7 +2843,12 @@ impl<'a> FnLowerer<'a> {
                 }
                 Ok(false)
             }
-            StmtKind::Assign { lhs, op, rhs, line: error_line } => {
+            StmtKind::Assign {
+                lhs,
+                op,
+                rhs,
+                line: error_line,
+            } => {
                 // Check for reassignment of an owned RAII `var` (including `s += "!"`)
                 if let ExprKind::Var(vname) = &lhs.kind {
                     if let Some(entry) = self.lookup_var(vname).cloned() {
@@ -2890,7 +2930,10 @@ impl<'a> FnLowerer<'a> {
                 let hv = self.lower_expr(hi, &mut temps)?;
                 let iv_low = self.alloc_local_name(iv);
                 let kw = if *par { "par for" } else { "for" };
-                self.emit_line(line, format!("{kw} {iv_low} in {}..{} {{", lv.code, hv.code));
+                self.emit_line(
+                    line,
+                    format!("{kw} {iv_low} in {}..{} {{", lv.code, hv.code),
+                );
                 self.indent += 1;
                 self.scopes.push(Scope::new(true));
                 if let Some(scope) = self.scopes.last_mut() {
@@ -2932,7 +2975,8 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     // Condition materialized temporaries: move condition inside `while true`
                     // so temporaries are allocated and dropped on EVERY iteration!
-                    let cond_prelude: Vec<(String, usize)> = self.out.drain(saved_out_len..).collect();
+                    let cond_prelude: Vec<(String, usize)> =
+                        self.out.drain(saved_out_len..).collect();
                     self.emit_line(line, "while true {".to_string());
                     self.indent += 1;
                     for (pl, origin) in cond_prelude {
@@ -3035,21 +3079,28 @@ impl<'a> FnLowerer<'a> {
                                     if entry.owned_local && !entry.moved_or_consumed {
                                         // Move `entry.lowered` out WITHOUT dropping it!
                                         let ret_snap = self.fresh_tmp("ret");
-                                        self.emit_line(line, format!(
-                                            "let {ret_snap}: i64 = {}",
-                                            entry.lowered
-                                        ));
-                                        self.emit_scope_cleanups_from(0, Some(&entry.lowered), line)?;
+                                        self.emit_line(
+                                            line,
+                                            format!("let {ret_snap}: i64 = {}", entry.lowered),
+                                        );
+                                        self.emit_scope_cleanups_from(
+                                            0,
+                                            Some(&entry.lowered),
+                                            line,
+                                        )?;
                                         self.emit_line(line, format!("ret {ret_snap}"));
                                         return Ok(true);
                                     } else if kind == RaiiKind::String {
                                         // Returning a borrowed String param -> clone for caller!
                                         self.ml.require_extern("noesis_str_clone", line);
                                         let ret_snap = self.fresh_tmp("ret");
-                                        self.emit_line(line, format!(
-                                            "let {ret_snap}: i64 = noesis_str_clone({})",
-                                            entry.lowered
-                                        ));
+                                        self.emit_line(
+                                            line,
+                                            format!(
+                                                "let {ret_snap}: i64 = noesis_str_clone({})",
+                                                entry.lowered
+                                            ),
+                                        );
                                         self.emit_scope_cleanups_from(0, None, line)?;
                                         self.emit_line(line, format!("ret {ret_snap}"));
                                         return Ok(true);
@@ -3077,7 +3128,10 @@ impl<'a> FnLowerer<'a> {
                             self.emit_line(line, "ret".to_string());
                         } else {
                             let ret_snap = self.fresh_tmp("ret");
-                            self.emit_line(line, format!("let {ret_snap}: {rty_low} = {}", val.code));
+                            self.emit_line(
+                                line,
+                                format!("let {ret_snap}: {rty_low} = {}", val.code),
+                            );
                             self.drop_stmt_temps(&temps, line);
                             self.emit_scope_cleanups_from(0, None, line)?;
                             self.emit_line(line, format!("ret {ret_snap}"));
@@ -3391,7 +3445,12 @@ impl<'a> FnLowerer<'a> {
         Ok(false)
     }
 
-    fn ensure_owned_for_target(&mut self, val: &LoweredExpr, target_ty: &N3Ty, line: usize) -> String {
+    fn ensure_owned_for_target(
+        &mut self,
+        val: &LoweredExpr,
+        target_ty: &N3Ty,
+        line: usize,
+    ) -> String {
         if !val.owned && target_ty.raii_kind() == Some(RaiiKind::String) {
             self.ml.require_extern("noesis_str_clone", line);
             format!("noesis_str_clone({})", val.code)
@@ -3450,7 +3509,11 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
-        let close_line = match &arm.body { ArmBody::Block(block) => block.close_line, ArmBody::Stmt(st) => st.line, ArmBody::Expr(e) => e.line };
+        let close_line = match &arm.body {
+            ArmBody::Block(block) => block.close_line,
+            ArmBody::Stmt(st) => st.line,
+            ArmBody::Expr(e) => e.line,
+        };
         let term = match &arm.body {
             ArmBody::Block(stmts) => self.lower_stmts(&stmts.stmts)?,
             ArmBody::Stmt(st) => self.lower_stmt(st)?,
@@ -4559,7 +4622,9 @@ fn exercise(flag: bool) {
         let out = desugar_n3_std_raii_with_map(src).unwrap();
         assert_eq!(out.text.lines().count(), out.input_lines.len());
         let origins = |needle: &str| {
-            out.text.lines().zip(&out.input_lines)
+            out.text
+                .lines()
+                .zip(&out.input_lines)
                 .filter_map(|(s, line)| (s.trim() == needle).then_some(*line))
                 .collect::<Vec<_>>()
         };

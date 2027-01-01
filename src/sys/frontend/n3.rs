@@ -55,15 +55,26 @@ pub fn lower_n3_to_n2_with_map(src: &str) -> Result<N3LowerOutput, FrontendError
     let rewritten = super::n3_std_raii::desugar_n3_std_raii_with_map(src)?;
     let count = src.lines().count();
     if rewritten.input_lines.len() != rewritten.text.lines().count()
-        || rewritten.input_lines.iter().flatten().any(|line| !(1..=count).contains(line))
+        || rewritten
+            .input_lines
+            .iter()
+            .flatten()
+            .any(|line| !(1..=count).contains(line))
     {
         return Err(inconsistent_raii_map());
     }
-    compose_raii_origins(lower_after_raii(&rewritten.text), &rewritten.input_lines, count)
+    compose_raii_origins(
+        lower_after_raii(&rewritten.text),
+        &rewritten.input_lines,
+        count,
+    )
 }
 
 fn inconsistent_raii_map() -> FrontendError {
-    FrontendError::new(FrontendErrorKind::ParseError, "internal: inconsistent N3 RAII source map")
+    FrontendError::new(
+        FrontendErrorKind::ParseError,
+        "internal: inconsistent N3 RAII source map",
+    )
 }
 
 fn compose_raii_origins(
@@ -72,7 +83,8 @@ fn compose_raii_origins(
     original_line_count: usize,
 ) -> Result<N3LowerOutput, FrontendError> {
     let origin = |line: usize| {
-        let mapped = line.checked_sub(1)
+        let mapped = line
+            .checked_sub(1)
             .and_then(|index| input_lines.get(index))
             .copied()
             .ok_or_else(inconsistent_raii_map)?;
@@ -2821,13 +2833,17 @@ mod raii_origin_tests {
     fn m13_raii_composition_rejects_missing_origin() {
         let origins = [Some(5), None, Some(0)];
         for line in [0, 2, 3, 4] {
-            let output = N3LowerOutput { n2_source: "!N2\n".into(), line_map: vec![line] };
+            let output = N3LowerOutput {
+                n2_source: "!N2\n".into(),
+                line_map: vec![line],
+            };
             let error = compose_raii_origins(Ok(output), &origins, 5).unwrap_err();
             assert_eq!(error.line, None);
             assert!(error.message.contains("inconsistent"));
         }
         for (line, inconsistent) in [(2, false), (4, true)] {
-            let input = FrontendError::at_line(FrontendErrorKind::ParseError, line, "parse failure");
+            let input =
+                FrontendError::at_line(FrontendErrorKind::ParseError, line, "parse failure");
             let error = compose_raii_origins(Err(input), &origins, 5).unwrap_err();
             assert_eq!(error.line, None);
             assert_eq!(error.message.contains("inconsistent"), inconsistent);
