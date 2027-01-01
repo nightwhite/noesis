@@ -568,3 +568,116 @@ fn memory_only_query_revalidates_without_relinking_unchanged_recipe() {
         "unchanged recipe was linked twice"
     );
 }
+
+#[test]
+fn equivalent_platform_library_directory_alias_is_not_a_custom_search_path() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = Temp::new("libalias");
+    let dir = &tmp.0;
+    let detected = noesis::nir::llvm::detect_llvm_clang().unwrap();
+    let clang = path_tool(&detected);
+    let query = Command::new(&clang)
+        .args(["--target=x86_64-pc-linux-gnu", "-print-search-dirs"])
+        .env_remove("LIBRARY_PATH")
+        .output()
+        .unwrap();
+    assert!(query.status.success());
+    let report = String::from_utf8(query.stdout).unwrap();
+    let default_dirs: Vec<_> = env::split_paths(
+        report
+            .lines()
+            .find_map(|line| line.strip_prefix("libraries: ="))
+            .unwrap(),
+    )
+    .filter(|p| p.is_absolute())
+    .collect();
+    // Report both the selected driver's effective link paths and the resolved
+    // front-end's platform defaults: aliases can differ by installation spelling.
+    let trace = Command::new(&detected)
+        .args([
+            "--target=x86_64-pc-linux-gnu",
+            "-###",
+            "-x",
+            "ir",
+            "-",
+            "-o",
+            "noesis-executable-output",
+        ])
+        .output()
+        .unwrap();
+    assert!(trace.status.success());
+    println!("resolved frontend: {}", clang.display());
+    for path in &default_dirs {
+        println!(
+            "frontend default {} -> {:?}",
+            path.display(),
+            path.canonicalize()
+        );
+    }
+    for arg in String::from_utf8(trace.stderr).unwrap().split_whitespace() {
+        if let Some(path) = arg.strip_prefix("\"-L").and_then(|s| s.strip_suffix('"')) {
+            println!(
+                "driver library {} -> {:?}",
+                path,
+                Path::new(path).canonicalize()
+            );
+        }
+    }
+    let platform_dir = default_dirs
+        .iter()
+        .find_map(|p| p.canonicalize().ok().filter(|p| p.is_dir()))
+        .unwrap();
+    let alias = dir.join("library-alias");
+    symlink(&platform_dir, &alias).unwrap();
+    wrapper(
+        &dir.join("clang-18"),
+        "#!/bin/sh\nexec \"$TEST_CLANG\" \"$@\" \"-L$TEST_LIBRARY_DIR\"\n",
+    );
+    fs::write(dir.join("probe.noe"), SOURCE).unwrap();
+    let mut paths = vec![dir.clone()];
+    paths.extend(env::split_paths(&env::var_os("PATH").unwrap()));
+    let path = env::join_paths(paths).unwrap();
+    let build = || {
+        Command::new(env!("CARGO_BIN_EXE_noesis"))
+            .current_dir(dir)
+            .env("PATH", &path)
+            .env("TEST_CLANG", &clang)
+            .env("TEST_LIBRARY_DIR", &alias)
+            .args([
+                "build",
+                "probe.noe",
+                "--backend",
+                "llvm",
+                "--crate-type",
+                "bin",
+                "--cache-dir",
+                "cache",
+                "-o",
+                "out",
+            ])
+            .output()
+            .unwrap()
+    };
+    for expected in ["cache=miss", "cache=hit"] {
+        let result = build();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains(expected));
+        assert_eq!(
+            Command::new(dir.join("out")).status().unwrap().code(),
+            Some(17)
+        );
+    }
+    fs::remove_file(&alias).unwrap();
+    symlink(dir, &alias).unwrap();
+    let rejected = build();
+    assert!(
+        !rejected.status.success(),
+        "retargeted library alias was accepted"
+    );
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("library search directory"));
+}
