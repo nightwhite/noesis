@@ -61,3 +61,41 @@ int ftruncate(int fd, off_t offset) {
     }
     return syscall(SYS_ftruncate, fd, offset);
 }
+
+/* glibc-only HTTP allocation injection. Arm after the real socket receive,
+ * never during startup/replay. The two test requests use distinct lengths so
+ * only the key slice or the GET value copy has the selected allocation size.
+ * This is a separate process with a test-owned WAL, not a production switch.
+ */
+#if defined(__GLIBC__)
+#include <sys/socket.h>
+
+extern void *__libc_malloc(size_t);
+static size_t alloc_size;
+static int alloc_done;
+
+ssize_t recv(int fd, void *buf, size_t len, int flags) {
+    ssize_t n = recvfrom(fd, buf, len, flags, NULL, NULL);
+    if (n > 0 && !alloc_done) {
+        const char *fault = getenv("M13_WAL_FAULT"), *path = getenv("M13_WAL_PATH");
+        const char *size = getenv("M13_WAL_ALLOC_SIZE");
+        struct stat st;
+        if (fault && !strcmp(fault, "allocation") && size && path &&
+            !stat(path, &st) && S_ISREG(st.st_mode)) {
+            alloc_size = (size_t)strtoul(size, NULL, 10);
+        }
+    }
+    return n;
+}
+
+void *malloc(size_t n) {
+    if (alloc_size && n == alloc_size && !alloc_done) {
+        alloc_done = 1;
+        alloc_size = 0;
+        fired('A');
+        errno = ENOMEM;
+        return NULL;
+    }
+    return __libc_malloc(n);
+}
+#endif

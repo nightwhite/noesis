@@ -27,3 +27,8 @@ fn wal_abi_commit_results() { suite("commit-results"); }
 fn wal_recovery_prefix() { suite("recovery"); }
 #[test]
 fn wal_allocation_before_commit_and_during_replay() { suite("allocation"); }
+
+#[test]
+fn wal_read_allocation_results_are_ambiguous() {
+    suite("read-allocation");
+}

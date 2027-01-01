@@ -12,6 +12,8 @@
 
 int64_t noesis_str_new(const uint8_t *, size_t);
 int64_t noesis_str_eq(int64_t, int64_t);
+int64_t noesis_str_slice(int64_t, int64_t, int64_t);
+int64_t noesis_kv_has(int64_t, int64_t);
 int64_t noesis_kv_open(int64_t);
 int64_t noesis_kv_put(int64_t, int64_t, int64_t);
 int64_t noesis_kv_del(int64_t, int64_t);
@@ -149,6 +151,31 @@ static void repair(const char *op, const char *fault, const char *cut) {
     assert(put(db, "after", "ok") == 0);
     /* No close: the driver waits for _exit before independently reopening. */
 }
+/* The old ABI aliases allocation failure with "absent". Characterize the
+ * raw API without changing it: the HTTP route must guard these null handles. */
+static void read_allocations(void) {
+    const char *name = "slice-probe-key";
+    const char *route = "/api/kv/slice-probe-key";
+    int64_t db = open_db(), key = str(name), req_path = str(route);
+    assert(db && key && req_path && put(db, name, old) == 0);
+    off_t before = length();
+    fail_size = strlen(name) + 1;
+    int64_t missing_key = noesis_str_slice(req_path, 8, strlen(route));
+    assert(alloc_fired == 1 && missing_key == 0);
+    assert(noesis_kv_has(db, missing_key) == 0);
+    assert(noesis_kv_del(db, missing_key) == 0);
+    assert(noesis_kv_has(db, key) == 1);
+    fail_size = strlen(old) + 1;
+    assert(noesis_kv_get(db, key) == 0 && alloc_fired == 2);
+    assert(noesis_kv_has(db, key) == 1 && length() == before);
+    check(db, name, old);
+    noesis_kv_close(db);
+    db = open_db();
+    assert(db);
+    check(db, name, old);
+    noesis_kv_close(db);
+}
+
 static void run(const char *self, const char *shim, const char *stage,
                 const char *a, const char *b, const char *c) {
     unlink(path);
@@ -171,6 +198,7 @@ int main(int argc, char **argv) {
     if (argc == 6 && !strcmp(argv[1], "child")) {
         path = getenv("M13_WAL_PATH"); events = getenv("M13_WAL_EVENTS");
         if (!strcmp(argv[2], "mutation")) mutation(argv[3], argv[4], argv[5]);
+        else if (!strcmp(argv[2], "read-allocation")) read_allocations();
         else repair(argv[3], argv[4], argv[5]);
         _exit(0);
     }
@@ -191,6 +219,8 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[1], "allocation")) {
         for (size_t i=1; i<3; i++) run(argv[0], argv[3], "mutation", ops[i], "alloc", "");
         run(argv[0], argv[3], "repair", "PUT", "alloc", "none");
+    } else if (!strcmp(argv[1], "read-allocation")) {
+        run(argv[0], argv[3], "read-allocation", "-", "-", "-");
     } else {
         assert(!strcmp(argv[1], "recovery"));
         const char *cuts[] = {"header","payload","crc"}, *faults[] = {"healthy","truncate","sync"};

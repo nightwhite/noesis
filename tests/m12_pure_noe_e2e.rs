@@ -259,21 +259,20 @@ fn m12_5_pure_noe_standalone_backend_service_persistence_benchmark_and_ts_contra
     let _ = fs::remove_dir_all(&work);
 }
 
-// SIGKILL tests process death only; the host, filesystem and caches survive.
 #[cfg(target_os = "linux")]
-#[test]
-fn wal_http_status_and_process_kill() {
-    use std::os::unix::process::ExitStatusExt;
-    struct Server(Child);
-    impl Drop for Server {
+struct WalServer(Child);
+#[cfg(target_os = "linux")]
+impl Drop for WalServer {
         fn drop(&mut self) {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
     }
-    impl Server {
+#[cfg(target_os = "linux")]
+impl WalServer {
         fn kill_and_wait(&mut self) {
             self.0.kill().unwrap();
+            use std::os::unix::process::ExitStatusExt;
             assert_eq!(self.0.wait().unwrap().signal(), Some(9));
         }
         fn require_stopped(&mut self) {
@@ -286,17 +285,26 @@ fn wal_http_status_and_process_kill() {
         }
     }
 
+#[cfg(target_os = "linux")]
+fn build_wal_http_fixture(exe: &Path, shim: &Path) {
+    let build = Command::new(env!("CARGO_BIN_EXE_noesis"))
+        .args(["build","examples/pure_noe_server/main.noe","--backend","llvm","--crate-type","bin","-o"])
+        .arg(exe).output().unwrap();
+    assert!(build.status.success(), "{}",String::from_utf8_lossy(&build.stderr));
+    assert!(Command::new("cc").args(["-std=c11","-O2","-Wall","-Wextra","-Werror","-fPIC","-shared",
+            "tests/fixtures/m13_wal/io_fault.c","-o"]).arg(shim).status().unwrap().success());
+}
+
+// SIGKILL tests process death only; the host, filesystem and caches survive.
+#[cfg(target_os = "linux")]
+#[test]
+fn wal_http_status_and_process_kill() {
     let dir = fresh_dir("wal_kill");
     let exe = dir.join("server");
     let db = dir.join("store.nkv");
     let shim = dir.join("io_fault.so");
     let events = dir.join("events");
-    let build = Command::new(env!("CARGO_BIN_EXE_noesis"))
-        .args(["build","examples/pure_noe_server/main.noe","--backend","llvm","--crate-type","bin","-o"])
-        .arg(&exe).output().unwrap();
-    assert!(build.status.success(), "{}",String::from_utf8_lossy(&build.stderr));
-    assert!(Command::new("cc").args(["-std=c11","-O2","-Wall","-Wextra","-Werror","-fPIC","-shared",
-            "tests/fixtures/m13_wal/io_fault.c","-o"]).arg(&shim).status().unwrap().success());
+    build_wal_http_fixture(&exe, &shim);
     let spawn = |fault: Option<&str>| {
         let mut command = Command::new(&exe);
         if let Some(mode) = fault {
@@ -304,7 +312,7 @@ fn wal_http_status_and_process_kill() {
                 .env("M13_WAL_EVENTS",&events).env("M13_WAL_FAULT",mode);
         }
         let (child,port,stdout) = spawn_server_command(command,&db);
-        (Server(child),port,stdout)
+        (WalServer(child),port,stdout)
     };
     let get = |port: u16, path: &str| http_req(port,"GET",path,"");
     let key = "/api/kv/keep";
@@ -345,11 +353,70 @@ fn wal_http_status_and_process_kill() {
     child.kill_and_wait();
 
     // An unsuccessful open/recovery must not turn the entire database into apparent 404s.
-    let mut startup = Server(Command::new(&exe).arg(&dir).arg("0")
+    let mut startup = WalServer(Command::new(&exe).arg(&dir).arg("0")
         .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap());
     startup.require_stopped();
     let mut stdout = String::new();
     startup.0.stdout.take().unwrap().read_to_string(&mut stdout).unwrap();
     assert!(stdout.trim().is_empty(), "published port or success output despite failed open");
     fs::remove_dir_all(dir).unwrap();
+}
+
+// These use glibc's malloc entry point in the test-only LD_PRELOAD fixture.
+// The C signatures still alias null/absent and allocation error; the service
+// must not misrepresent either failed allocation as success or a missing key.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn wal_http_allocation_failure(method: &str, fail_key_copy: bool) {
+    let dir = fresh_dir("wal_read_alloc");
+    let exe = dir.join("server");
+    let db = dir.join("store.nkv");
+    let shim = dir.join("io_fault.so");
+    let events = dir.join("events");
+    build_wal_http_fixture(&exe, &shim);
+
+    // The runtime allocates len+1 for the NUL-terminated copy. These unique
+    // lengths differ from the path, method, empty body and routing strings,
+    // so the armed size fails only the intended allocation.
+    let key = "k".repeat(47);
+    let val = "v".repeat(79);
+    let route = format!("/api/kv/{key}");
+    let fail_size = if fail_key_copy { key.len()+1 } else { val.len()+1 };
+
+    let (child,port,_stdout) = spawn_pure_noe_server(&exe,&db);
+    let mut healthy = WalServer(child);
+    assert_eq!(http_req(port,"PUT",&route,&val).0,200);
+    healthy.kill_and_wait();
+    let original_wal = fs::read(&db).unwrap();
+
+    let mut command = Command::new(&exe);
+    command.env("LD_PRELOAD",&shim).env("M13_WAL_PATH",&db)
+        .env("M13_WAL_EVENTS",&events).env("M13_WAL_FAULT","allocation")
+        .env("M13_WAL_ALLOC_SIZE",fail_size.to_string());
+    let (child,port,_stdout) = spawn_server_command(command,&db);
+    let mut injected = WalServer(child);
+    let response = http_req(port,method,&route,"");
+    assert_eq!(fs::read(&events).unwrap(), b"A", "target allocation fault did not fire");
+    assert_eq!(response,(503,r#"{"error":"storage_resource_failed"}"#.into()));
+    injected.require_stopped();
+
+    assert_eq!(fs::read(&db).unwrap(),original_wal, "resource failure modified committed WAL");
+    let (child,port,_stdout) = spawn_pure_noe_server(&exe,&db);
+    let mut healthy = WalServer(child);
+    assert_eq!(http_req(port,"GET",&route,""),(200,val));
+    assert_eq!(http_req(port,"GET","/api/kv/not_present","").0,404);
+    assert!(http_req(port,"GET","/health","").1.contains(r#""kv_keys":1"#));
+    healthy.kill_and_wait();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn wal_http_key_slice_failure_is_not_delete_success() {
+    wal_http_allocation_failure("DELETE", true);
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn wal_http_value_copy_failure_is_not_missing() {
+    wal_http_allocation_failure("GET", false);
 }
