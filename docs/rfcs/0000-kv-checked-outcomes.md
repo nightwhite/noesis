@@ -1,6 +1,6 @@
 - Feature Name: `kv-checked-outcomes-v1`
 - Start Date: 2027-01-02 (owner local date)
-- RFC PR: **Pending draft PR number** (will be linked once opened)
+- RFC PR: [nightwhite/noesis#147](https://github.com/nightwhite/noesis/pull/147)
 - Tracking Issue: [nightwhite/noesis#145](https://github.com/nightwhite/noesis/issues/145)
 - Owning Team: `T-libs` (proposed lead), `T-compiler` (ABI and lowering review); consult `T-ai-eco` and `T-lang-prover`
 - Target Edition: Edition-Independent
