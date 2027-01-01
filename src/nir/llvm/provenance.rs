@@ -1,7 +1,8 @@
 //! Executable toolchain recipe. Clang's dry-run resolves native CPU features, GCC/SDK
 //! search paths and the *actual* linker; execute those same jobs, never a shell string.
-//! Installed shared compiler/SDK libraries, headers, sysroot and tools are trusted to
-//! remain stable during one build. This is not a hermetic SDK or cache authentication.
+//! Hashes the selected tool files, not their transitive shared libraries, SDK headers,
+//! CRT or sysroot contents. Replacing those behind unchanged paths is out of scope.
+//! Tools/inputs are assumed stable during one build; this is not cache authentication.
 use super::emit::LlvmError;
 use crate::nir::Blake3Hasher;
 use std::{

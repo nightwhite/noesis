@@ -162,6 +162,29 @@ fn executable_provenance_separates_inputs() {
         !dir.join("noesis_rt_cache").exists(),
         "no externs: runtime not an input"
     );
+    let missing = Command::new(env!("CARGO_BIN_EXE_noesis"))
+        .current_dir(dir)
+        .args([
+            "build",
+            "probe.noe",
+            "--backend",
+            "llvm",
+            "--crate-type",
+            "bin",
+            "--cache-dir",
+            "cache",
+            "-o",
+            "unresolved",
+        ])
+        .env("PATH", dir.join("missing-toolchain"))
+        .output()
+        .unwrap();
+    assert!(
+        !missing.status.success(),
+        "unresolved recipe silently returned a warm executable"
+    );
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Clang driver"));
+    assert!(!dir.join("unresolved").exists());
 }
 
 #[test]

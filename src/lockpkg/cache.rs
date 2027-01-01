@@ -102,7 +102,10 @@ pub struct ArtifactKey {
 
 impl ArtifactKey {
     /// Constructs an [`ArtifactKey`] from a module's canonical 64-hex NIR structural hash
-    /// and [`LlvmBuildOptions`].
+    /// and [`LlvmBuildOptions`]. For a linked executable this is only the historical
+    /// tuple; [`ContentCache::compile_nir_cached`] returns the prepared recipe's
+    /// actual opaque key in [`CachedArtifact::cache_key`]. Raw tuple lookups do not
+    /// establish executable provenance.
     pub fn from_build_options(
         semantic_hash: impl Into<String>,
         options: &LlvmBuildOptions,
