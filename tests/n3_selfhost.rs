@@ -123,6 +123,23 @@ pub fn weighted_score(a: i64, b: i64, flag: bool) -> i64 {
     let dot = unsafe { f_dot(a.as_ptr(), a.len(), b.as_ptr(), b.len()) };
     assert!((dot - 70.0).abs() < 1e-5, "expected 70.0, got {dot}");
 
+    // Same Stage-2 ELF and exact integer-valued oracle on the native CPU and, in
+    // CI, a Haswell guest. Compile on the host, not inside the emulator.
+    let run_dot = |mut python: std::process::Command| {
+        let status = python
+            .arg("tests/fixtures/native_cpu/dot.py")
+            .arg(lib.so_path())
+            .status()
+            .expect("execute native dot-product probe");
+        assert!(status.success(), "dot-product probe failed: {status}");
+    };
+    run_dot(std::process::Command::new("/usr/bin/python3"));
+    if let Some(qemu) = std::env::var_os("NOESIS_TEST_QEMU_X86_64") {
+        let mut guest = std::process::Command::new(qemu);
+        guest.args(["-cpu", "Haswell", "/usr/bin/python3"]);
+        run_dot(guest);
+    }
+
     // 2. sum_to
     let f_sum: unsafe extern "C" fn(usize) -> usize =
         unsafe { lib.sym("noesis_sum_to").expect("noesis_sum_to") };

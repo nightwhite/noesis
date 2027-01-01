@@ -23,7 +23,11 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Clippy lints
         run: cargo clippy --all-targets -- -D warnings
+      - name: Install x86-64 user emulator for the native ISA regression
+        run: sudo apt-get update && sudo apt-get install -y qemu-user
       - name: Run !N1 parity & !N2 native AOT prover tests
+        env:
+          NOESIS_TEST_QEMU_X86_64: qemu-x86_64
         run: cargo test --verbose
       - name: Verify CLI check, skills, mask, lens v2, native build, 8-target matrix & capsule pack
         run: |
