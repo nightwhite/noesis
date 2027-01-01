@@ -2,12 +2,12 @@
 //!
 //! Compiles formally verified `!N3` / `!N2` modules directly into standalone native OS
 //! binaries with **zero LLVM, zero Clang, zero GCC, and zero external linkers**:
-//! - `LinuxX64`     -> Linux x86_64 AVX-512 ELF64 `.so` (self-hosted pure-`!N2` compiler)
-//! - `LinuxAarch64` -> Linux ARM64 NEON ELF64 `.so`
+//! - `LinuxX64`     -> Linux x86_64 ELF64 executable or `.so` (self-hosted pure-`!N2` compiler for the Linux x64 shared library)
+//! - `LinuxAarch64` -> Linux ARM64 NEON ELF64 executable or `.so`
 //! - `MacOsArm64`   -> macOS Apple Silicon ARM64 NEON Mach-O `.dylib`
 //! - `MacOsX64`     -> macOS Intel x86_64 Mach-O `.dylib`
-//! - `WindowsX64`   -> Windows x86_64 PE32+ `.dll` / `.exe` (with Win64 -> SysV thunks)
-//! - `WindowsArm64` -> Windows ARM64 NEON PE32+ `.dll` / `.exe`
+//! - `WindowsX64`   -> Windows x86_64 PE32+ `.dll` (with Win64 -> SysV thunks)
+//! - `WindowsArm64` -> Windows ARM64 NEON PE32+ `.dll`
 
 pub mod aarch64;
 pub mod elf64_emit;
@@ -82,6 +82,18 @@ impl NativeTarget {
             Self::MacOsX64 => "x86_64-apple-darwin",
             Self::WindowsX64 => "x86_64-pc-windows-msvc",
             Self::WindowsArm64 => "aarch64-pc-windows-msvc",
+        }
+    }
+
+    /// Check the requested artifact kind before consulting the cache or writing any output.
+    pub fn validate_output(self, kind: NativeOutputKind) -> Result<(), String> {
+        match (self, kind) {
+            (_, NativeOutputKind::SharedLib)
+            | (Self::LinuxX64 | Self::LinuxAarch64, NativeOutputKind::Executable) => Ok(()),
+            (_, NativeOutputKind::Executable) => Err(format!(
+                "native target `{}` does not support crate type `bin` (cdylib only)",
+                self.name()
+            )),
         }
     }
 
@@ -350,6 +362,7 @@ pub fn compile_zero_llvm_target_with_cache(
     cache_dir: Option<&Path>,
     use_cache: bool,
 ) -> Result<NativeBuildReport, String> {
+    target.validate_output(kind)?;
     let t0 = Instant::now();
     let n2_src = if is_n3_source(src) {
         lower_n3_to_n2(src).map_err(|e| e.to_string())?

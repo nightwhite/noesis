@@ -13,6 +13,7 @@ use noesis::mcp::{
     apply_tune_overrides, install_skills, parse_dataset_json, parse_json, parse_tune_strategy,
     render_skills, run_stdio_server, JsonValue, SkillAgent, SkillFormat,
 };
+use noesis::native_multi::{NativeOutputKind, NativeTarget};
 use noesis::nir::llvm::emit_llvm_ir_detailed;
 use noesis::nir::NirType;
 use noesis::release_matrix::target::lower_matrix_file_to_nir;
@@ -55,6 +56,9 @@ impl From<String> for CliError {
     }
 }
 
+const BUILD_TARGETS: &str = "LLVM targets: x86_64, aarch64, wasm32, no_std.
+  Native targets: x86_64, aarch64 (bin or cdylib); aarch64-macos, x86_64-macos, x86_64-windows, aarch64-windows (cdylib only). No native --emit-* outputs.";
+
 fn print_usage() {
     eprintln!(
         concat!(
@@ -72,10 +76,11 @@ fn print_usage() {
          \x20 noesis tune   <module.noe|module.noeb> --dataset <file.json> Optimize @Q8 weights & constants via AutoDiff / CMA-ES\n\
          \x20               [-o <tuned.noeb|.noe>] [--strategy autodiff|cmaes|hybrid] [--iters N] [--seed S]\n\
          \x20 noesis build  <module.noe|module.noeb> -o <output>           Compile natively via LLVM IR, zero-LLVM native, or C11\n\
-         \x20               [--backend llvm|native|c] [--target x86_64|aarch64|wasm32|no_std]\n\
+         \x20               [--backend llvm|native|c] [--target <target>]\n\
          \x20               [--crate-type bin|cdylib|staticlib|obj|asm|llvm-ir] [--prefix noesis]\n\
          \x20               [--emit-ll f.ll] [--emit-c f.c] [--emit-h f.h] [--emit-rs f_ffi.rs]\n\
          \x20               [--no-opt] [--no-cache] [--cache-dir <dir>]\n\
+         \x20               {build_targets}\n\
          \x20 noesis matrix <module.noe> [--json]                          Cross-compile & verify all 8 Tier-1 targets + LTO/PGO\n\
          \x20 noesis bind   <module.noe|module.noeb> --lang rust|python|node|c|wasm|ts -o <out_dir>\n\
          \x20               [--name <pkg>] [--version <v>] [--prefix <sym_prefix>]\n\
@@ -89,7 +94,8 @@ fn print_usage() {
          \x20 noesis pack   <input.noe> -o <output.noeb> [--v2|--v1]\n\
          \x20 noesis unpack <input.noeb> [-o <output.noe>]\n\
          \x20 noesis web    <init|build|dev|serve|bench> [dir] [OPTIONS]   Full-stack !N3 backend & Vite-replacing frontend compiler\n"
-        )
+        ),
+        build_targets = BUILD_TARGETS,
     );
 }
 
@@ -659,12 +665,34 @@ fn write_compiled_output(dest: &Path, bytes: &[u8], crate_type: CrateType) -> Re
     Ok(())
 }
 
+fn native_build_kind(
+    target: NativeTarget,
+    requested: Option<CrateType>,
+    out: Option<&Path>,
+) -> Result<NativeOutputKind, String> {
+    let kind = match requested {
+        Some(CrateType::Bin) => NativeOutputKind::Executable,
+        Some(CrateType::Cdylib) => NativeOutputKind::SharedLib,
+        Some(other) => {
+            return Err(format!(
+                "native target `{}` does not support crate type `{other}`",
+                target.name()
+            ))
+        }
+        None if out.and_then(Path::extension).and_then(|e| e.to_str()) == Some("exe") => {
+            NativeOutputKind::Executable
+        }
+        None => NativeOutputKind::SharedLib,
+    };
+    target.validate_output(kind)?;
+    Ok(kind)
+}
+
 fn cmd_build(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        return Err(
-            "usage: noesis build <module.noe|module.noeb> [-o <output>] [--backend llvm|native|c] [--target x86_64|aarch64|wasm32|no_std] [--crate-type bin|cdylib|staticlib|obj|asm|llvm-ir] [--prefix p] [--emit-ll f.ll] [--emit-c f.c] [--emit-h f.h] [--emit-rs f.rs] [--no-opt] [--no-cache] [--cache-dir <dir>]"
-                .to_string(),
-        );
+        return Err(format!(
+            "usage: noesis build <module.noe|module.noeb> [-o <output>] [--backend llvm|native|c] [--target <target>] [--crate-type bin|cdylib|staticlib|obj|asm|llvm-ir] [--prefix p] [--emit-ll f.ll] [--emit-c f.c] [--emit-h f.h] [--emit-rs f.rs] [--no-opt] [--no-cache] [--cache-dir <dir>]\n{BUILD_TARGETS}"
+        ));
     }
     let in_path = &args[0];
     let mut out_path: Option<&str> = None;
@@ -778,9 +806,34 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     });
 
     if backend == BuildBackend::Native {
-        use noesis::native_multi::{
-            compile_zero_llvm_target_with_cache, NativeOutputKind, NativeTarget,
+        use noesis::native_multi::compile_zero_llvm_target_with_cache;
+
+        let native_target = match target_raw {
+            Some(t) => NativeTarget::parse(t).ok_or_else(|| {
+                format!(
+                    "invalid --target `{t}` for `--backend native` (expected `x86_64`, `aarch64`, `aarch64-macos`, `x86_64-macos`, `x86_64-windows`, or `aarch64-windows`)"
+                )
+            })?,
+            None => match out_path.and_then(|p| Path::new(p).extension().and_then(|e| e.to_str())) {
+                Some("dylib") => NativeTarget::MacOsArm64,
+                Some("dll") | Some("exe") => NativeTarget::WindowsX64,
+                _ => NativeTarget::LinuxX64,
+            },
         };
+        let kind = native_build_kind(native_target, crate_type_override, out_path.map(Path::new))?;
+        for (flag, output) in [
+            ("--emit-ll", emit_ll),
+            ("--emit-c", emit_c),
+            ("--emit-h", emit_h),
+            ("--emit-rs", emit_rs),
+        ] {
+            if output.is_some() {
+                return Err(format!(
+                    "native target `{}` does not support `{flag}`",
+                    native_target.name()
+                ));
+            }
+        }
 
         if is_noeb_v2 || raw.starts_with(b"NOE\x01") {
             return Err(
@@ -814,26 +867,6 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             prepared
         };
 
-        let native_target = match target_raw {
-            Some(t) => NativeTarget::parse(t).ok_or_else(|| {
-                format!(
-                    "invalid --target `{t}` for `--backend native` (expected `x86_64`, `aarch64`, `aarch64-macos`, `x86_64-macos`, `x86_64-windows`, or `aarch64-windows`)"
-                )
-            })?,
-            None => match out_path.and_then(|p| Path::new(p).extension().and_then(|e| e.to_str())) {
-                Some("dylib") => NativeTarget::MacOsArm64,
-                Some("dll") | Some("exe") => NativeTarget::WindowsX64,
-                _ => NativeTarget::LinuxX64,
-            },
-        };
-        let kind = if crate_type_override == Some(CrateType::Bin)
-            || out_path.and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
-                == Some("exe")
-        {
-            NativeOutputKind::Executable
-        } else {
-            NativeOutputKind::SharedLib
-        };
         let out_file = match out_path {
             Some(p) => PathBuf::from(p),
             None => Path::new(in_path).with_extension(native_target.default_extension(kind)),
