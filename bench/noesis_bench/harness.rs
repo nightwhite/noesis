@@ -1,6 +1,6 @@
 //! 5-LLM Zero-Shot & 1-Turn Self-Healing Evaluation Harness (`Noesis-Bench`).
 //!
-//! Supports two clearly separated, transparently labeled evaluation modes:
+//! The supported evaluation mode is transparently labeled:
 //! 1. **`EvalMode::OfflineDeterministicSimulation`** (`"offline-deterministic-simulation"`):
 //!    100% real local host execution with ZERO fabricated API metrics:
 //!    - Real static safety verification (`verify_sys_module`: `0 unsafe`, exact eliminated bounds checks)
@@ -9,6 +9,7 @@
 //!      (`check_source_report` + `apply_diagnostic_patch`) across a 50-case corpus (10 tasks × 5 LLM
 //!      defect profiles: GPT, Claude, Gemini, DeepSeek, Qwen)
 //!    - Real native execution & throughput speedup vs. `rustc -O3 -C target-cpu=native`
+//!
 //! The legacy live flag is rejected: only paired behavioral evaluation may score model trials.
 
 use std::env;
