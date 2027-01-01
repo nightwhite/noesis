@@ -23,26 +23,53 @@ class Receipt:
     err: bytes
     timeout: bool = False
     overflow: bool = False
+    ready: bool = False
 
 
-def bounded(argv, data, seconds, limit):
-    """Use pipes with a combined byte cap, an external clock, and a reaped process group."""
+ISOLATED = b'isolated-v1\n'
+READY = b'ready-v1\n'
+
+
+def bounded(argv, data, seconds, limit, case_seconds=None):
+    """One disposable worker; if requested, withhold input until trusted readiness.
+
+    The preparation clock covers namespace setup and adapter compilation/JIT.
+    The separate execution clock starts when both markers arrive on stderr.
+    Only then can the worker receive the current case. Both output streams and
+    the input pipe are serviced nonblockingly under the external wall deadline.
+    """
     with tempfile.TemporaryFile() as inp, selectors.DefaultSelector() as sel:
-        inp.write(data)
-        inp.seek(0)
-        p = subprocess.Popen(argv, stdin=inp, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             env={'PATH':'/usr/bin:/bin','LC_ALL':'C'}, start_new_session=True)
-        streams, timeout, overflow = [bytearray(), bytearray()], False, False
+        if case_seconds is None:
+            inp.write(data)
+            inp.seek(0)
+        p = subprocess.Popen(
+            argv, stdin=inp if case_seconds is None else subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'}, start_new_session=True)
+        streams = [bytearray(), bytearray()]
+        timeout = overflow = ready = False
+        offset = 0
         deadline = time.monotonic() + seconds
         try:
-            for i, s in enumerate((p.stdout, p.stderr)):
-                sel.register(s, selectors.EVENT_READ, i)
+            for i, stream in enumerate((p.stdout, p.stderr)):
+                sel.register(stream, selectors.EVENT_READ, i)
             while sel.get_map():
                 dt = deadline - time.monotonic()
                 if dt <= 0:
                     timeout = True
                     break
                 for key, _ in sel.select(dt):
+                    if key.data == 2:
+                        try:
+                            offset += os.write(key.fd, data[offset:offset + 16384])
+                        except BlockingIOError:
+                            continue
+                        except BrokenPipeError:
+                            offset = len(data)
+                        if offset == len(data):
+                            sel.unregister(p.stdin)
+                            p.stdin.close()
+                        continue
                     buf = os.read(key.fd, 16384)
                     if not buf:
                         sel.unregister(key.fileobj)
@@ -51,6 +78,15 @@ def bounded(argv, data, seconds, limit):
                         break
                     else:
                         streams[key.data].extend(buf)
+                    if (case_seconds is not None and not ready
+                            and streams[1].startswith(ISOLATED + READY)):
+                        ready = True
+                        deadline = time.monotonic() + case_seconds
+                        if data:
+                            os.set_blocking(p.stdin.fileno(), False)
+                            sel.register(p.stdin, selectors.EVENT_WRITE, 2)
+                        else:
+                            p.stdin.close()
                 if overflow:
                     break
             if not (overflow or timeout):
@@ -59,16 +95,17 @@ def bounded(argv, data, seconds, limit):
                 except subprocess.TimeoutExpired:
                     timeout = True
         finally:
-            # Never signal a PID after wait() already reaped it: it can be reused.
             if p.returncode is None:
                 try:
                     os.killpg(p.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
             p.wait(timeout=5)
+            if p.stdin:
+                p.stdin.close()
             p.stdout.close()
             p.stderr.close()
-    return Receipt(p.returncode, *map(bytes, streams), timeout, overflow)
+    return Receipt(p.returncode, *map(bytes, streams), timeout, overflow, ready)
 
 
 def compile_status(r):
@@ -88,7 +125,8 @@ def compile_status(r):
 GATE = r'''
 set -eu
 for kind in net user pid mnt; do
-    [ "$(/bin/readlink "/proc/self/ns/$kind")" != "$1" ] || exit 70
+    current=$(/bin/readlink "/proc/self/ns/$kind") || exit 70
+    [ -n "$current" ] && [ -n "$1" ] && [ "$current" != "$1" ] || exit 70
     shift
 done
 while read -r iface rest; do
@@ -161,7 +199,7 @@ class Sandbox:
     def bind(self, src, dst):
         self.binds[dst] = str(Path(src).resolve(strict=True))
 
-    def run(self, command, files=None, data=b'', seconds=BUILD_TIME, limit=65536):
+    def run(self, command, files=None, data=b'', seconds=BUILD_TIME, limit=65536, *, case_seconds=None):
         ns = [os.readlink('/proc/self/ns/'+k) for k in ('net','user','pid','mnt')]
         opts = ['/usr/bin/unshare','--user','--map-current-user','--net','--','/usr/bin/bwrap',
                 '--unshare-user','--disable-userns','--uid','1000','--gid','1000',
@@ -174,12 +212,19 @@ class Sandbox:
         opts += ['--remount-ro','/','--chdir','/work','--','/bin/prlimit','--as=3221225472',
                  '--nproc=64','--fsize=33554432','--core=0','--nofile=64',
                  '--','/bin/sh','-c',GATE,'gate',*ns,*command]
-        r = bounded(opts,data,seconds,limit)
-        marker = b'isolated-v1\n'
-        if not r.err.startswith(marker):
+        r = bounded(opts,data,seconds,limit,case_seconds)
+        if not r.err.startswith(ISOLATED):
             raise OSError('sandbox setup failed')
-        r.err = r.err[len(marker):]
+        r.err = r.err[len(ISOLATED):]
+        if r.ready:
+            if not r.err.startswith(READY):
+                raise OSError('invalid readiness protocol')
+            r.err = r.err[len(READY):]
         return r
+
+    def run_case(self, command, files, data, *, prepare_seconds=BUILD_TIME, case_seconds=CASE_TIME):
+        return self.run(command, files, data, seconds=prepare_seconds, limit=4096,
+                        case_seconds=case_seconds)
 
 
 def rust_policy(src):
@@ -205,6 +250,7 @@ def rust_adapter(task):
     return f'''use std::io::Read;
 fn main() {{
     let f: fn(&[{ty}], {ty}) -> u64 = candidate::{task};
+    eprintln!("ready-v1");
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input).unwrap();
     let mut nums = input.split_ascii_whitespace().map(|s| s.parse::<{ty}>().unwrap());

@@ -129,7 +129,7 @@ class ScoreTests(unittest.TestCase):
             for check, run, expected, diag in [
                     ('exit 64', ':', 'static_reject', 'missing'),
                     ('echo trailing; exit 64', ':', 'invalid_output', 'not_applicable'),
-                    (':', 'printf "0\\n0\\n"', 'invalid_output', 'not_applicable'),
+                    (':', 'printf "ready-v1\\n" >&2; printf "0\\n0\\n"', 'invalid_output', 'not_applicable'),
                     (':', 'exit 9', 'crash', 'not_applicable')]:
                 with self.subTest(check=check, run=run):
                     stub.write_text('#!/bin/sh\ncase "$1" in\nprobe) exit 0;;\n'
@@ -144,3 +144,86 @@ class ScoreTests(unittest.TestCase):
         with patch('worker.subprocess.check_output',side_effect=AssertionError("host tool invoked")):
             sandbox=Sandbox('rust')
         self.assertIn('/rust/bin/rustc',sandbox.binds)
+
+    def test_noesis_entry_preconditions_rejected_before_execution(self):
+        from worker import Sandbox
+        # This fixture never dereferences the slice, even if an old verifier
+        # assumes the added contract; ONLY run the checked preparation phase.
+        source = """!N2
+fn lower_bound_u64 %0:ro<u64> %1:u64 -> u64
+  requires <= 1 len(%0)
+  ret 0
+end
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)/'candidate'
+            p.write_text(source)
+            r = Sandbox('noesis').run(['/noesis','check',TASKS[0]], {'/input':p})
+            self.assertEqual(r.rc, 64, (r.rc,r.err))
+
+    def test_anonymous_generic_is_not_frozen_entry(self):
+        code = 'pub fn lower_bound_u64(_:&[u64],_:impl Copy)->u64 {0}'
+        v = verdict(TASKS[0],'rust',code)
+        self.assertEqual((v['status'],v['static_ok']),('entry_mismatch',True),v)
+
+    def test_broken_rust_toolchain_is_not_candidate_rejection(self):
+        from score import evaluate
+        from worker import Sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            empty=root/'empty'
+            empty.mkdir()
+            linker=root/'broken-cc'
+            linker.write_text('#!/bin/sh\nexit 1\n')
+            linker.chmod(0o500)
+            for src,dst in [(empty,'/rust/lib/rustlib/x86_64-unknown-linux-gnu/lib'),
+                            (linker,'/usr/bin/cc')]:
+                worker=Sandbox('rust')
+                worker.bind(src,dst)
+                v=dict(status='infrastructure_error',static_ok=None,diagnostics_state='not_applicable')
+                evaluate(v,worker,root,TASKS[0],'rust',RS[0].encode(),[([],0)])
+                self.assertEqual((v['status'],v['static_ok']),('infrastructure_error',None),v)
+
+    def test_failed_namespace_readlink_cannot_authorize_worker(self):
+        from worker import Sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            stub=Path(tmp)/'readlink'
+            for failure in (0,1):
+                stub.write_text(f'#!/bin/sh\nexit {failure}\n')
+                stub.chmod(0o700)
+                worker=Sandbox('noesis')
+                worker.bind(stub,'/bin/readlink')
+                with self.assertRaises(OSError):
+                    worker.run(['/bin/sh','-c','exit 0'])
+
+    def test_ready_handshake_starts_fresh_execution_deadline(self):
+        from worker import Sandbox
+        worker=Sandbox('noesis')
+        worker.bind('/bin/sleep','/bin/sleep')
+        # Trusted script only. Input must not be readable during preparation.
+        # Test both phase deadlines with small test-only budgets.
+        for cmd, timeout, out, ready in [
+            ('sleep 1.2; printf "ready-v1\\n" >&2; read -r v; printf "%s\\n" "$v"', False,b'17\n',True),
+            ('read -r v; printf "ready-v1\\n" >&2', True,b'',False),
+            ('printf "ready-v1\\n" >&2; read -r v; read -r v; while :; do :; done', True,b'',True),
+        ]:
+            with self.subTest(cmd=cmd):
+                self.assertTrue(hasattr(worker,'run_case'), "missing separate readiness/execution deadlines")
+                r=worker.run_case(['/bin/sh','-c',cmd],{},b'17\n',prepare_seconds=4,case_seconds=.75)
+                self.assertEqual((r.timeout,r.out,r.ready),(timeout,out,ready))
+
+    def test_required_test_gate_rejects_missing_and_skipped_cases(self):
+        from io import StringIO
+        self.assertTrue((ROOT/'run_checks.py').is_file(), "missing mandatory CI test gate")
+        from run_checks import checked_suite
+        class Toy(unittest.TestCase):
+            @unittest.skip("no isolated worker")
+            def test_skip(self):
+                pass
+            def test_ok(self):
+                pass
+        for names in ({'absent'},{'test_skip'}):
+            suite=unittest.TestSuite([Toy('test_skip'),Toy('test_ok')])
+            self.assertFalse(checked_suite(suite,{f'{Toy.__module__}.{Toy.__qualname__}.{n}' for n in names}, stream=StringIO()))
+        self.assertTrue(checked_suite(unittest.TestSuite([Toy('test_ok')]),
+                                      {f'{Toy.__module__}.{Toy.__qualname__}.test_ok'}, stream=StringIO()))

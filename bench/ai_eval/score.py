@@ -19,7 +19,9 @@ toolchain manager is invoked. Toolchain and controller are trusted operator inpu
 Each phase gets a fresh namespace, a private 128 MiB scratch mount, non-root
 UID, no capabilities, no external network, 64 processes, 3 GiB address space per
 process and a 32 MiB file limit. Both arms have 30 s for the build and 5 s per
-case; Noesis rebuilds its JIT in each case. Elapsed time is NOT compile or runtime
+case after a trusted readiness handshake, with fresh preparation capped at
+30 s in both arms. Noesis rebuilds its JIT before the handshake in every case.
+The controller sends input only after readiness. Elapsed time is NOT compile or runtime
 benchmark evidence. Only the rustc sysroot/link support and named system binaries
 are mounted, not the operator home, repo, environment, case pack or references.
 
@@ -37,7 +39,7 @@ import tempfile
 import time
 
 from corpus import IDS, load_corpus, oracle
-from worker import BINARY_LIMIT, CASE_TIME, RUST_BUILD, Sandbox, compile_status, rust_adapter, rust_policy
+from worker import BINARY_LIMIT, RUST_BUILD, Sandbox, compile_status, rust_adapter, rust_policy
 
 
 def decode_output(data):
@@ -47,14 +49,21 @@ def decode_output(data):
 
 
 def named_function(src, task):
-    """Find a monomorphic *top-level* function item, not a coercible const/generic.
-    Caller has excluded macros, block comments, strings, attributes and modules.
-    rustc independently checks visibility and every parameter/return type.
+    """Match the frozen monomorphic entry declaration, not a coerced generic.
+
+    Policy has excluded block comments, strings, macros, attributes, modules and
+    explicit lifetime tokens. Restrict the two parameter patterns to identifiers
+    (including '_', optionally 'mut'); require the actual primitive types.
+    rustc independently type-checks the function pointer and the declaration.
     """
-    clean = re.sub(r'//[^\n]*','',src)
+    clean = re.sub(r'//[^\n]*', '', src)
+    elem = 'u64' if task == IDS[0] else 'u8'
+    param = r'(?:mut\s+)?[A-Za-z_][A-Za-z_0-9]*\s*:\s*'
+    declaration = (r'\bpub\s+fn\s+' + task + r'\s*\(\s*'
+                   + param + r'&\s*\[\s*' + elem + r'\s*\]\s*,\s*'
+                   + param + elem + r'\s*,?\s*\)\s*->\s*u64\s*(?=\{)')
     depth = 0
-    tokens = re.finditer(r'[{}]|\bpub\s+fn\s+'+task+r'\s*\(', clean)
-    for match in tokens:
+    for match in re.finditer(r'[{}]|' + declaration, clean):
         token = match.group()
         if token == '{':
             depth += 1
@@ -65,12 +74,32 @@ def named_function(src, task):
     return False
 
 
+def rust_preflight(sandbox, tmp, task):
+    """Prove the configured sandbox can compile, link and run known-good Rust."""
+    ty = 'u64' if task == IDS[0] else 'u8'
+    src, adapter = tmp/'probe.rs', tmp/'probe_adapter.rs'
+    src.write_text(f'#![no_std]\npub fn {task}(_:&[{ty}],_:{ty})->u64 {{0}}')
+    adapter.write_text(rust_adapter(task))
+    r = sandbox.run(['/bin/sh','-c',RUST_BUILD],
+                    {'/input':src, '/adapter.rs':adapter}, limit=BINARY_LIMIT)
+    if (r.rc or r.timeout or r.overflow or not r.out.startswith(b'\x7fELF')):
+        return False
+    binary = tmp/'probe_program'
+    binary.write_bytes(r.out)
+    binary.chmod(0o500)
+    r = sandbox.run_case(['/program'], {'/program':binary}, b'0\n')
+    return r.ready and not (r.timeout or r.overflow or r.rc or r.err) and r.out == b'0\n'
+
+
 def evaluate(v, sandbox, tmp, task, lang, raw, cases):
     # No policy verdict before we know a real worker and its tool can start.
-    probe = ['/rust/bin/rustc','-V'] if lang == 'rust' else ['/noesis','probe']
-    receipt = sandbox.run(probe)
-    if receipt.rc or receipt.timeout or receipt.overflow:
-        return
+    if lang == 'rust':
+        if not rust_preflight(sandbox, tmp, task):
+            return
+    else:
+        receipt = sandbox.run(['/noesis','probe'])
+        if receipt.rc or receipt.timeout or receipt.overflow:
+            return
     if len(raw) > 65536:
         v.update(status='static_reject',static_ok=False,diagnostics_state='present')
         return
@@ -116,10 +145,13 @@ def evaluate(v, sandbox, tmp, task, lang, raw, cases):
     v['static_ok']=True
     for values,key in cases:
         data=(' '.join(map(str,[key,*values]))+'\n').encode()
-        r=sandbox.run(cmd,mounts,data,seconds=CASE_TIME,limit=4096)
+        r=sandbox.run_case(cmd,mounts,data)
         if r.timeout or r.overflow or r.rc:
             v['status']=('timeout' if r.timeout else 'invalid_output' if r.overflow else
                          'infrastructure_error' if lang=='noesis' and r.rc==70 else 'crash')
+            return
+        if not r.ready:
+            v['status'] = 'invalid_output'
             return
         try:
             if r.err:

@@ -50,7 +50,6 @@ fn main() {
                     | NirInst::SliceLoad { .. }
                     | NirInst::GuardLe { .. }
                     | NirInst::GuardPow2 { .. }
-                    | NirInst::Requires(_)
                     | NirInst::Ensures(_)
             ) && !matches!(i,NirInst::Call{callee,..} if nir.function(callee).is_some())
             {
@@ -73,6 +72,7 @@ fn main() {
     if phase != "run" {
         reject(70, "invalid phase")
     }
+    eprintln!("ready-v1");
     let mut input = String::new();
     io::stdin().read_to_string(&mut input).unwrap();
     let mut nums = input

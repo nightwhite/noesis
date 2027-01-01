@@ -67,4 +67,4 @@ def public_task(corpus, task_id, language):
                              "monomorphic public entry; no attributes, macros, strings, "
                              "lifetimes, block comments, imports or external modules. Noesis: "
                              "!N2 text with verified read-only inputs; no cells, schemas, "
-                             "heap/arena, external functions or slice writes.")}
+                             "heap/arena, preconditions, external functions or slice writes.")}

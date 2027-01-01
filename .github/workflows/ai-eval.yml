@@ -81,8 +81,7 @@ jobs:
           cargo build --locked --example ai_eval_noesis_worker
       - name: Require both real language arms with public calibration only
         run: |
-          python3 -m unittest discover -s bench/ai_eval -p test_corpus.py -v
-          python3 -m unittest discover -s bench/ai_eval -p test_score.py -v
+          python3 bench/ai_eval/run_checks.py
       - name: Reject legacy live mode before any benchmark or provider
         run: |
           unshare --user --map-current-user --net -- cargo test --locked --test noesis_bench legacy_live_requires_behavior_protocol -- --exact
