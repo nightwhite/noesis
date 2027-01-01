@@ -1,29 +1,38 @@
-name: M13 RAII verification
+# Temporary check: run locked suites on the final candidate, with this probe removed.
+name: M13 RAII exact-head verification
 on: pull_request
 permissions:
   contents: read
 jobs:
-  provenance:
+  check:
     if: github.head_ref == 'dot/m13-133'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Verify removal-only successor and check out its exact SHA
+        run: |
+          checkpoint=$(git rev-parse HEAD)
+          for i in $(seq 1 45); do
+            git fetch --quiet --no-tags origin refs/heads/dot/m13-133
+            head=$(git rev-parse FETCH_HEAD)
+            if [ "$head" != "$checkpoint" ]; then break; fi
+            sleep 4
+          done
+          test "$(git rev-parse "$head^")" = "$checkpoint"
+          test "$(git diff --name-status "$checkpoint" "$head")" = "$(printf 'D\t.github/workflows/m13-raii-probe.yml')"
+          git checkout --detach "$head"
+          echo "Exact source under test: $(git rev-parse HEAD)"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Capture formatter output
-        run: |
-          cargo fmt --all
-          git diff --no-color --no-ext-diff -- '*.rs'
-      - name: Candidate headerless public API
-        run: cargo test --locked --test n3_frontend m13_raii_headerless_public_api -- --exact --nocapture
-      - name: Direct source map
-        run: cargo test --locked --test n3_frontend m13_raii_map_ -- --nocapture
-      - name: CLI and MCP source locations
-        run: cargo test --locked --test mcp_server m13_ -- --nocapture
-      - name: Fail closed
-        run: cargo test --locked --lib m13_raii_composition_rejects_missing_origin
-      - name: Related regression suites
-        run: cargo test --locked --test n3_frontend --test generics_enum_modules --test counterexample_diag --test m12_containers --test m12_async_n3
+      - run: cargo fmt --all -- --check
+      - run: cargo test --locked --test n3_frontend m13_raii_headerless_public_api -- --exact --nocapture
+      - run: cargo test --locked --test n3_frontend m13_raii_map_ -- --nocapture
+      - run: cargo test --locked --test mcp_server m13_ -- --nocapture
+      - run: cargo test --locked --lib m13_raii_composition_rejects_missing_origin
+      - run: cargo test --locked --lib raii_reassignment_and_loop_exits_own_their_inserted_drops
+      - run: cargo test --locked --test n3_frontend --test generics_enum_modules --test counterexample_diag --test m12_containers --test m12_async_n3
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked

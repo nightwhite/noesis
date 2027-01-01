@@ -969,7 +969,8 @@ impl Parser {
         // The emitted dialect marker represents the start of the compilation
         // unit, not a claim that the user wrote a header token. Capture that
         // structural origin before items and runtime declarations are reordered.
-        let module_start_line = (!matches!(self.cur().kind, TokKind::Eof)).then_some(self.cur().line);
+        let module_start_line =
+            (!matches!(self.cur().kind, TokKind::Eof)).then_some(self.cur().line);
         if self.match_op("!") {
             let (hdr, line) = self.eat_ident()?;
             if hdr != "N3" {
