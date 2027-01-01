@@ -601,7 +601,7 @@ mod os_backend {
 // Work-Stealing `spawn_blocking` Thread Pool
 // =============================================================================
 
-type BlockingJob = Box<dyn FnOnce() + Send + 'static>;
+type BlockingJob = Box<dyn FnOnce(&AtomicU64) + Send + 'static>;
 
 /// Error returned if a `spawn_blocking` task panics before producing a result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -628,7 +628,7 @@ pub struct BlockingTask<R> {
 }
 
 impl<R> BlockingTask<R> {
-    /// Blocks the caller until the work-stealing pool finishes executing this job.
+    /// Blocks the caller until this job finishes and its completion has been counted.
     pub fn join(self) -> Result<R, BlockingJoinError> {
         let mut guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
         while guard.is_none() {
@@ -637,7 +637,7 @@ impl<R> BlockingTask<R> {
         guard.take().expect("task state populated before notify")
     }
 
-    /// Non-blocking poll for task completion.
+    /// Non-blocking poll for task completion. A returned outcome is already counted.
     pub fn try_join(&self) -> Option<Result<R, BlockingJoinError>> {
         let mut guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.take()
@@ -649,6 +649,7 @@ impl<R> BlockingTask<R> {
 pub struct PoolStats {
     pub workers: usize,
     pub submitted: u64,
+    /// Terminal jobs, including caught panics and jobs whose handles were discarded.
     pub completed: u64,
     pub steals: u64,
 }
@@ -761,7 +762,7 @@ impl WorkStealingPool {
             cv: Condvar::new(),
         });
         let slot_for_job = Arc::clone(&slot);
-        let job: BlockingJob = Box::new(move || {
+        let job: BlockingJob = Box::new(move |completed| {
             let outcome = match panic::catch_unwind(AssertUnwindSafe(f)) {
                 Ok(val) => Ok(val),
                 Err(_) => Err(BlockingJoinError {
@@ -769,6 +770,10 @@ impl WorkStealingPool {
                 }),
             };
             let mut guard = slot_for_job.state.lock().unwrap_or_else(|e| e.into_inner());
+            // Count the terminal outcome before releasing the slot to join/try_join.
+            // The slot mutex publishes both the result and this increment to its observer;
+            // no separate ordering guarantee across telemetry fields is needed.
+            completed.fetch_add(1, Ordering::Relaxed);
             *guard = Some(outcome);
             slot_for_job.cv.notify_all();
         });
@@ -796,7 +801,7 @@ impl WorkStealingPool {
         BlockingTask { slot }
     }
 
-    /// Returns snapshot telemetry counters for this work-stealing pool.
+    /// Returns telemetry counters for this pool; fields are not one atomic snapshot.
     pub fn stats(&self) -> PoolStats {
         PoolStats {
             workers: self.shared.deques.len(),
@@ -832,7 +837,7 @@ fn worker_loop(worker_id: usize, shared: &PoolShared) {
             .or_else(|| shared.try_steal(worker_id))
         {
             shared.pending_jobs.fetch_sub(1, Ordering::SeqCst);
-            job();
+            job(&shared.completed);
             #[cfg(test)]
             {
                 // Pause after the job has returned, before the worker's next action.
@@ -847,7 +852,6 @@ fn worker_loop(worker_id: usize, shared: &PoolShared) {
                     let _ = hook.release.recv();
                 }
             }
-            shared.completed.fetch_add(1, Ordering::Relaxed);
             continue;
         }
 
@@ -1183,7 +1187,9 @@ mod tests {
         }
     }
 
-    fn join_with_watchdog<R: Send + 'static>(task: BlockingTask<R>) -> Result<R, BlockingJoinError> {
+    fn join_with_watchdog<R: Send + 'static>(
+        task: BlockingTask<R>,
+    ) -> Result<R, BlockingJoinError> {
         let (tx, rx) = mpsc::channel();
         let joiner = thread::spawn(move || {
             let _ = tx.send(task.join());
