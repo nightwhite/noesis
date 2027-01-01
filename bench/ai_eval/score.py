@@ -12,7 +12,9 @@ Needs unprivileged user/net/PID/mount namespaces, bubblewrap with --disable-user
 util-linux prlimit/unshare, GCC+binutils, an official Linux GNU rustc with
 -C linker-features support, and the Noesis adapter above. A missing prerequisite
 is not a model failure. AI_EVAL_NOESIS_WORKER may select a trusted build of the
-adapter. The toolchain and controller must be installed by a trusted operator.
+adapter. If rustc on PATH is a rustup proxy, set AI_EVAL_RUST_SYSROOT to the
+already installed toolchain directory, not the rustup home; no auto-install or
+toolchain manager is invoked. Toolchain and controller are trusted operator inputs.
 
 Each phase gets a fresh namespace, a private 128 MiB scratch mount, non-root
 UID, no capabilities, no external network, 64 processes, 3 GiB address space per

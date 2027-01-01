@@ -137,3 +137,10 @@ class ScoreTests(unittest.TestCase):
                     stub.chmod(0o700)
                     v=verdict(TASKS[0], 'noesis', '!N2\ninvalid', AI_EVAL_NOESIS_WORKER=str(stub))
                     self.assertEqual((v['status'],v['diagnostics_state']),(expected,diag))
+
+    def test_tool_discovery_never_runs_a_host_compiler_or_rustup(self):
+        # Discovery must not implicitly invoke a rustup proxy that might download a toolchain.
+        from worker import Sandbox
+        with patch('worker.subprocess.check_output',side_effect=AssertionError("host tool invoked")):
+            sandbox=Sandbox('rust')
+        self.assertIn('/rust/bin/rustc',sandbox.binds)

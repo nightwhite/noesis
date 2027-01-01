@@ -6,6 +6,7 @@ import platform
 import re
 import selectors
 import signal
+import shutil
 import subprocess
 import tempfile
 import time
@@ -116,7 +117,15 @@ class Sandbox:
         libs = ['libc.so.6','libm.so.6','libgcc_s.so.1','libstdc++.so.6',
                 'libdl.so.2','libpthread.so.0','librt.so.1','libsmartcols.so.1']
         if language == 'rust':
-            root = Path(subprocess.check_output(['rustc','--print','sysroot'],text=True,timeout=5).strip())
+            # Never invoke rustup/host tools to discover paths: rustup may auto-install.
+            configured = os.environ.get('AI_EVAL_RUST_SYSROOT')
+            if configured:
+                root = Path(configured).resolve(strict=True)
+            else:
+                driver = shutil.which('rustc')
+                if not driver:
+                    raise OSError('no installed Rust toolchain')
+                root = Path(driver).resolve(strict=True).parent.parent
             self.bind(root/'bin/rustc','/rust/bin/rustc')
             for lib in (root/'lib').glob('*.so*'):
                 self.bind(lib,'/rust/lib/'+lib.name)
@@ -125,11 +134,15 @@ class Sandbox:
             self.bind('/usr/bin/cc','/usr/bin/cc')
             self.bind('/usr/bin/ld','/bin/ld')
             self.bind('/bin/cat','/bin/cat')
-            gccroot = Path(subprocess.check_output(['/usr/bin/cc','-print-libgcc-file-name'],
-                                                   text=True,timeout=5).strip()).parent
+            cc = Path('/usr/bin/cc').resolve(strict=True)
+            version = re.fullmatch(r'(?:x86_64-linux-gnu-)?gcc-(\d+)', cc.name)
+            if not version:
+                raise OSError('expected Debian-style GCC toolchain')
+            gccroot = Path('/usr/lib/gcc/x86_64-linux-gnu') / version[1]
             self.bind(gccroot,str(gccroot))
-            collect = Path(subprocess.check_output(['/usr/bin/cc','-print-prog-name=collect2'],
-                                                   text=True, timeout=5).strip())
+            collect = Path('/usr/libexec/gcc/x86_64-linux-gnu') / version[1] / 'collect2'
+            if not collect.is_file():
+                collect = gccroot / 'collect2'
             self.bind(collect,str(collect))
             plugin = collect.with_name('liblto_plugin.so')
             if plugin.is_file():
