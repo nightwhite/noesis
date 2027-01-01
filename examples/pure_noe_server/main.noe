@@ -61,7 +61,7 @@ fn serve_loop(db_path: String, listen_port: i64) -> i64 {
         if storage_failed == 0 {
             io::println("pure_noe_server_graceful_shutdown")
         } else {
-            io::eprintln("pure_noe_server_storage_outcome_unknown")
+            io::eprintln("pure_noe_server_storage_failure")
         }
     }
 
@@ -116,6 +116,12 @@ fn serve_loop(db_path: String, listen_port: i64) -> i64 {
 
         if path.starts_with("/api/kv/") {
             let key = path.slice(8, path.len())
+            if key.is_null() {
+                // A failed key copy is not a missing key.
+                storage_failed = 1
+                let _rc = req.respond(503, "application/json", "{\"error\":\"storage_resource_failed\"}")
+                break
+            }
             if meth.eq("PUT") {
                 let prc = db.put(key, body)
                 if prc != 0 {
@@ -133,6 +139,13 @@ fn serve_loop(db_path: String, listen_port: i64) -> i64 {
             if meth.eq("GET") {
                 let val = db.get(key)
                 if val.is_null() {
+                    // The existing ABI returns null on absence or allocation failure.
+                    // One writer, one request at a time makes this check consistent.
+                    if db.has(key) {
+                        storage_failed = 1
+                        let _rc = req.respond(503, "application/json", "{\"error\":\"storage_resource_failed\"}")
+                        break
+                    }
                     let _rc = req.respond(404, "application/json", "{\"error\":\"not_found\"}")
                 } else {
                     let _rc = req.respond(200, "text/plain; charset=utf-8", val)
