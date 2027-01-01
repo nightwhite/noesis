@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to package (e.g. v1.0.0; defaults to git ref name)"
+        description: "Existing release tag at this commit (required when dispatching from a branch)"
         required: false
         default: ""
       prerelease:
@@ -46,13 +46,10 @@ jobs:
           elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           else
-            TAG="v$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            echo "Select an existing release tag at this commit (tag input required on branch dispatch)." >&2
+            exit 1
           fi
-          case "$TAG" in
-            v|*[!A-Za-z0-9._-]*) echo "Invalid release tag" >&2; exit 1 ;;
-            v*) ;;
-            *) echo "Expected a v-prefixed tag" >&2; exit 1 ;;
-          esac
+          sh scripts/require-release-tag.sh "$TAG"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
 
       - uses: dtolnay/rust-toolchain@stable
@@ -231,9 +228,10 @@ jobs:
 
           Zero-dependency single-binary release embedding \`skills/noesis/SKILL.md\`, the built-in \`noesis mcp\` stdio server, Tier-1 \`x86_64\` JIT, Tier-2 Direct LLVM 18 IR compiler, formal Octagon/Presburger verifier, and Stage-2 self-hosting toolchain.
 
-          ### Quick Install (\`curl | sh\`)
+          ### Quick Install (versioned release asset)
           \`\`\`sh
-          curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/${TAG}/scripts/install.sh | sh -s -- --version ${TAG}
+          curl -fsSL https://github.com/${{ github.repository }}/releases/download/${TAG}/install.sh -o install.sh &&
+          sh install.sh --version ${TAG} --verify-checksum
           \`\`\`
 
           ### Verify Checksums & Provenance
@@ -265,16 +263,18 @@ jobs:
           if [ "${{ inputs.prerelease }}" = "true" ] || echo "${TAG}" | grep -qE -- '-(alpha|beta|rc)'; then
             PRERELEASE_FLAG="--prerelease"
           fi
+          # Recheck immediately before publication: a tag can move while the
+          # package and runtime gates run. Never upload over an existing release.
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" release-assets/* --clobber
-            gh release edit "${TAG}" --title "Noesis ${TAG}" --notes-file release-notes.md
-          else
-            gh release create "${TAG}" \
-              release-assets/* \
-              --title "Noesis ${TAG}" \
-              --notes-file release-notes.md \
-              ${PRERELEASE_FLAG}
+            echo "Release ${TAG} already exists; refusing to replace its assets." >&2
+            exit 1
           fi
+          sh scripts/require-release-tag.sh "$TAG"
+          gh release create "${TAG}" \
+            --verify-tag \
+            release-assets/* \
+            --title "Noesis ${TAG}" --notes-file release-notes.md \
+            ${PRERELEASE_FLAG}
 
   deploy-pages:
     name: Deploy Interactive Docs & Benchmark Site to GitHub Pages

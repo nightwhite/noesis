@@ -91,13 +91,15 @@ built with the new gate, **not v1.2.0**, whose published x64 binary requires
 glibc 2.43. Until a gated release is published, build from source on these
 distributions. This gate does not cover ARM, musl, Windows or macOS.
 
-For a compatible release, install the checksum-verified archive, then try
-this in an empty directory. No checkout, Rust, C compiler or LLVM is needed
+Once a gated release is available, select its exact published tag and install
+the checksum-verified archive from that same release, then try this in an
+empty directory. No checkout, Rust, C compiler or LLVM is needed
 for this JIT example.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/nightwhite/noesis/main/scripts/install.sh -o install.sh
-sh install.sh
+TAG=vX.Y.Z # replace with the exact gated release tag (not v1.2.0)
+curl -fsSL "https://github.com/nightwhite/noesis/releases/download/${TAG}/install.sh" -o install.sh &&
+  sh install.sh --version "$TAG" --verify-checksum
 export PATH="$HOME/.noesis/bin:$PATH"
 printf '!N3\nfn main() -> i64 { ret 7 }\n' > hello.noe
 noesis check hello.noe
