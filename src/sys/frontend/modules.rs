@@ -885,7 +885,11 @@ fn parse_module(
                 pos += 1;
             }
             other => {
-                let legacy_extern = if generated.is_none() { ", `extern fn`" } else { "" };
+                let legacy_extern = if generated.is_none() {
+                    ", `extern fn`"
+                } else {
+                    ""
+                };
                 return Err(FrontendError::in_module(
                     FrontendErrorKind::ParseError,
                     mod_path,

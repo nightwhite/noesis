@@ -2444,14 +2444,25 @@ fn m13_linked_raii_scalar_origin_entrypoints() {
         let inline_args = vec![("path", path.clone()), ("source", main.into())];
         let inline = call(inline_args.clone());
         assert_eq!(inline.get("ok").unwrap().as_bool(), Some(false));
-        for case in cases().into_iter().filter(|c| c.name.starts_with("raii=true/")) {
+        for case in cases()
+            .into_iter()
+            .filter(|c| c.name.starts_with("raii=true/"))
+        {
             let src = case.source.replace("fn probe", "pub fn probe");
-            assert_eq!(src.lines().nth(case.line - 1).unwrap().trim(), case.target.trim());
+            assert_eq!(
+                src.lines().nth(case.line - 1).unwrap().trim(),
+                case.target.trim()
+            );
             fs::write(&dep, &src).unwrap();
             let human = cli_check(&entry, false);
             let json = cli_check(&entry, true);
             let exit = Some(i32::from(case.fault.is_some()));
-            assert_eq!((human.status.code(), json.status.code()), (exit, exit), "{}", case.name);
+            assert_eq!(
+                (human.status.code(), json.status.code()),
+                (exit, exit),
+                "{}",
+                case.name
+            );
             let r = report(&json);
             let mut args = vec![("path", path.clone())];
             assert_eq!(call(args.clone()), r);
@@ -2462,15 +2473,26 @@ fn m13_linked_raii_scalar_origin_entrypoints() {
             if let Some(fault) = case.fault {
                 let (code, phase, keyword) = match fault {
                     Fault::Bounds => ("E3001", "prover", "UNPROVEN BOUNDS"),
-                    Fault::Unreachable => ("E1001", "parse", "unreachable match arm after wildcard"),
+                    Fault::Unreachable => {
+                        ("E1001", "parse", "unreachable match arm after wildcard")
+                    }
                 };
                 assert_eq!(r.get("path").unwrap().as_str(), dep.to_str());
                 assert_eq!(ds.len(), 1);
                 assert_eq!(ds[0].get("code").unwrap().as_str(), Some(code));
                 assert_eq!(ds[0].get("phase").unwrap().as_str(), Some(phase));
                 assert_eq!(ds[0].get("line").unwrap().as_usize(), Some(case.line));
-                assert!(ds[0].get("message").unwrap().as_str().unwrap().contains(keyword));
-                assert!(String::from_utf8_lossy(&human.stderr).contains(&format!("{}:{}: {code}", dep.display(), case.line)));
+                assert!(ds[0]
+                    .get("message")
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .contains(keyword));
+                assert!(String::from_utf8_lossy(&human.stderr).contains(&format!(
+                    "{}:{}: {code}",
+                    dep.display(),
+                    case.line
+                )));
                 args.push(("apply_patch", true.into()));
                 let checked = call(args);
                 assert_eq!(checked.get("patch_applied").unwrap().as_bool(), Some(false));
@@ -2478,12 +2500,22 @@ fn m13_linked_raii_scalar_origin_entrypoints() {
             } else {
                 assert!(ds.is_empty());
                 assert_eq!(r.get("path").unwrap().as_str(), entry.to_str());
-                assert_eq!(r.get("functions_verified").unwrap().as_usize(), Some(case.functions + 1));
-                assert_eq!(r.get("eliminated_bounds_checks").unwrap().as_usize(), Some(case.checks));
+                assert_eq!(
+                    r.get("functions_verified").unwrap().as_usize(),
+                    Some(case.functions + 1)
+                );
+                assert_eq!(
+                    r.get("eliminated_bounds_checks").unwrap().as_usize(),
+                    Some(case.checks)
+                );
             }
             assert_eq!(fs::read(&dep).unwrap(), src.as_bytes());
             assert_eq!(fs::read(&entry).unwrap(), main.as_bytes());
-            println!("{file}/{}: {}", case.name, String::from_utf8_lossy(&json.stdout));
+            println!(
+                "{file}/{}: {}",
+                case.name,
+                String::from_utf8_lossy(&json.stdout)
+            );
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2513,7 +2545,10 @@ fn m13_matrix_legacy_typed_extern_does_not_authorize_mapped_check() {
             assert!(nir.extern_fn("helper__external_value").is_none());
             let human = cli_check(&entry, false);
             let json = cli_check(&entry, true);
-            assert_eq!((human.status.code(), json.status.code()), (Some(1), Some(1)));
+            assert_eq!(
+                (human.status.code(), json.status.code()),
+                (Some(1), Some(1))
+            );
             let r = report(&json);
             assert_eq!(r.get("path").unwrap().as_str(), dep.to_str());
             assert_eq!(r.get("ok").unwrap().as_bool(), Some(false));
@@ -2522,23 +2557,43 @@ fn m13_matrix_legacy_typed_extern_does_not_authorize_mapped_check() {
             assert_eq!(ds[0].get("code").unwrap().as_str(), Some("E1001"));
             assert_eq!(ds[0].get("phase").unwrap().as_str(), Some("parse"));
             assert_eq!(ds[0].get("line").unwrap().as_usize(), Some(2));
-            assert!(ds[0].get("message").unwrap().as_str().unwrap().contains("extern"));
-            assert!(String::from_utf8_lossy(&human.stderr).contains(&format!("{}:2: E1001", dep.display())));
+            assert!(ds[0]
+                .get("message")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .contains("extern"));
+            assert!(String::from_utf8_lossy(&human.stderr)
+                .contains(&format!("{}:2: E1001", dep.display())));
             id += 1;
             let args = JsonValue::object([("path", entry.to_str().unwrap().into())]);
             assert_eq!(tool_json(&client.call_tool(id, "noesis_check", args)), r);
             assert_eq!(fs::read(&dep).unwrap(), src.as_bytes());
-            println!("matrix retains legacy ABI symbol, mapped checker rejects {file}: {}", String::from_utf8_lossy(&json.stdout));
+            println!(
+                "matrix retains legacy ABI symbol, mapped checker rejects {file}: {}",
+                String::from_utf8_lossy(&json.stdout)
+            );
         }
-        let bad = n3.replace("probe() -> u64", "probe(a: ro<u64>, i: usize) -> u64").replace("ret 0", "ret a[i]");
+        let bad = n3
+            .replace("probe() -> u64", "probe(a: ro<u64>, i: usize) -> u64")
+            .replace("ret 0", "ret a[i]");
         fs::write(&dep, bad).unwrap();
         let err = lower_matrix_file_to_nir(&entry).unwrap_err().to_string();
         assert!(err.contains("UNPROVEN BOUNDS"), "{err}");
-        let matrix = Command::new(noesis_bin()).arg("matrix").arg(&entry).arg("--json").env("PATH", "").output().unwrap();
+        let matrix = Command::new(noesis_bin())
+            .arg("matrix")
+            .arg(&entry)
+            .arg("--json")
+            .env("PATH", "")
+            .output()
+            .unwrap();
         assert!(!matrix.status.success());
         assert!(matrix.stdout.is_empty());
         let stderr = String::from_utf8(matrix.stderr).unwrap();
-        assert!(stderr.contains("UNPROVEN BOUNDS") && !stderr.contains("Clang driver"), "{stderr}");
+        assert!(
+            stderr.contains("UNPROVEN BOUNDS") && !stderr.contains("Clang driver"),
+            "{stderr}"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
     client.shutdown();
