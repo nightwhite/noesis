@@ -24,6 +24,8 @@ use buf reloc_add
 
 use x64_enc x64_jmp_rel32
 use x64_enc x64_jcc_rel32
+use x64_enc x64_cpuid
+use x64_enc x64_read_xcr0
 use x64_enc x64_mov_rr
 use x64_enc x64_mov32_rr
 use x64_enc x64_mov_ri32
@@ -807,6 +809,43 @@ fn emit_f32_dot_simd %0:mut<u8> %1:mut<usize> %2:mut<usize> %3:mut<usize> %4:ro<
   %43:i32 = call vreg_slot_disp %4 %1 %14
   call x64_movss_store %0 %1 5 %43 0
   ret true
+end
+
+// Branch to the ordinary scalar reduction unless this execution CPU and OS can
+// run the entire selected kernel. The ELF is portable across hosts and cache
+// hits; the compiler machine's feature bits are NOT an execution contract.
+pub fn simd_guard_or_scalar %0:mut<u8> %1:mut<usize> %2:mut<usize> %3:ro<u8> %4:ro<usize> %5:usize %6:usize -> void
+  %7:bool = eq %5 3 // byte delimiter scan, all other patterns reduce f32
+  %8:i32 = sel %7 64 16
+  call simd_load_trip %0 %1 %3 %4 0
+  call x64_alu64_ri32 %0 %1 7 0 %8
+  call simd_jcc_lbl %0 %1 %2 0x82 %6 // jb scalar: no complete vector
+
+  call x64_cpuid %0 %1 0
+  call x64_alu64_ri32 %0 %1 7 0 7
+  call simd_jcc_lbl %0 %1 %2 0x82 %6 // leaf 7 is unavailable
+
+  // Leaf 1 ECX: XSAVE (26), OSXSAVE (27), AVX (28); delimiter also uses POPCNT (23).
+  %9:i32 = sel %7 0x1C800000 0x1C000000
+  call x64_cpuid %0 %1 1
+  call x64_alu64_ri32 %0 %1 4 1 %9
+  call x64_alu64_ri32 %0 %1 7 1 %9
+  call simd_jcc_lbl %0 %1 %2 0x85 %6
+
+  // OS has enabled XMM/YMM, opmask, upper ZMM and high 16 ZMM registers.
+  call x64_read_xcr0 %0 %1
+  call x64_alu64_ri32 %0 %1 4 0 0xE6
+  call x64_alu64_ri32 %0 %1 7 0 0xE6
+  call simd_jcc_lbl %0 %1 %2 0x85 %6
+
+  // Leaf 7 EBX: F (16) + BW (30) for byte/mask operations, or F + DQ (17)
+  // for all three floating-point paths (VEXTRACTF32X8 in avx512_hsum_f32).
+  %10:i32 = sel %7 0x40010000 0x00030000
+  call x64_cpuid %0 %1 7
+  call x64_alu64_ri32 %0 %1 4 11 %10
+  call x64_alu64_ri32 %0 %1 7 11 %10
+  call simd_jcc_lbl %0 %1 %2 0x85 %6
+  ret
 end
 
 // Dispatch AVX-512 SIMD emission for `pat_info[0]` (1..4); returns `true` if emitted.

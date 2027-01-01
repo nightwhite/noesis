@@ -100,6 +100,7 @@ use opt_regalloc is_pow2_shift
 use opt_regalloc analyze_function
 use opt_regalloc classify_reduce_loop
 
+use simd_emit simd_guard_or_scalar
 use simd_emit emit_reduce_simd
 
 // =============================================================================
@@ -2736,20 +2737,25 @@ pub fn compile_native_fn %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:mut<usize> %4:ro<
               %294:usize = cast usize %291
               set %292 = %294
             end
-            // Fast path: AVX-512 SIMD emission for classified `reduce_add`
+            // Both variants share the exit label bound by cg_emit_yield. Keep
+            // the scalar body even when we emit an optimized variant.
+            %305:usize = call fresh_lbl %2 // exit_lbl
+            // Fast path: guarded AVX-512 emission for classified `reduce_add`
             if_cond %273
               %295:usize = call classify_reduce_loop %0 %2 %3 %6 %11
               %296:bool = ne %295 0
               if_cond %296
+                %319:usize = call fresh_lbl %2 // scalar_entry
+                call simd_guard_or_scalar %1 %2 %9 %6 %11 %295 %319
                 %297:bool = call emit_reduce_simd %1 %2 %8 %9 %6 %11
                 if_cond %297
-                  %298:usize = ld %11 4 // body_end_cursor (post-yield)
-                  st %2 9 %298
-                  continue_loop
+                  call cg_jmp_lbl %1 %2 %9 %305
                 end
+                %298:usize = call buf_pos %2
+                call lbl_bind %8 %319 %298
               end
             end
-            // Scalar fallback loop for unclassified `reduce_*`
+            // Scalar fallback for unclassified reductions or unsupported CPUs
             var %299:usize = 0 // 0=add, 1=max, 2=min, 3=xor
             if_cond %277
               set %299 = 1
@@ -2779,7 +2785,6 @@ pub fn compile_native_fn %0:ro<u8> %1:mut<u8> %2:mut<usize> %3:mut<usize> %4:ro<
             call x64_mov_ri32 %1 %2 0 0
             call cg_store_gp_vreg %1 %2 %6 %292 0 // iv = 0
             %304:usize = call fresh_lbl %2 // head_lbl
-            %305:usize = call fresh_lbl %2 // exit_lbl
             %306:usize = call buf_pos %2
             call lbl_bind %8 %304 %306
             call cg_load_gp_vreg %1 %2 %6 %7 0 %292
