@@ -1616,7 +1616,7 @@ impl OctagonDomain {
                 // then scan upward from `max(lo, 0)` within the feasible interval.
                 let mut candidates: Vec<i128> = Vec::with_capacity(16);
                 for &pref in &[3_i128, 0_i128, 5_i128, 6_i128] {
-                    if !is_pow2_val(pref) && pref >= lo && hi.map_or(true, |h| pref <= h) {
+                    if !is_pow2_val(pref) && pref >= lo && hi.is_none_or(|h| pref <= h) {
                         candidates.push(pref);
                     }
                 }

@@ -139,3 +139,23 @@ jobs:
           RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_json
           RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_swisstable
           RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_sort
+
+  msrv:
+    name: Exact Rust source-build floor (Linux x86-64)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test manifest selection
+        run: sh scripts/tests/check-msrv.sh
+      - name: Install exact manifest toolchain
+        run: |
+          floor=$(sh scripts/check-msrv.sh --print)
+          rustup toolchain install "$floor" --profile minimal
+      - name: Test compiler selection against ambient wrappers
+        run: sh scripts/tests/check-msrv-toolchain.sh
+      - name: Check all host targets and execute the built CLI
+        run: sh scripts/check-msrv.sh --check

@@ -516,7 +516,7 @@ impl FnState {
 
     fn usable_scalar_regs(&self, expected: Option<ScalarType>) -> Vec<(u32, SysType)> {
         self.usable_regs_matching(|_, info| match &info.ty {
-            SysType::Scalar(s) => expected.map_or(true, |e| *s == e),
+            SysType::Scalar(s) => expected.is_none_or(|e| *s == e),
             _ => false,
         })
     }
@@ -531,8 +531,8 @@ impl FnState {
                 return false;
             }
             match &info.ty {
-                SysType::MutSlice(t) => elem.map_or(true, |e| *t == e),
-                SysType::RoSlice(t) if !mut_only => elem.map_or(true, |e| *t == e),
+                SysType::MutSlice(t) => elem.is_none_or(|e| *t == e),
+                SysType::RoSlice(t) if !mut_only => elem.is_none_or(|e| *t == e),
                 _ => false,
             }
         })
@@ -992,7 +992,7 @@ fn is_align_spec_prefix(tok: &str) -> bool {
 }
 
 fn scalar_matches_set(s: ScalarType, allowed: &Option<ScalarSet>) -> bool {
-    allowed.as_ref().map_or(true, |set| set.contains(s))
+    allowed.as_ref().is_none_or(|set| set.contains(s))
 }
 
 fn validate_type_prefix(tok: &str, slot: &TypeSlot, decls: &ModuleDecls) -> bool {
