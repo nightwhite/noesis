@@ -13,7 +13,7 @@ const OUT: &str = "noesis-executable-output";
 
 pub(crate) struct Executable {
     emitted: LlvmEmitOutput,
-    driver: Tool,
+    compiler_name: String,
     codegen: Job,
     linker: Job,
     link_object: usize,
@@ -23,7 +23,10 @@ impl Executable {
     pub fn prepare(module: &NirModule, opts: &LlvmBuildOptions) -> Result<Self, LlvmError> {
         debug_assert_eq!(opts.crate_type, CrateType::Bin);
         let emitted = emit_llvm_ir_detailed(module, opts)?;
-        let driver = Tool::resolve(&detect_llvm_clang()?)?;
+        // The logical name comes only from detect_llvm_clang's fixed candidate list.
+        // Do not expose driver installation paths (or newlines in them) to metadata/MCP.
+        let compiler_name = detect_llvm_clang()?;
+        let driver = Tool::resolve(&compiler_name)?;
         let runtime = if module.extern_fns.is_empty() {
             None
         } else {
@@ -84,7 +87,7 @@ impl Executable {
         linker.identify(&mut h, &slots);
         Ok(Self {
             emitted,
-            driver,
+            compiler_name,
             codegen,
             linker,
             link_object,
@@ -124,7 +127,7 @@ impl Executable {
             output_bytes,
             target: opts.target.clone(),
             crate_type: CrateType::Bin,
-            compiler: self.driver.path.display().to_string(),
+            compiler: self.compiler_name,
             opt_report: self.emitted.opt_report,
             narrow_simd_loops_emitted: self.emitted.narrow_simd_loops_emitted,
         })

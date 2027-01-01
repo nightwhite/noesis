@@ -40,6 +40,12 @@ fn legacy_executable_entry_not_reused() {
     let key = ArtifactKey::from_build_options(nir.structural_hash_hex(), &opts);
     let path = tmp.0.join("legacy-bin");
     let out = compile_nir_llvm(&nir, &opts, &path).unwrap();
+    assert_eq!(
+        Some(out.compiler.as_str()),
+        Path::new(&out.compiler)
+            .file_name()
+            .and_then(|p| p.to_str())
+    );
     let legacy = CachedArtifact::new(
         &key,
         out.compiler,
@@ -61,6 +67,16 @@ fn legacy_executable_entry_not_reused() {
         "accepted legacy local={} remote={}",
         local_result.hit,
         remote_result.hit
+    );
+    assert_eq!(
+        Some(local_result.artifact.compiler.as_str()),
+        Path::new(&legacy.compiler)
+            .file_name()
+            .and_then(|p| p.to_str())
+    );
+    assert_eq!(
+        remote_result.artifact.compiler,
+        local_result.artifact.compiler
     );
     assert_ne!(local_result.artifact.cache_key, legacy.cache_key);
     assert_eq!(
