@@ -951,6 +951,12 @@ fn m13_scalar_match_recursive_origins() {
                 .position(|s| s.contains(":u64 = ld "))
                 .unwrap();
             let actual = out.line_map[load];
+            if case.name.starts_with("wrapped/") {
+                let all_load_origins = out.n2_source.lines().enumerate().filter_map(|(i, text)| {
+                    text.contains(":u64 = ld ").then_some(out.line_map[i])
+                }).collect::<Vec<_>>();
+                assert_eq!(all_load_origins, [10, 11], "identical RHS spellings keep distinct origins");
+            }
             println!("{} source line {actual} expected {}", case.name, case.line);
             if actual != case.line {
                 wrong.push((case.name, actual, case.line));

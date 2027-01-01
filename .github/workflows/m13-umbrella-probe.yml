@@ -1,0 +1,56 @@
+name: M13 combined frontend and matrix preflight
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dot/m13-140'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Capture formatting edits
+        run: |
+          cargo fmt --all
+          git diff --no-color -- '*.rs'
+      - name: Prove mapped authorization rejects the blind merge
+        run: |
+          cp src/sys/frontend/modules.rs "$RUNNER_TEMP/guarded-modules.rs"
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("src/sys/frontend/modules.rs")
+          source = path.read_text()
+          guarded = '"extern" if generated.is_none() => {'
+          assert source.count(guarded) == 1
+          path.write_text(source.replace(guarded, '"extern" => {', 1))
+          PY
+          set +e
+          cargo test --locked --lib m13_linked_raii_extern_user_and_raw_declarations_stay_private -- --nocapture 2>&1 | tee "$RUNNER_TEMP/blind-merge-red.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          cp "$RUNNER_TEMP/guarded-modules.rs" src/sys/frontend/modules.rs
+          test "$status" -ne 0
+          grep -F 'accepted extern fn' "$RUNNER_TEMP/blind-merge-red.log"
+      - name: Mapped generated extern acceptance and fail-closed controls
+        run: cargo test --locked --lib m13_linked_raii_extern_ -- --nocapture
+      - name: All real frontend CLI/JSON/MCP boundary tests
+        run: cargo test --locked --test mcp_server m13_ -- --nocapture
+      - name: Scalar and recursive origin projection
+        run: |
+          cargo test --locked --test n3_frontend m13_scalar_match_ -- --nocapture
+          cargo test --locked --lib m13_scalar_projection_ -- --nocapture
+      - name: Actual eight-target matrix with verified N3 and LTO
+        run: |
+          clang --version
+          ld --version | head -1
+          if command -v ld.lld >/dev/null; then ld.lld --version; fi
+          cargo test --locked --test m13_matrix_frontend -- --nocapture
+          printf '!N3\nfn main() -> i64 {\n    ret 7\n}\n' > "$RUNNER_TEMP/m13-matrix-receipt.noe"
+          cargo run --locked -- matrix "$RUNNER_TEMP/m13-matrix-receipt.noe" --json
+      - name: Matrix and frontend regressions
+        run: cargo test --locked --test multi_arch_matrix --test n3_frontend --test counterexample_diag --test generics_enum_modules --test m12_containers --test m12_async_n3
+      - run: cargo clippy --locked --all-targets -- -D warnings
