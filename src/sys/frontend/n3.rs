@@ -50,6 +50,9 @@ pub fn lower_n3_to_n2_with_map(src: &str) -> Result<N3LowerOutput, FrontendError
     } else {
         src
     };
+    if crate::async_rt::has_async_or_defer_syntax(src) {
+        return crate::async_rt::lower_n3_with_async_and_defer(src);
+    }
     let toks = tokenize(src)?;
     let module = Parser::new(toks).parse_module()?;
     let mut fn_sigs: HashMap<String, FnSig> = HashMap::new();
