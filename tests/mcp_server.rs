@@ -2244,7 +2244,12 @@ fn m13_scalar_match_arm_entrypoints() {
         let j = cli_check(&entry, true);
         let valid = case.fault.is_none();
         let exit = Some(i32::from(!valid));
-        assert_eq!((h.status.code(), j.status.code()), (exit, exit), "{}", case.name);
+        assert_eq!(
+            (h.status.code(), j.status.code()),
+            (exit, exit),
+            "{}",
+            case.name
+        );
         let r = report(&j);
         assert_eq!(r.get("ok").unwrap().as_bool(), Some(valid));
         assert_eq!(r.get("dialect").unwrap().as_str(), Some("!N3"));
@@ -2264,7 +2269,11 @@ fn m13_scalar_match_arm_entrypoints() {
         }
         assert_eq!(fs::read(&entry).unwrap(), bytes);
         if let Some(snapshot) = case.snapshot {
-            let lower = Command::new(noesis_bin()).arg("lower").arg(&entry).output().unwrap();
+            let lower = Command::new(noesis_bin())
+                .arg("lower")
+                .arg(&entry)
+                .output()
+                .unwrap();
             assert!(lower.status.success(), "{}", case.name);
             assert_eq!(lower.stdout, snapshot.as_bytes(), "{}", case.name);
         }
@@ -2278,22 +2287,42 @@ fn m13_scalar_match_arm_entrypoints() {
             assert_eq!(ds.len(), 1);
             assert_eq!(ds[0].get("code").unwrap().as_str(), Some(code));
             assert_eq!(ds[0].get("phase").unwrap().as_str(), Some(phase));
-            assert!(ds[0].get("message").unwrap().as_str().unwrap().contains(keyword));
-            assert_eq!(case.source.lines().nth(case.line - 1).unwrap().trim(), case.target.trim());
+            assert!(ds[0]
+                .get("message")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .contains(keyword));
+            assert_eq!(
+                case.source.lines().nth(case.line - 1).unwrap().trim(),
+                case.target.trim()
+            );
             let stderr = String::from_utf8(h.stderr).unwrap();
             let location = format!("{}:{}:", entry.display(), case.line);
             let actual = ds[0].get("line").unwrap().as_usize();
-            println!("{}: actual={actual:?} expected={}; stderr={stderr}", case.name, case.line);
+            println!(
+                "{}: actual={actual:?} expected={}; stderr={stderr}",
+                case.name, case.line
+            );
             if actual != Some(case.line) || !stderr.contains(&location) {
                 wrong.push((case.name, actual, case.line));
             }
         } else {
             assert!(ds.is_empty());
-            assert_eq!(r.get("functions_verified").unwrap().as_usize(), Some(case.functions));
-            assert_eq!(r.get("eliminated_bounds_checks").unwrap().as_usize(), Some(case.checks));
+            assert_eq!(
+                r.get("functions_verified").unwrap().as_usize(),
+                Some(case.functions)
+            );
+            assert_eq!(
+                r.get("eliminated_bounds_checks").unwrap().as_usize(),
+                Some(case.checks)
+            );
         }
     }
     client.shutdown();
     fs::remove_dir_all(dir).unwrap();
-    assert!(wrong.is_empty(), "incorrect original CLI/MCP arm locations: {wrong:?}");
+    assert!(
+        wrong.is_empty(),
+        "incorrect original CLI/MCP arm locations: {wrong:?}"
+    );
 }

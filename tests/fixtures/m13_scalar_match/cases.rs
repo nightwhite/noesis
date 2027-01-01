@@ -36,10 +36,14 @@ pub fn cases() -> Vec<Case> {
                 let snapshot = match (raii, fault, valid) {
                     (false, Fault::Bounds, false) => Some(include_str!("plain_bounds_bad.n2")),
                     (false, Fault::Bounds, true) => Some(include_str!("plain_bounds_ok.n2")),
-                    (false, Fault::Unreachable, true) => Some(include_str!("plain_unreachable_ok.n2")),
+                    (false, Fault::Unreachable, true) => {
+                        Some(include_str!("plain_unreachable_ok.n2"))
+                    }
                     (true, Fault::Bounds, false) => Some(include_str!("raii_bounds_bad.n2")),
                     (true, Fault::Bounds, true) => Some(include_str!("raii_bounds_ok.n2")),
-                    (true, Fault::Unreachable, true) => Some(include_str!("raii_unreachable_ok.n2")),
+                    (true, Fault::Unreachable, true) => {
+                        Some(include_str!("raii_unreachable_ok.n2"))
+                    }
                     (_, Fault::Unreachable, false) => None,
                 };
                 for layout in ["base", "between", "rhs"] {
