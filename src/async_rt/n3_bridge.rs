@@ -103,6 +103,22 @@ pub fn lower_n3_with_async_and_defer(src: &str) -> Result<N3LowerOutput, Fronten
                     },
                 );
             }
+            TopItem::ExternFn(ef) => {
+                if !seen_names.insert(ef.name.clone()) {
+                    return Err(FrontendError::at_line(
+                        FrontendErrorKind::DuplicateSymbol,
+                        ef.start_line,
+                        format!("duplicate extern function `{}` in !N3 module", ef.name),
+                    ));
+                }
+                callees.insert(
+                    ef.name.clone(),
+                    CalleeKind::Sync {
+                        params: ef.params.iter().map(|(_, t)| t.clone()).collect(),
+                        ret_ty: ef.ret_ty.clone(),
+                    },
+                );
+            }
             TopItem::Other(_) => {}
         }
     }
@@ -136,6 +152,13 @@ pub fn lower_n3_with_async_and_defer(src: &str) -> Result<N3LowerOutput, Fronten
     let mut has_sync_items = false;
     for item in &parsed.items {
         match item {
+            TopItem::ExternFn(ef) => {
+                has_sync_items = true;
+                for (off, raw_line) in ef.raw_src.lines().enumerate() {
+                    sync_src_lines.push(raw_line.to_string());
+                    sync_orig_lines.push(ef.start_line + off);
+                }
+            }
             TopItem::Other(o) => {
                 has_sync_items = true;
                 for (off, raw_line) in o.raw_src.lines().enumerate() {
@@ -640,9 +663,18 @@ struct RawAsyncFn {
     start_line: usize,
 }
 
+struct RawExternFn {
+    name: String,
+    params: Vec<(String, String)>,
+    ret_ty: String,
+    raw_src: String,
+    start_line: usize,
+}
+
 enum TopItem {
     SyncFn(RawSyncFn),
     AsyncFn(RawAsyncFn),
+    ExternFn(RawExternFn),
     Other(RawItem),
 }
 
@@ -867,6 +899,92 @@ fn parse_top_level(src: &str) -> Result<ParsedTopLevel, FrontendError> {
                 start_line,
             });
             pos = end_idx;
+            continue;
+        }
+
+        if is_ident_tok(toks.get(pos), "extern") {
+            let fn_idx = skip_nl_idx(&toks, pos + 1);
+            if !is_ident_tok(toks.get(fn_idx), "fn") {
+                return Err(FrontendError::at_line(
+                    FrontendErrorKind::ParseError,
+                    start_line,
+                    "expected `fn` after `extern`",
+                ));
+            }
+            let name_idx = skip_nl_idx(&toks, fn_idx + 1);
+            let name = match toks.get(name_idx).map(|t| &t.kind) {
+                Some(ScanKind::Ident(s)) => s.clone(),
+                _ => {
+                    return Err(FrontendError::at_line(
+                        FrontendErrorKind::ParseError,
+                        start_line,
+                        "expected function name after `extern fn`",
+                    ));
+                }
+            };
+            let lparen_idx = skip_nl_idx(&toks, name_idx + 1);
+            if !is_punct_tok(toks.get(lparen_idx), '(') {
+                return Err(FrontendError::at_line(
+                    FrontendErrorKind::ParseError,
+                    start_line,
+                    format!("expected `(` after `extern fn {name}`"),
+                ));
+            }
+            let rparen_idx = find_matching_delim(&toks, lparen_idx, '(', ')')?;
+            let mut params = Vec::new();
+            let mut p = skip_nl_idx(&toks, lparen_idx + 1);
+            let mut pidx = 0usize;
+            while p < rparen_idx {
+                if matches!(toks.get(p).map(|t| &t.kind), Some(ScanKind::Ident(_)))
+                    && is_punct_tok(toks.get(skip_nl_idx(&toks, p + 1)), ':')
+                {
+                    let pname = match &toks[p].kind {
+                        ScanKind::Ident(s) => s.clone(),
+                        _ => unreachable!(),
+                    };
+                    let colon_idx = skip_nl_idx(&toks, p + 1);
+                    let ty_idx = skip_nl_idx(&toks, colon_idx + 1);
+                    let (pty, next_p) = parse_type_span(src, &toks, ty_idx)?;
+                    params.push((pname, pty));
+                    p = skip_nl_idx(&toks, next_p);
+                } else {
+                    let (pty, next_p) = parse_type_span(src, &toks, p)?;
+                    params.push((format!("__ep{pidx}"), pty));
+                    p = skip_nl_idx(&toks, next_p);
+                }
+                pidx += 1;
+                if is_punct_tok(toks.get(p), ',') {
+                    p = skip_nl_idx(&toks, p + 1);
+                }
+            }
+            let mut cur = skip_nl_idx(&toks, rparen_idx + 1);
+            let mut end_tok_idx = rparen_idx;
+            let ret_ty = if cur + 1 < toks.len()
+                && &src[toks[cur].start..toks[cur].end] == "-"
+                && is_punct_tok(toks.get(cur + 1), '>')
+                && toks[cur].end == toks[cur + 1].start
+            {
+                let rty_start = skip_nl_idx(&toks, cur + 2);
+                let (rty, next_cur) = parse_type_span(src, &toks, rty_start)?;
+                end_tok_idx = next_cur - 1;
+                cur = next_cur;
+                rty
+            } else {
+                "void".to_string()
+            };
+            if is_punct_tok(toks.get(cur), ';') {
+                end_tok_idx = cur;
+                cur += 1;
+            }
+            let raw_src = src[toks[item_start_idx].start..toks[end_tok_idx].end].to_string();
+            items.push(TopItem::ExternFn(RawExternFn {
+                name,
+                params,
+                ret_ty,
+                raw_src,
+                start_line,
+            }));
+            pos = cur;
             continue;
         }
 
@@ -1128,16 +1246,24 @@ impl<'a> SyncBodyParser<'a> {
     fn consume_simple_stmt_end(&mut self, limit: usize) -> usize {
         let mut paren_depth = 0usize;
         let mut bracket_depth = 0usize;
+        let mut brace_depth = 0usize;
         while self.pos < limit {
             match self.toks[self.pos].kind {
                 ScanKind::Punct('(') => paren_depth += 1,
                 ScanKind::Punct(')') => paren_depth = paren_depth.saturating_sub(1),
                 ScanKind::Punct('[') => bracket_depth += 1,
                 ScanKind::Punct(']') => bracket_depth = bracket_depth.saturating_sub(1),
-                ScanKind::Nl | ScanKind::Punct(';') if paren_depth == 0 && bracket_depth == 0 => {
-                    break;
+                ScanKind::Punct('{') => brace_depth += 1,
+                ScanKind::Punct('}') => {
+                    if brace_depth > 0 {
+                        brace_depth -= 1;
+                    } else if paren_depth == 0 && bracket_depth == 0 {
+                        break;
+                    }
                 }
-                ScanKind::Punct('}') if paren_depth == 0 && bracket_depth == 0 => {
+                ScanKind::Nl | ScanKind::Punct(';')
+                    if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 =>
+                {
                     break;
                 }
                 _ => {}

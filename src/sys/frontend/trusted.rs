@@ -509,7 +509,7 @@ pub fn enforce_app_iron_law(module_name: &str, src: &str) -> Result<(), TrustedE
             continue;
         }
         let head = toks[0];
-        if head == "extern" {
+        if head == "extern" && !(toks.len() >= 2 && toks[1] == "fn") {
             return Err(TrustedError::boundary(
                 Some(module_name),
                 Some(*line_no),

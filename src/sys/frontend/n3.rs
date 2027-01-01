@@ -43,19 +43,35 @@ pub fn is_n3_source(src: &str) -> bool {
 /// Lowers a `!N3` source string into canonical `!N2` IR and returns both the `!N2` source and
 /// its 1:1 `!N2 line -> !N3 line` source map.
 pub fn lower_n3_to_n2_with_map(src: &str) -> Result<N3LowerOutput, FrontendError> {
-    let desugared_buf;
-    let src = if super::n3_types::needs_composite_desugaring(src) {
-        desugared_buf = super::n3_types::desugar_n3_composite_types(src)?;
-        desugared_buf.as_str()
+    let raii_buf;
+    let src = if super::n3_std_raii::needs_std_raii_desugaring(src) {
+        raii_buf = super::n3_std_raii::desugar_n3_std_raii(src)?;
+        raii_buf.as_str()
     } else {
         src
     };
     if crate::async_rt::has_async_or_defer_syntax(src) {
         return crate::async_rt::lower_n3_with_async_and_defer(src);
     }
+    let desugared_buf;
+    let src = if super::n3_types::needs_composite_desugaring(src) {
+        desugared_buf = desugar_composite_preserving_externs(src)?;
+        desugared_buf.as_str()
+    } else {
+        src
+    };
     let toks = tokenize(src)?;
     let module = Parser::new(toks).parse_module()?;
     let mut fn_sigs: HashMap<String, FnSig> = HashMap::new();
+    for ef in &module.extern_fns {
+        fn_sigs.insert(
+            ef.name.clone(),
+            FnSig {
+                params: ef.params.clone(),
+                ret: ef.ret_ty.clone(),
+            },
+        );
+    }
     for f in &module.functions {
         fn_sigs.insert(
             f.name.clone(),
@@ -77,6 +93,21 @@ pub fn lower_n3_to_n2_with_map(src: &str) -> Result<N3LowerOutput, FrontendError
         line_map.push(imp.line);
     }
 
+    for ef in &module.extern_fns {
+        let raw = if ef.params.is_empty() {
+            format!("extern fn {} -> {}", ef.name, ef.ret_ty)
+        } else {
+            format!(
+                "extern fn {} {} -> {}",
+                ef.name,
+                ef.params.join(" "),
+                ef.ret_ty
+            )
+        };
+        out_lines.push(raw);
+        line_map.push(ef.line);
+    }
+
     for f in &module.functions {
         let mut lowerer = FnLowerer::new(&fn_sigs);
         lowerer.lower_fn(f)?;
@@ -92,6 +123,108 @@ pub fn lower_n3_to_n2_with_map(src: &str) -> Result<N3LowerOutput, FrontendError
         n2_source,
         line_map,
     })
+}
+
+/// Runs `n3_types::desugar_n3_composite_types` while preserving top-level `extern fn`
+/// declarations and providing exact stub signatures so `n3_types` infers exact return types.
+fn desugar_composite_preserving_externs(src: &str) -> Result<String, FrontendError> {
+    let mut extern_lines: Vec<String> = Vec::new();
+    let mut stub_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut rewritten_lines: Vec<String> = Vec::new();
+
+    for raw_line in src.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("extern fn ") {
+            if let Ok(toks) = tokenize(trimmed) {
+                let mut p = Parser::new(toks);
+                if let Ok(ef) = p.parse_extern_fn() {
+                    extern_lines.push(trimmed.to_string());
+                    stub_names.insert(ef.name.clone());
+                    let params_str = ef
+                        .params
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, ty)| format!("__p{idx}: {ty}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let stub = if ef.ret_ty == "void" {
+                        format!("fn {}({params_str}) {{}}", ef.name)
+                    } else if ef.ret_ty == "bool" {
+                        format!("fn {}({params_str}) -> bool {{ ret false }}", ef.name)
+                    } else if ef.ret_ty == "f32" || ef.ret_ty == "f64" {
+                        format!(
+                            "fn {}({params_str}) -> {} {{ ret 0.0 }}",
+                            ef.name, ef.ret_ty
+                        )
+                    } else {
+                        format!("fn {}({params_str}) -> {} {{ ret 0 }}", ef.name, ef.ret_ty)
+                    };
+                    rewritten_lines.push(stub);
+                    continue;
+                }
+            }
+        }
+        rewritten_lines.push(raw_line.to_string());
+    }
+
+    if extern_lines.is_empty() {
+        return super::n3_types::desugar_n3_composite_types(src);
+    }
+
+    let mut stubbed = rewritten_lines.join("\n");
+    stubbed.push('\n');
+    let lowered = super::n3_types::desugar_n3_composite_types(&stubbed)?;
+
+    // Strip stub `fn <name>(...) { ... }` blocks and re-insert `extern fn` declarations after `!N3`.
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut inserted_externs = false;
+    let lines_vec: Vec<&str> = lowered.lines().collect();
+    let mut i = 0usize;
+    while i < lines_vec.len() {
+        let line = lines_vec[i];
+        let trimmed = line.trim();
+        if !inserted_externs && trimmed == "!N3" {
+            out_lines.push(line.to_string());
+            for el in &extern_lines {
+                out_lines.push(el.clone());
+            }
+            inserted_externs = true;
+            i += 1;
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            if let Some(rest) = line.strip_prefix("fn ") {
+                if let Some(paren_pos) = rest.find('(') {
+                    let fname = rest[..paren_pos].trim();
+                    if stub_names.contains(fname) {
+                        let mut depth = 0i32;
+                        let mut saw_open = false;
+                        while i < lines_vec.len() {
+                            for ch in lines_vec[i].chars() {
+                                if ch == '{' {
+                                    depth += 1;
+                                    saw_open = true;
+                                } else if ch == '}' {
+                                    depth -= 1;
+                                }
+                            }
+                            i += 1;
+                            if saw_open && depth <= 0 {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        out_lines.push(line.to_string());
+        i += 1;
+    }
+
+    let mut result = out_lines.join("\n");
+    result.push('\n');
+    Ok(result)
 }
 
 /// Convenience wrapper returning only the lowered canonical `!N2` source string.
@@ -446,11 +579,19 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, FrontendError> {
 struct N3Module {
     header_line: usize,
     uses: Vec<N3Use>,
+    extern_fns: Vec<N3ExternFn>,
     functions: Vec<N3Fn>,
 }
 
 struct N3Use {
     raw_n2: String,
+    line: usize,
+}
+
+struct N3ExternFn {
+    name: String,
+    params: Vec<String>,
+    ret_ty: String,
     line: usize,
 }
 
@@ -677,6 +818,7 @@ impl Parser {
         }
 
         let mut uses = Vec::new();
+        let mut extern_fns = Vec::new();
         let mut functions = Vec::new();
         while !matches!(self.cur().kind, TokKind::Eof) {
             self.skip_nl();
@@ -685,6 +827,8 @@ impl Parser {
             }
             if self.is_ident("use") {
                 uses.push(self.parse_use()?);
+            } else if self.is_ident("extern") {
+                extern_fns.push(self.parse_extern_fn()?);
             } else {
                 functions.push(self.parse_fn()?);
             }
@@ -693,6 +837,7 @@ impl Parser {
         Ok(N3Module {
             header_line,
             uses,
+            extern_fns,
             functions,
         })
     }
@@ -714,6 +859,48 @@ impl Parser {
         }
         let _ = self.match_op(";");
         Ok(N3Use { raw_n2: raw, line })
+    }
+
+    fn parse_extern_fn(&mut self) -> Result<N3ExternFn, FrontendError> {
+        let line = self.eat_kw("extern")?;
+        self.eat_kw("fn")?;
+        let (name, _) = self.eat_ident()?;
+        self.eat_op("(")?;
+        let mut params = Vec::new();
+        while !self.is_op(")") {
+            self.skip_nl();
+            if self.is_op(")") {
+                break;
+            }
+            if matches!(&self.cur().kind, TokKind::Ident(_))
+                && matches!(&self.peek(1).kind, TokKind::Op(op) if op == ":")
+            {
+                let _ = self.eat_ident()?;
+                self.eat_op(":")?;
+                let pty = self.parse_type()?;
+                params.push(pty);
+            } else {
+                let pty = self.parse_type()?;
+                params.push(pty);
+            }
+            self.skip_nl();
+            if !self.match_op(",") {
+                break;
+            }
+        }
+        self.eat_op(")")?;
+        let ret_ty = if self.match_op("->") {
+            self.parse_type()?
+        } else {
+            "void".to_string()
+        };
+        let _ = self.match_op(";");
+        Ok(N3ExternFn {
+            name,
+            params,
+            ret_ty,
+            line,
+        })
     }
 
     fn parse_fn(&mut self) -> Result<N3Fn, FrontendError> {
@@ -1963,6 +2150,9 @@ impl<'a> FnLowerer<'a> {
                 Ok(hint.unwrap_or("usize").to_string())
             }
             ExprKind::Call(name, args) => {
+                if name == "__noesis_str_from_lit" {
+                    return Ok("i64".to_string());
+                }
                 if (name == "min" || name == "max") && !args.is_empty() {
                     return self.infer_type(&args[0], hint);
                 }
@@ -2218,6 +2408,44 @@ impl<'a> FnLowerer<'a> {
                 Ok((r, ta))
             }
             ExprKind::Call(name, args) => {
+                if name == "__noesis_str_from_lit" {
+                    if args.len() != 1 {
+                        return Err(FrontendError::at_line(
+                            FrontendErrorKind::ParseError,
+                            line,
+                            "`__noesis_str_from_lit` expects 1 string literal argument",
+                        ));
+                    }
+                    let bs = match &args[0].kind {
+                        ExprKind::Str(bs) => bs.clone(),
+                        _ => {
+                            return Err(FrontendError::at_line(
+                                FrontendErrorKind::ParseError,
+                                line,
+                                "`__noesis_str_from_lit` requires a string literal argument",
+                            ));
+                        }
+                    };
+                    if bs.is_empty() {
+                        let r = self.fresh();
+                        self.emit(format!("{r}:i64 = call noesis_str_empty"), line);
+                        return Ok((r, "i64".to_string()));
+                    }
+                    let len = bs.len();
+                    let r_own = self.fresh();
+                    let r_mut = self.fresh();
+                    let r_ro = self.fresh();
+                    let r_str = self.fresh();
+                    self.emit(format!("own_alloc {r_own}:own<u8> {len}"), line);
+                    self.emit(format!("own_mut {r_mut}:mut<u8> {r_own}"), line);
+                    for (idx, &b) in bs.iter().enumerate() {
+                        self.emit(format!("st {r_mut} {idx} {b}"), line);
+                    }
+                    self.emit(format!("own_ro {r_ro}:ro<u8> {r_own}"), line);
+                    self.emit(format!("{r_str}:i64 = call noesis_str_new {r_ro}"), line);
+                    self.emit(format!("own_free {r_own}"), line);
+                    return Ok((r_str, "i64".to_string()));
+                }
                 if (name == "min" || name == "max") && args.len() == 2 {
                     let ty = self.infer_type(&args[0], hint)?;
                     let (r0, ty) = self.lower_expr(&args[0], Some(&ty))?;
