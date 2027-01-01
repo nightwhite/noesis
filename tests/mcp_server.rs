@@ -1890,3 +1890,53 @@ fn m13_cli_reports_original_import_locations() {
         fs::remove_dir_all(entry.parent().unwrap()).unwrap();
     }
 }
+
+#[test]
+fn m13_mcp_file_and_inline_boundaries() {
+    let mut client = McpClient::spawn();
+    client.initialize_newline();
+    let mut id = 1;
+    let mut call = |args: JsonValue| {
+        id += 1;
+        tool_json(&client.call_tool(id, "noesis_check", args))
+    };
+    let valid = valid_n3_project();
+    let path_args =
+        |p: &std::path::Path| JsonValue::object([("path", JsonValue::from(p.to_str().unwrap()))]);
+    assert_eq!(call(path_args(&valid)), report(&cli_check(&valid, true)));
+    for (entry, _, _, keyword) in bad_projects() {
+        assert_eq!(call(path_args(&entry)), report(&cli_check(&entry, true)));
+        if keyword == "bounds" {
+            let p = JsonValue::from(entry.to_str().unwrap());
+            let r = call(JsonValue::object([
+                ("path", p),
+                ("apply_patch", true.into()),
+            ]));
+            assert_eq!(r.get("patch_applied").unwrap().as_bool(), Some(false));
+            assert!(r.get("patched_source").is_none());
+        }
+        fs::remove_dir_all(entry.parent().unwrap()).unwrap();
+    }
+    let inline = fs::read_to_string(&valid).unwrap();
+    let r = call(JsonValue::object([
+        ("source", inline.into()),
+        ("path", JsonValue::from(valid.to_str().unwrap())),
+    ]));
+    assert_eq!(r.get("ok").unwrap().as_bool(), Some(false));
+    let single = "!N3\nfn single() -> u64 {\n ret 0\n}\n";
+    let r = call(JsonValue::object([
+        ("source", single.into()),
+        ("path", JsonValue::from(valid.to_str().unwrap())),
+    ]));
+    assert_eq!(r.get("functions_verified").unwrap().as_usize(), Some(1));
+
+    // Lowered N2 edits cannot be applied to single-file N3 source either.
+    let single_bad = "!N3\nfn probe(a: ro<u64>, i: usize) -> u64 {\n ret a[i]\n}\n";
+    let r = call(JsonValue::object([
+        ("source", single_bad.into()),
+        ("apply_patch", true.into()),
+    ]));
+    assert_eq!(r.get("patch_applied").unwrap().as_bool(), Some(false));
+    assert!(r.get("patched_source").is_none());
+    client.shutdown();
+}
