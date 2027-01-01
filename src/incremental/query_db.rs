@@ -18,12 +18,12 @@
 //!   modifying an unrelated module or unused private function — stops propagation as soon
 //!   as a query produces an equal value (`new_val == old_val`), preserving `changed_at`
 //!   so downstream `verify_module`, `lower_nir`, `semantic_hash`, and `compile_obj` stay
-//!   100% cached (sub-millisecond warm rebuilds!).
+//!   cached. Linked executables also revalidate the external toolchain recipe.
 //! - **Per-function & per-module BLAKE3 semantic fingerprints**: Computes both module-level
 //!   canonical NIR BLAKE3-256 digests and per-function semantic hashes.
 //! - **Cross-process persistent caching**: Composes directly with
 //!   [`crate::lockpkg::ContentCache`] so cold process restarts recover verified `.noeb` v2,
-//!   `.ll`, and `.o` artifacts directly from disk with zero LLVM/Clang invocations.
+//!   `.ll`, and `.o` artifacts directly from disk; executables resolve the link job before lookup.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1505,7 +1505,11 @@ fn llvm_build_options_eq(a: &LlvmBuildOptions, b: &LlvmBuildOptions) -> bool {
         && a.crate_type == b.crate_type
         && a.symbol_prefix == b.symbol_prefix
         && a.run_nir_opt == b.run_nir_opt
-        && a.opt_config.fast_math == b.opt_config.fast_math
+        && if a.crate_type == CrateType::Bin {
+            a.opt_config == b.opt_config
+        } else {
+            a.opt_config.fast_math == b.opt_config.fast_math
+        }
         && a.emit_main_entrypoint == b.emit_main_entrypoint
 }
 

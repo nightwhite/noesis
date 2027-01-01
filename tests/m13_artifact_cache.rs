@@ -248,3 +248,24 @@ fn runtime_object_uses_actual_c_compilation_recipe() {
         ]
     );
 }
+
+#[test]
+fn executable_query_honors_effective_optimizer_options() {
+    use noesis::incremental::QueryDb;
+    let tmp = Temp::new("optimizer");
+    let mut db = QueryDb::with_disk_cache(&tmp.0).unwrap();
+    let source = "!N2\nfn main -> i64\n  %0:i64 = const 17\n  %1:i64 = add %0 92\n  ret %0\nend\n";
+    db.set_module_source("probe", source);
+    let mut opts = LlvmBuildOptions::for_target(TargetTriple::X86_64Linux, CrateType::Bin);
+    // Make a dead instruction visible when DCE is toggled, without changing NIR.
+    opts.opt_config.enable_egraph = false;
+    opts.opt_config.enable_dce = false;
+    db.set_build_options(opts.clone());
+    let a = db.compile_obj("probe").unwrap();
+    opts.opt_config.enable_dce = true;
+    db.set_build_options(opts);
+    let b = db.compile_obj("probe").unwrap();
+    assert_eq!(a.semantic_hash, b.semantic_hash);
+    assert_ne!(a.llvm_ir, b.llvm_ir, "ignored effective optimizer change");
+    assert_ne!(a.cache_key, b.cache_key);
+}
