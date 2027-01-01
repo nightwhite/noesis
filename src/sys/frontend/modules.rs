@@ -153,6 +153,12 @@ struct TopItem {
     lines: Vec<(usize, Vec<String>)>,
 }
 
+impl TopItem {
+    fn is_extern(&self) -> bool {
+        self.lines[0].1[0] == "extern"
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ImplItem {
     start_line: usize,
@@ -560,7 +566,13 @@ fn resolve_dfs(
     let mut exports: BTreeMap<String, ExportEntry> = BTreeMap::new();
 
     for item in &parsed.items {
-        let canonical = canonical_symbol_name(mod_path, &item.name, is_root);
+        // Typed extern declarations already name their global C-ABI symbol.
+        // Unlike normal functions, they must never acquire a module prefix.
+        let canonical = if item.is_extern() {
+            item.name.clone()
+        } else {
+            canonical_symbol_name(mod_path, &item.name, is_root)
+        };
         if local_scope
             .insert(item.name.clone(), (item.kind, canonical.clone()))
             .is_some()
@@ -850,13 +862,36 @@ fn parse_module(
                 let item = parse_fn_item(mod_path, &lines, &mut pos, is_pub, rest)?;
                 items.push(item);
             }
+            "extern" if generated.is_none() => {
+                // Preserve the legacy unmapped matrix/loader contract. A mapped
+                // file check only accepts the generated declaration arm above.
+                // The canonical N2 parser validates the full typed signature.
+                // Only register the function name for module symbol resolution.
+                if is_pub || rest.len() < 5 || rest[1] != "fn" || !is_valid_ident(rest[2]) {
+                    return Err(FrontendError::in_module(
+                        FrontendErrorKind::ParseError,
+                        mod_path,
+                        Some(line_no),
+                        "invalid typed extern function declaration",
+                    ));
+                }
+                items.push(TopItem {
+                    kind: SymbolKind::Fn,
+                    name: rest[2].to_string(),
+                    is_pub: false,
+                    line: line_no,
+                    lines: vec![(line_no, rest.iter().map(|s| (*s).to_string()).collect())],
+                });
+                pos += 1;
+            }
             other => {
+                let legacy_extern = if generated.is_none() { ", `extern fn`" } else { "" };
                 return Err(FrontendError::in_module(
                     FrontendErrorKind::ParseError,
                     mod_path,
                     Some(line_no),
                     format!(
-                        "unexpected top-level token `{other}` (expected `use`, `[pub] fn`, `[pub] schema`, `[pub] enum`, `[pub] struct`, `[pub] interface`, `impl`, `[pub] const*`, or `~...`)"
+                        "unexpected top-level token `{other}` (expected `use`, `[pub] fn`{legacy_extern}, `[pub] schema`, `[pub] enum`, `[pub] struct`, `[pub] interface`, `impl`, `[pub] const*`, or `~...`)"
                     ),
                 ));
             }
@@ -1619,8 +1654,13 @@ fn rewrite_item(
             out.push_str("end\n");
         }
         SymbolKind::Fn => {
-            let fn_str = rewrite_fn_lines(mod_path, &item.lines, Some(canonical), scope, "")?;
-            out.push_str(&fn_str);
+            if item.is_extern() {
+                out.push_str(&item.lines[0].1.join(" "));
+                out.push('\n');
+            } else {
+                let fn_str = rewrite_fn_lines(mod_path, &item.lines, Some(canonical), scope, "")?;
+                out.push_str(&fn_str);
+            }
         }
     }
     Ok(out)

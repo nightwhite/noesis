@@ -15,7 +15,8 @@ use noesis::mcp::{
 };
 use noesis::nir::llvm::emit_llvm_ir_detailed;
 use noesis::nir::NirType;
-use noesis::release_matrix::{run_tier1_matrix, MatrixConfig};
+use noesis::release_matrix::target::lower_matrix_file_to_nir;
+use noesis::release_matrix::{run_tier1_matrix_nir, MatrixConfig};
 use noesis::sec_std::csprng;
 use noesis::sys::ast::ScalarType;
 use noesis::sys::diag::check_n3_file_report;
@@ -2468,14 +2469,15 @@ fn cmd_matrix(args: &[String]) -> Result<(), CliError> {
         }
     }
     let path = path.ok_or_else(|| "missing <module.noe> for `noesis matrix`".to_string())?;
-    let src = fs::read_to_string(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    let path = Path::new(path);
+    let nir = lower_matrix_file_to_nir(path).map_err(|e| e.to_string())?;
     let mut cfg = MatrixConfig::all_tier1();
-    cfg.module_name = Path::new(path)
+    cfg.module_name = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("noesis_module")
         .to_string();
-    let report = run_tier1_matrix(&src, &cfg).map_err(|e| e.to_string())?;
+    let report = run_tier1_matrix_nir(&nir, &cfg).map_err(|e| e.to_string())?;
     if emit_json {
         println!("{}", report.to_json());
     } else {
