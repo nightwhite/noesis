@@ -1940,3 +1940,77 @@ fn m13_mcp_file_and_inline_boundaries() {
     assert!(r.get("patched_source").is_none());
     client.shutdown();
 }
+
+#[test]
+fn m13_composite_origin_entrypoints() {
+    let mut client = McpClient::spawn();
+    client.initialize_newline();
+    let mut id = 10;
+    let mut check = |args| {
+        id += 1;
+        tool_json(&client.call_tool(id, "noesis_check", args))
+    };
+
+    let main = "!N3\nuse helper probe\npub fn entry() -> u64 {\n ret 0\n}\n";
+    for (file, spacer, line) in [
+        ("helper.noe", "", 9),
+        ("helper/mod.noe", "\n// extra spacer\n", 11),
+    ] {
+        let dir = unique_tmp_dir("m13_composite_origin");
+        let entry = dir.join("main.noe");
+        let helper = dir.join(file);
+        fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        fs::write(&entry, main).unwrap();
+        let template = format!(
+            "!N3\nstruct Pair {{\n    x: u64,\n    y: u64,\n}}\n\n\
+             // Keep this spacer to distinguish generated and original positions.\n{spacer}\
+             pub fn probe(a: ro<u64>, i: usize) -> u64 {{\n    ret a[i]\n}}\n"
+        );
+        let path = JsonValue::from(entry.to_str().unwrap());
+        for valid in [false, true] {
+            let source = if valid {
+                template.replace("ret a[i]", "ret 0")
+            } else {
+                template.clone()
+            };
+            fs::write(&helper, &source).unwrap();
+            let h = cli_check(&entry, false);
+            let j = cli_check(&entry, true);
+            let exit = Some(i32::from(!valid));
+            assert_eq!((h.status.code(), j.status.code()), (exit, exit));
+            let r = report(&j);
+            assert_eq!(check(JsonValue::object([("path", path.clone())])), r);
+            assert_eq!(r.get("ok").unwrap().as_bool(), Some(valid));
+            assert_eq!(r.get("dialect").unwrap().as_str(), Some("!N3"));
+            let ds = r.get("diagnostics").unwrap().as_array().unwrap();
+            if valid {
+                assert_eq!(r.get("functions_verified").unwrap().as_usize(), Some(2));
+                assert!(ds.is_empty());
+            } else {
+                assert_eq!(r.get("path").unwrap().as_str(), helper.to_str());
+                assert_eq!(ds.len(), 1);
+                assert_eq!(ds[0].get("code").unwrap().as_str(), Some("E3001"));
+                let patched = check(JsonValue::object([
+                    ("path", path.clone()),
+                    ("apply_patch", true.into()),
+                ]));
+                assert_eq!(patched.get("patch_applied").unwrap().as_bool(), Some(false));
+                assert!(patched.get("patched_source").is_none());
+                let stderr = String::from_utf8(h.stderr).unwrap();
+                let location = format!("{}:{line}:", helper.display());
+                assert_eq!(
+                    (
+                        stderr.contains(&location),
+                        ds[0].get("line").unwrap().as_usize()
+                    ),
+                    (true, Some(line)),
+                    "expected {location} in human/JSON/MCP; stderr={stderr}; report={r:?}"
+                );
+            }
+            assert_eq!(fs::read_to_string(&entry).unwrap(), main);
+            assert_eq!(fs::read_to_string(&helper).unwrap(), source);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+    client.shutdown();
+}

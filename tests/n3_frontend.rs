@@ -598,3 +598,45 @@ fn bad_access(a: ro<u64>, idx: usize) -> u64 {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn m13_composite_map_externs_flattened_values_and_access() {
+    let src = r#"// Before the dialect header.
+!N3
+extern fn prior(u64) -> u64
+struct Pair {
+    x: u64,
+    y: u64,
+}
+extern fn after(u64) -> u64
+
+pub fn probe(a: ro<u64>, i: usize) -> u64 {
+    let pair = Pair { x: 7, y: 4 }
+    ret a[i] + pair.x
+}
+"#;
+    let out = lower_n3_to_n2_with_map(src).unwrap();
+    assert_eq!(
+        out.n2_source,
+        "!N2\nextern fn prior u64 -> u64\nextern fn after u64 -> u64\n\
+         pub fn probe %0:ro<u64> %1:usize -> u64\n  %2:u64 = add 7 0\n  %3:u64 = add 4 0\n  %4:u64 = ld %0 %1\n  %5:u64 = add %4 %2\n  ret %5\nend\n"
+    );
+    assert_eq!(out.line_map.len(), out.n2_source.lines().count());
+    assert!(out
+        .line_map
+        .iter()
+        .all(|n| (1..=src.lines().count()).contains(n)));
+    assert_eq!(out.line_map, [2, 3, 8, 10, 11, 11, 12, 12, 12, 10]);
+}
+
+#[test]
+fn m13_composite_map_frontend_errors() {
+    let prefix = "!N3\nstruct Pair { x: u64, y: u64 }\n\n// discarded comment\nfn probe() {\n";
+    // Malformed token is diagnosed by the composite parser in original coordinates;
+    // the well-formed guard reaches ordinary N3 lowering in rewritten coordinates.
+    for (statement, keyword) in [("ret )", "expression"), ("guard true", "comparison")] {
+        let err = lower_n3_to_n2_with_map(&format!("{prefix}{statement}\n}}\n")).unwrap_err();
+        assert!(err.message.contains(keyword), "{err:?}");
+        assert_eq!(err.line, Some(6), "{statement}: {err:?}");
+    }
+}
