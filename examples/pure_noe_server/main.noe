@@ -1,0 +1,161 @@
+!N3
+
+// =============================================================================
+// `examples/pure_noe_server/main.noe` — 100% Pure-`.noe` Standalone Backend Service
+// =============================================================================
+// Zero Rust business code. Compiled via:
+//   noesis build examples/pure_noe_server/main.noe --backend llvm --crate-type bin -o pure_noe_server
+//
+// Demonstrates the full M12 v2.0 Pure-`.noe` General-Purpose Language Core:
+//   - M12-1: `struct`, tagged `enum`, compile-time exhaustive `match`, `impl` methods
+//   - M12-2: First-class RAII `String`, `Vec<i64>`, `Map<String, i64>` (zero GC, zero `'a`, zero leaks)
+//   - M12-3: Zero-`Pin` `async fn` / `await` / LIFO `defer` + `block_on`
+//   - M12-4: Standalone `libnoesis_rt` linking (`env`, `io`, `kv` ACID WAL, live `http` server)
+// =============================================================================
+
+struct Order {
+    id: i64,
+    price: i64,
+    qty: i64,
+}
+
+enum OrderStatus {
+    Pending,
+    Paid(i64),
+    Refunded(i64, i64),
+    Cancelled,
+}
+
+impl Order {
+    fn gross(self) -> i64 {
+        ret self.price * self.qty
+    }
+}
+
+async fn calculate_order_quote(price: i64, qty: i64, tier_bonus: i64) -> i64 {
+    var audit_steps: i64 = 0
+    defer {
+        audit_steps += 1
+    }
+    let subtotal = await (price * qty)
+    let after_bonus = await (subtotal + tier_bonus)
+    ret after_bonus
+}
+
+fn serve_loop(db_path: String, listen_port: i64) -> i64 {
+    let db = kv::open(db_path)
+    let srv = http::listen(listen_port)
+    let bound_port = srv.port()
+    io::print_i64(bound_port)
+
+    var req_count: i64 = 0
+    var recent_quotes: Vec<i64> = Vec::new()
+    var route_hits: Map<String, i64> = Map::new()
+
+    defer {
+        io::println("pure_noe_server_graceful_shutdown")
+    }
+
+    while req_count < 100000 {
+        let req = srv.accept()
+        if req == 0 {
+            break
+        }
+        req_count += 1
+        let meth = req.method()
+        let path = req.path()
+        let body = req.body()
+
+        if meth.eq("POST") && path.eq("/shutdown") {
+            let _rc = req.respond(200, "application/json", "{\"shutdown\":true}")
+            break
+        }
+
+        if meth.eq("GET") && path.eq("/health") {
+            let prev = route_hits.get("health")
+            route_hits.set("health", prev + 1)
+            let resp = "{\"ok\":true,\"engine\":\"pure-noe-v2\",\"kv_keys\":" + String::from_i64(db.count()) + ",\"requests\":" + String::from_i64(req_count) + ",\"quotes\":" + String::from_i64(recent_quotes.len()) + "}"
+            let _rc = req.respond(200, "application/json", resp)
+            continue
+        }
+
+        if meth.eq("POST") && path.eq("/api/quote") {
+            let unit_price = body.to_i64()
+            let ord = Order { id: req_count, price: unit_price, qty: 4 }
+            let gross = ord.gross()
+            let st = OrderStatus::Paid(gross)
+            let settled = match st {
+                OrderStatus::Pending => 0,
+                OrderStatus::Paid(amt) => amt,
+                OrderStatus::Refunded(amt, fee) => amt - fee,
+                OrderStatus::Cancelled => -1,
+            }
+            let status_label = match st {
+                OrderStatus::Pending => "pending",
+                OrderStatus::Paid(amt) => "paid:" + String::from_i64(amt),
+                OrderStatus::Refunded(amt, fee) => "refunded:" + String::from_i64(amt - fee),
+                OrderStatus::Cancelled => "cancelled",
+            }
+            let quote = block_on(calculate_order_quote(ord.price, ord.qty, 25))
+            recent_quotes.push(quote)
+            let prev_q = route_hits.get("quote")
+            route_hits.set("quote", prev_q + 1)
+            let resp = "{\"gross\":" + String::from_i64(settled) + ",\"quote\":" + String::from_i64(quote) + ",\"status\":\"" + status_label + "\"}"
+            let _rc = req.respond(200, "application/json", resp)
+            continue
+        }
+
+        if path.starts_with("/api/kv/") {
+            let key = path.slice(8, path.len())
+            if meth.eq("PUT") {
+                let _prc = db.put(key, body)
+                let prev_w = route_hits.get("kv_put")
+                route_hits.set("kv_put", prev_w + 1)
+                let resp = "{\"ok\":true,\"key\":\"" + key + "\",\"count\":" + String::from_i64(db.count()) + "}"
+                let _rc = req.respond(200, "application/json", resp)
+                continue
+            }
+            if meth.eq("GET") {
+                let val = db.get(key)
+                if val.is_null() {
+                    let _rc = req.respond(404, "application/json", "{\"error\":\"not_found\"}")
+                } else {
+                    let _rc = req.respond(200, "text/plain; charset=utf-8", val)
+                }
+                continue
+            }
+            if meth.eq("DELETE") {
+                let deleted = db.del(key)
+                let resp = "{\"ok\":true,\"deleted\":" + String::from_i64(i64(deleted)) + "}"
+                let _rc = req.respond(200, "application/json", resp)
+                continue
+            }
+        }
+
+        let _rc = req.respond(404, "application/json", "{\"error\":\"route_not_found\"}")
+    }
+
+    ret req_count
+}
+
+fn run_cli() -> i64 {
+    let argc = env::argc()
+    var db_path: String = "/tmp/pure_noe_server.nkv"
+    var port: i64 = 0
+    if argc >= 2 {
+        db_path = env::argv(1)
+    }
+    if argc >= 3 {
+        let port_s = env::argv(2)
+        port = port_s.to_i64()
+    }
+    ret serve_loop(db_path, port)
+}
+
+fn main() -> i64 {
+    let handled = run_cli()
+    let live = rt::live_allocs()
+    io::print_i64(handled)
+    io::print_i64(live)
+    ret live
+}

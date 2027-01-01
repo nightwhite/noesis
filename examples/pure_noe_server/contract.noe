@@ -1,0 +1,14 @@
+!N3
+
+// Shared API schema & pricing contract for `noesis bind --lang ts` frontend generation.
+
+schema OrderQuote {
+    order_id: u64
+    unit_price: i64
+    qty: i64
+    total_cents: i64
+}
+
+fn compute_quote_cents(unit_price: i64, qty: i64, bonus: i64) -> i64 {
+    ret unit_price * qty + bonus
+}
