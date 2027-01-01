@@ -1,0 +1,10 @@
+!N3
+extern fn prior(i64) -> i64
+fn probe(a: ro<u64>, i: usize, f: bool) -> u64 {
+    let label = "x"
+    ret match f {
+        true =>
+            a[i],
+        _ => 0,
+    }
+}

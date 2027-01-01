@@ -1,0 +1,19 @@
+!N3
+extern fn noesis_str_drop(s: i64) -> void
+extern fn noesis_str_len(s: i64) -> i64
+extern fn noesis_str_new(buf: ro<u8>) -> i64
+
+fn label_len() -> i64 {
+    let label: i64 = __noesis_lit_0()
+    let __raii_ret_0: i64 = noesis_str_len(label)
+    noesis_str_drop(label)
+    ret __raii_ret_0
+}
+
+fn probe(a: ro<u64>, i: usize, f: bool) -> u64 {
+    ret match f { true => a[i], _ => 0 }
+}
+
+fn __noesis_lit_0() -> i64 {
+    ret __noesis_str_from_lit("x")
+}

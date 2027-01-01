@@ -16,9 +16,11 @@ use noesis::mcp::{
 use noesis::native_multi::{NativeOutputKind, NativeTarget};
 use noesis::nir::llvm::emit_llvm_ir_detailed;
 use noesis::nir::NirType;
-use noesis::release_matrix::{run_tier1_matrix, MatrixConfig};
+use noesis::release_matrix::target::lower_matrix_file_to_nir;
+use noesis::release_matrix::{run_tier1_matrix_nir, MatrixConfig};
 use noesis::sec_std::csprng;
 use noesis::sys::ast::ScalarType;
+use noesis::sys::diag::check_n3_file_report;
 use noesis::sys::frontend::modules::ModuleLoader;
 use noesis::sys::lens::v2::{
     decompile_source_to_pseudocode, generate_audit_certificate_from_bytes, render_certificate_html,
@@ -312,6 +314,9 @@ fn cmd_check(args: &[String]) -> Result<(), CliError> {
             },
             Ok(raw) => {
                 let report = match String::from_utf8(raw) {
+                    Ok(src) if noesis::sys::frontend::n3::is_n3_source(&src) => {
+                        check_n3_file_report(Path::new(path), &src)
+                    }
                     Ok(src) => check_source_report(path, &src),
                     Err(utf8_err) => CheckReport::err(
                         "unknown",
@@ -362,15 +367,27 @@ fn cmd_check(args: &[String]) -> Result<(), CliError> {
     }
 
     let src = String::from_utf8(raw).map_err(|e| format!("invalid UTF-8 in `{path}`: {e}"))?;
-    let (prepared, line_map, was_n3) = prepare_sys_source(&src, Some(path))?;
-    if is_sys_dialect(&prepared) {
-        let sys_mod = parse_sys_noe(&prepared)
-            .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
-        let cert = verify_sys_module(&sys_mod)
-            .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
-        let dialect = if was_n3 { "!N3 -> !N2" } else { "!N2" };
+    if noesis::sys::frontend::n3::is_n3_source(&src) {
+        let report = check_n3_file_report(Path::new(path), &src);
+        if let Some(d) = report.diagnostics.first() {
+            let location = d.line.map_or_else(
+                || report.path.clone(),
+                |line| format!("{}:{line}", report.path),
+            );
+            return Err(CliError::Message(format!(
+                "{location}: {}: {}",
+                d.code, d.message
+            )));
+        }
         println!(
-            "OK (`{dialect}` systems module `{path}`): {} function(s) verified, {} bounds check(s) statically eliminated, 0 `unsafe`.",
+            "OK (`!N3 -> !N2` systems module `{path}`): {} function(s) verified, {} bounds check(s) statically eliminated, 0 `unsafe`.",
+            report.functions_verified, report.eliminated_bounds_checks
+        );
+    } else if is_sys_dialect(&src) {
+        let sys_mod = parse_sys_noe(&src).map_err(|e| e.to_string())?;
+        let cert = verify_sys_module(&sys_mod).map_err(|e| e.to_string())?;
+        println!(
+            "OK (`!N2` systems module `{path}`): {} function(s) verified, {} bounds check(s) statically eliminated, 0 `unsafe`.",
             cert.functions.len(),
             cert.total_eliminated_bounds_checks()
         );
@@ -2485,14 +2502,15 @@ fn cmd_matrix(args: &[String]) -> Result<(), CliError> {
         }
     }
     let path = path.ok_or_else(|| "missing <module.noe> for `noesis matrix`".to_string())?;
-    let src = fs::read_to_string(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    let path = Path::new(path);
+    let nir = lower_matrix_file_to_nir(path).map_err(|e| e.to_string())?;
     let mut cfg = MatrixConfig::all_tier1();
-    cfg.module_name = Path::new(path)
+    cfg.module_name = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("noesis_module")
         .to_string();
-    let report = run_tier1_matrix(&src, &cfg).map_err(|e| e.to_string())?;
+    let report = run_tier1_matrix_nir(&nir, &cfg).map_err(|e| e.to_string())?;
     if emit_json {
         println!("{}", report.to_json());
     } else {
