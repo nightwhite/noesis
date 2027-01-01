@@ -5,7 +5,7 @@
 - Owning Team: `T-libs` (proposed lead), `T-compiler` (ABI and lowering review); consult `T-ai-eco` and `T-lang-prover`
 - Target Edition: Edition-Independent
 
-> **Stage 1 draft for review; not ratified, stable, or implemented.** The owner chose additive Option B at 2027-01-02 01:50:57 (UTC+08:00), preserving the legacy ABI while exploring explicit outcomes. Main planning, decisions and evidence stay in [#145](https://github.com/nightwhite/noesis/issues/145) and [Project #5](https://github.com/users/nightwhite/projects/5). Related: [#111](https://github.com/nightwhite/noesis/issues/111), [#119](https://github.com/nightwhite/noesis/pull/119) (closed, unmerged, parked), [#120](https://github.com/nightwhite/noesis/issues/120). The [RFC process](../RFC_PROCESS.md) requires an RFC PR; this document is that formal draft artifact, not a second planning source.
+> **Stage 1 draft for review; not ratified, stable, or implemented.** The owner chose additive Option B at 2027-01-02 01:50:57 (UTC+08:00), preserving the legacy ABI while exploring explicit outcomes. Main planning, decisions and evidence stay in [#145](https://github.com/nightwhite/noesis/issues/145) and [Project #5](https://github.com/users/nightwhite/projects/5). Related: [#111](https://github.com/nightwhite/noesis/issues/111), [#119](https://github.com/nightwhite/noesis/pull/119) (legacy-compatible code-only subset merged at [`931aa7d6`](https://github.com/nightwhite/noesis/commit/931aa7d6d68a8d50908fd508e4d6d8265355787a)), [#120](https://github.com/nightwhite/noesis/issues/120). The [RFC process](../RFC_PROCESS.md) requires an RFC PR; this document is that formal draft artifact, not a second planning source.
 
 # Summary
 [summary]: #summary
@@ -230,4 +230,4 @@ Future multi-writer transactions, explicit read outcomes, richer error payloads,
 
 ---
 
-The Stage 1 draft and current implementation are distinct. [#111](https://github.com/nightwhite/noesis/issues/111) stays open, [#119](https://github.com/nightwhite/noesis/pull/119) remains parked/unmerged, and [#145](https://github.com/nightwhite/noesis/issues/145) remains P0/Todo. Do not bypass the RFC process or mistake a draft PR for completed acceptance.
+The Stage 1 draft and current implementation are distinct. [#111](https://github.com/nightwhite/noesis/issues/111) stays open, [#119](https://github.com/nightwhite/noesis/pull/119)'s legacy-compatible code-only subset was merged at [`931aa7d6`](https://github.com/nightwhite/noesis/commit/931aa7d6d68a8d50908fd508e4d6d8265355787a), and [#145](https://github.com/nightwhite/noesis/issues/145) remains P0/Todo. Do not bypass the RFC process or mistake a draft PR for completed acceptance.
