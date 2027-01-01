@@ -813,11 +813,15 @@ fn m13_raii_map_composite_and_errors() {
 #[test]
 fn m13_raii_headerless_public_api() {
     let solo = include_str!("fixtures/m13_raii_origins/solo.noe");
-    let src = format!("// an implicit module\n\n{}", solo.strip_prefix("!N3\n").unwrap());
+    let src = format!(
+        "// an implicit module\n\n{}",
+        solo.strip_prefix("!N3\n").unwrap()
+    );
     let expected = include_str!("fixtures/m13_raii_origins/solo.n2");
     let mapped = lower_n3_to_n2_with_map(&src).expect("headerless RAII previously lowered");
     assert_eq!(mapped.n2_source, expected);
     assert_eq!(lower_n3_to_n2(&src).unwrap(), expected);
     let good = lower_n3_to_n2(&src.replace("ret a[i]", "ret 0")).unwrap();
-    assert_eq!(verify_sys_module(&parse_sys_noe(&good).unwrap()).unwrap().functions.len(), 3);
+    let cert = verify_sys_module(&parse_sys_noe(&good).unwrap()).unwrap();
+    assert_eq!(cert.functions.len(), 3);
 }

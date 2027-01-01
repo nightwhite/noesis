@@ -23,6 +23,27 @@ jobs:
           cp tests/n3_frontend.rs "$base/tests/"
           cp -r tests/fixtures/m13_raii_origins "$base/tests/fixtures/"
           cargo test --locked --manifest-path "$base/Cargo.toml" --test n3_frontend m13_raii_headerless_public_api -- --exact --nocapture
+      - name: Characterize multiline scalar-match diagnostics on both revisions
+        run: |
+          base="$RUNNER_TEMP/raii-headerless-baseline"
+          cargo build --locked --bin noesis
+          python3 - "$base/target/debug/noesis" target/debug/noesis <<'PY'
+          import pathlib, subprocess, sys, tempfile
+          solo=pathlib.Path("tests/fixtures/m13_raii_origins/solo.noe").read_text()
+          label=solo[4:solo.index("fn probe")]
+          cases={"bounds": "true => a[i],\n        _ => 0,","unreachable": "_ => 0,\n        true => 1,"}
+          for compiler in sys.argv[1:]:
+              for helper in ["",label]:
+                  for reason,arms in cases.items():
+                      src="!N3\n"+helper+"fn probe(a: ro<u64>, i: usize, f: bool) -> u64 {\n    ret match f {\n        "+arms+"\n    }\n}\n"
+                      for valid in [False,True]:
+                          content=src if not valid else src.replace("a[i]","0").replace("_ => 0,\n        true => 1,","true => 1,\n        _ => 0,")
+                          with tempfile.TemporaryDirectory() as tmp:
+                              path=pathlib.Path(tmp)/"probe.noe"; path.write_text(content)
+                              print(f"scalar compiler={compiler} RAII={bool(helper)} {reason=} {valid=}", flush=True)
+                              for cmd in [["lower",str(path)],["check",str(path),"--diag","json"]]:
+                                  r=subprocess.run([compiler,*cmd],capture_output=True,text=True); print(r.returncode,r.stdout,r.stderr)
+          PY
       - name: Candidate headerless public API
         run: cargo test --locked --test n3_frontend m13_raii_headerless_public_api -- --exact --nocapture
       - name: Direct source map
