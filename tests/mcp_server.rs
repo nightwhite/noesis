@@ -2065,3 +2065,129 @@ fn m13_locationless_frontend_failure_has_no_fabricated_line() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn m13_raii_origin_entrypoints() {
+    let template = include_str!("fixtures/m13_raii_origins/solo.noe");
+    let dir = unique_tmp_dir("m13_raii_origin");
+    let entry = dir.join("main.noe");
+    let path = JsonValue::from(entry.to_str().unwrap());
+    let mut client = McpClient::spawn();
+    client.initialize_newline();
+    let mut id = 10;
+    let mut call = |args| {
+        id += 1;
+        tool_json(&client.call_tool(id, "noesis_check", JsonValue::object(args)))
+    };
+    for (prefix, line) in [("", 8), ("// leading comment\n\n", 10)] {
+        for valid in [true, false] {
+            let mut src = format!("{prefix}{template}");
+            if valid {
+                src = src.replace("ret a[i]", "ret 0");
+            }
+            fs::write(&entry, &src).unwrap();
+            let h = cli_check(&entry, false);
+            let j = cli_check(&entry, true);
+            let exit = Some(i32::from(!valid));
+            assert_eq!((h.status.code(), j.status.code()), (exit, exit));
+            let r = report(&j);
+            println!("baseline valid={valid}: {}", String::from_utf8_lossy(&j.stdout));
+            for inline in [false, true] {
+                let mut args = vec![("path", path.clone())];
+                if inline {
+                    args.push(("source", JsonValue::from(src.as_str())));
+                }
+                assert_eq!(call(args.clone()), r);
+                if !valid {
+                    args.push(("apply_patch", true.into()));
+                    let checked = call(args);
+                    assert_eq!(checked.get("patch_applied").unwrap().as_bool(), Some(false));
+                    assert!(checked.get("patched_source").is_none());
+                }
+            }
+            assert_eq!(fs::read_to_string(&entry).unwrap(), src);
+            assert_eq!(r.get("path").unwrap().as_str(), entry.to_str());
+            assert_eq!(r.get("dialect").unwrap().as_str(), Some("!N3"));
+            assert_eq!(r.get("ok").unwrap().as_bool(), Some(valid));
+            let ds = r.get("diagnostics").unwrap().as_array().unwrap();
+            if valid {
+                assert!(ds.is_empty());
+                assert_eq!(r.get("functions_verified").unwrap().as_usize(), Some(3));
+            } else {
+                assert_eq!(ds.len(), 1);
+                assert_eq!(ds[0].get("code").unwrap().as_str(), Some("E3001"));
+                let msg = ds[0].get("message").unwrap().as_str().unwrap();
+                assert!(msg.contains("UNPROVEN BOUNDS"), "{msg}");
+                let stderr = String::from_utf8(h.stderr).unwrap();
+                let location = format!("{}:{line}:", entry.display());
+                assert_eq!(
+                    (stderr.contains(&location), ds[0].get("line").unwrap().as_usize()),
+                    (true, Some(line)),
+                    "{stderr}"
+                );
+            }
+        }
+    }
+    client.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn m13_raii_baseline_boundaries() {
+    let solo = include_str!("fixtures/m13_raii_origins/solo.noe");
+    let async_src = include_str!("fixtures/m13_raii_origins/async.noe");
+    let probe = "\n// source-coordinate probe\npub fn probe(a: ro<u64>, i: usize) -> u64 {\n    ret a[i]\n}\n";
+    let pure = format!("{async_src}{probe}");
+    let mixed = format!("{async_src}\n{}", solo.strip_prefix("!N3\n").unwrap());
+    let linked = solo.replace("fn probe", "pub fn probe");
+    let composite = solo.replace("fn label_len", "struct Pair { x: u64 }\nfn label_len")
+        .replace("    ret a[i]", "    let pair = Pair { x: 7 }\n    ret a[i] + pair.x");
+    let physical = solo.replace("\"x\"", "\"x\\\ny\"");
+    let malformed = solo.replace("ret a[i]", "ret )");
+    let guard = solo.replace("ret a[i]", "guard true");
+    let cleanup = include_str!("fixtures/m13_raii_origins/cleanup.noe");
+    let mut client = McpClient::spawn();
+    client.initialize_newline();
+    let mut id = 10;
+    for (tag, source, dependency) in [
+        ("imported", linked.as_str(), "helper.noe"),
+        ("imported_mod", linked.as_str(), "helper/mod.noe"),
+        ("async", pure.as_str(), "helper.noe"),
+        ("mixed", mixed.as_str(), ""),
+        ("composite", composite.as_str(), ""),
+        ("physical", physical.as_str(), ""),
+        ("malformed", malformed.as_str(), ""),
+        ("guard", guard.as_str(), ""),
+        ("cleanup", cleanup, ""),
+    ] {
+        let dir = unique_tmp_dir(tag);
+        let entry = dir.join("main.noe");
+        let source_file = if dependency.is_empty() {
+            entry.clone()
+        } else {
+            fs::write(&entry, "!N3\nuse helper probe\npub fn entry() -> u64 {\n ret 0\n}\n").unwrap();
+            dir.join(dependency)
+        };
+        fs::create_dir_all(source_file.parent().unwrap()).unwrap();
+        for valid in [true, false] {
+            let src = if valid { source.replace("ret a[i]", "ret 0") } else { source.to_string() };
+            fs::write(&source_file, &src).unwrap();
+            let h = cli_check(&entry, false);
+            let j = cli_check(&entry, true);
+            let r = report(&j);
+            id += 1;
+            let args = JsonValue::object([("path", JsonValue::from(entry.to_str().unwrap()))]);
+            assert_eq!(tool_json(&client.call_tool(id, "noesis_check", args)), r);
+            println!("{tag} valid={valid} human={:?}: {} :: {} json={:?}: {}", h.status.code(),
+                String::from_utf8_lossy(&h.stdout), String::from_utf8_lossy(&h.stderr), j.status.code(),
+                String::from_utf8_lossy(&j.stdout));
+            if !valid && dependency.is_empty() {
+                if let Ok(out) = noesis::sys::frontend::n3::lower_n3_to_n2_with_map(&src) {
+                    println!("BEGIN {tag} canonical\n{}END {tag} canonical", out.n2_source);
+                }
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+    client.shutdown();
+}

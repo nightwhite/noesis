@@ -703,3 +703,24 @@ fn m13_composite_map_physical_newlines_and_extern_stub_identity() {
         }
     }
 }
+
+#[test]
+fn m13_raii_map_minimal() {
+    let template = include_str!("fixtures/m13_raii_origins/solo.noe");
+    for (prefix, expected) in [("", 8), ("// leading comment\n\n", 10)] {
+        let src = format!("{prefix}{template}");
+        let out = lower_n3_to_n2_with_map(&src).unwrap();
+        println!("baseline canonical N2:\n{}", out.n2_source);
+        let module = parse_sys_noe(&out.n2_source).unwrap();
+        let err = verify_sys_module(&module).unwrap_err();
+        assert!(err.to_string().contains("UNPROVEN BOUNDS"), "{err}");
+        let good = lower_n3_to_n2_with_map(&src.replace("ret a[i]", "ret 0")).unwrap();
+        let cert = verify_sys_module(&parse_sys_noe(&good.n2_source).unwrap()).unwrap();
+        println!("baseline positive functions={}", cert.functions.len());
+        assert_eq!(cert.functions.len(), 3);
+        let load = out.n2_source.lines().position(|s| s.contains(":u64 = ld ")).unwrap();
+        assert_eq!(out.line_map[load], expected);
+        assert_eq!(out.line_map.len(), out.n2_source.lines().count());
+        assert!(out.line_map.iter().all(|n| (1..=src.lines().count()).contains(n)));
+    }
+}

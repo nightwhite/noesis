@@ -1,0 +1,17 @@
+# Temporary measurement of unmodified compiler behavior on the isolated draft PR.
+name: M13 RAII baseline
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  provenance:
+    if: github.head_ref == 'dot/m13-133'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --test n3_frontend m13_raii_map_minimal -- --exact --nocapture
+      - if: always()
+        run: cargo test --locked --test mcp_server m13_raii_origin_entrypoints -- --exact --nocapture
+      - if: always()
+        run: cargo test --locked --test mcp_server m13_raii_baseline_boundaries -- --exact --nocapture
