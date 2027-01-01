@@ -21,4 +21,4 @@ jobs:
         if: always()
         run: |
           cat tests/fixtures/m13_scalar_match/design_probe.inc >> src/sys/frontend/n3_types.rs
-          cargo test --locked --lib m13_scalar_match_private_view_probe -- --nocapture
+          cargo test --locked --lib m13_scalar_match_private_view -- --nocapture

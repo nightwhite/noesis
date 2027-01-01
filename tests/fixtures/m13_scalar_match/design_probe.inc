@@ -90,4 +90,145 @@ mod m13_scalar_match_design_probe {
             println!("PRIVATE_VIEW_OK {}", case.name);
         }
     }
+
+    #[test]
+    fn m13_scalar_match_private_view_nested_and_wrapped() {
+        let src = r#"!N3
+fn label_len() -> i64 {
+    let label = "x"
+    ret label.len()
+}
+
+fn probe(a: ro<u64>, i: usize, f: bool, g: bool) -> u64 {
+    ret match f {
+        true => match g {
+            true =>
+                a[i],
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+"#;
+        witness(
+            "nested direct match",
+            src,
+            "    ret match f { true => match g { true => a[i], _ => 0 }, _ => 0 }",
+            &[
+                ("    ret match f {", 8),
+                ("        true =>", 9),
+                ("            match g {", 9),
+                ("                true =>", 10),
+                ("                    a[i],", 11),
+                ("                _ =>", 12),
+                ("                    0", 12),
+                ("            },", 13),
+                ("        _ =>", 14),
+                ("            0", 14),
+                ("    }", 15),
+            ],
+            11,
+        );
+
+        let src = r#"!N3
+extern fn prior(i64) -> i64
+fn probe(a: ro<u64>, i: usize, f: bool) -> u64 {
+    let label = "x"
+    ret match f {
+        true =>
+            a[i],
+        _ => 0,
+    }
+}
+"#;
+        witness(
+            "return snapshot with real local RAII cleanup and explicit extern",
+            src,
+            "    let __raii_ret_0: u64 = match f { true => a[i], _ => 0 }",
+            &[
+                ("    let __raii_ret_0: u64 = match f {", 5),
+                ("        true =>", 6),
+                ("            a[i],", 7),
+                ("        _ =>", 8),
+                ("            0", 8),
+                ("    }", 9),
+            ],
+            7,
+        );
+        let src = r#"!N3
+fn label_len() -> i64 {
+    let label = "x"
+    ret label.len()
+}
+
+fn probe(a: ro<u64>, i: usize, f: bool) -> u64 {
+    ret 0 + match f {
+        true =>
+            a[i],
+        _ => a[i],
+    }
+}
+"#;
+        witness(
+            "arithmetic wrapper and repeated RHS spelling",
+            src,
+            "    ret (0 + match f { true => a[i], _ => a[i] })",
+            &[
+                ("    ret (0 + match f {", 8),
+                ("        true =>", 9),
+                ("            a[i],", 10),
+                ("        _ =>", 11),
+                ("            a[i]", 11),
+                ("    })", 12),
+            ],
+            10,
+        );
+    }
+
+    fn witness(label: &str, input: &str, collapsed: &str, fragments: &[(&str, usize)], expected: usize) {
+        let rewritten = n3_std_raii::desugar_n3_std_raii_with_map(input).unwrap();
+        let mut lines = Vec::new();
+        let mut origins = Vec::new();
+        let mut count = 0;
+        for (text, origin) in rewritten.text.lines().zip(rewritten.input_lines) {
+            if text == collapsed {
+                count += 1;
+                lines.extend(fragments.iter().map(|(s, _)| *s));
+                origins.extend(fragments.iter().map(|(_, l)| Some(*l)));
+            } else {
+                lines.push(text);
+                origins.push(origin);
+            }
+        }
+        assert_eq!(count, 1, "{label}: collapsed case not found in {}", rewritten.text);
+        let view = lines.join("\n") + "\n";
+        let significant = |text: &str| tokenize(text).unwrap().into_iter().map(|t| t.kind)
+            .filter(|t| *t != TokKind::Nl).collect::<Vec<_>>();
+        assert_eq!(significant(&rewritten.text), significant(&view), "{label}");
+        let before = n3::lower_n3_to_n2_with_map(input);
+        let after = n3::lower_n3_to_n2_with_map(&view);
+        match (before, after) {
+            (Ok(before), Ok(after)) => {
+                assert_eq!(before.n2_source, after.n2_source, "{label}");
+                let err = verify_sys_module(&parse_sys_noe(&before.n2_source).unwrap()).unwrap_err();
+                assert!(err.to_string().contains("UNPROVEN BOUNDS"), "{label}: {err}");
+                let ld = after.n2_source.lines().position(|s| s.contains(":u64 = ld ")).unwrap();
+                assert_eq!(origins[after.line_map[ld] - 1], Some(expected), "{label}");
+                println!("PRIVATE_VIEW_NESTED_OK {label} expected={expected}");
+                let positive = input.replace("a[i]", "0");
+                let positive_view = view.replace("a[i]", "0");
+                let a = n3::lower_n3_to_n2_with_map(&positive).unwrap();
+                let b = n3::lower_n3_to_n2_with_map(&positive_view).unwrap();
+                assert_eq!(a.n2_source, b.n2_source);
+                let cert = verify_sys_module(&parse_sys_noe(&b.n2_source).unwrap()).unwrap();
+                println!("PRIVATE_VIEW_NESTED_POSITIVE {label} {}/{}", cert.functions.len(), cert.total_eliminated_bounds_checks());
+            }
+            (Err(a), Err(b)) => {
+                assert_eq!(a.kind, b.kind);
+                assert_eq!(a.message, b.message);
+                println!("PREEXISTING_REJECTION {label} {a:?}");
+            }
+            (a, b) => panic!("{label}: private view changed verdict {a:?} versus {b:?}"),
+        }
+    }
 }

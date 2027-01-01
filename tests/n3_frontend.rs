@@ -838,6 +838,17 @@ fn m13_scalar_match_arm_origins() {
 
     let mut wrong = Vec::new();
     for case in cases() {
+        if case.name.starts_with("raii=true/") {
+            let public_text = noesis::sys::frontend::n3_std_raii::desugar_n3_std_raii(&case.source).unwrap();
+            let golden = match (case.name.contains("Bounds"), case.fault) {
+                (true, Some(Fault::Bounds)) => include_str!("fixtures/m13_scalar_match/raii_bounds_bad.desugared.n3"),
+                (true, None) => include_str!("fixtures/m13_scalar_match/raii_bounds_ok.desugared.n3"),
+                (false, Some(Fault::Unreachable)) => include_str!("fixtures/m13_scalar_match/raii_unreachable_bad.desugared.n3"),
+                (false, None) => include_str!("fixtures/m13_scalar_match/raii_unreachable_ok.desugared.n3"),
+                _ => unreachable!(),
+            };
+            assert_eq!(public_text, golden);
+        }
         let loc = match case.fault {
             Some(Fault::Unreachable) => {
                 let err = lower_n3_to_n2_with_map(&case.source).unwrap_err();
