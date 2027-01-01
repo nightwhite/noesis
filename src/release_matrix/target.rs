@@ -31,6 +31,10 @@ use crate::release_matrix::inspect::{
 use crate::release_matrix::lto::LtoMode;
 use crate::release_matrix::pgo::PgoCompileConfig;
 use crate::release_matrix::MatrixError;
+use crate::sys::ast::is_valid_ident;
+use crate::sys::frontend::{
+    compile_frontend_with_loader, is_n3_source, FsModuleLoader, MemoryModuleLoader, ModuleLoader,
+};
 use crate::sys::{parse_sys_noe, verify_sys_module};
 
 /// All 8 Tier-1 industrial cross-compilation targets supported by `noesis::release_matrix`.
@@ -432,9 +436,34 @@ pub struct CompiledArtifact {
     pub output_path: PathBuf,
 }
 
-/// Parses, formally verifies (`verify_sys_module` for `!N2`), and lowers `.noe` source to [`NirModule`].
+/// Reads a matrix entry, resolving N3 imports relative to the entry's directory.
+pub fn lower_matrix_file_to_nir(path: &Path) -> Result<NirModule, MatrixError> {
+    let src = fs::read_to_string(path)
+        .map_err(|e| MatrixError::Io(format!("failed to read `{}`: {e}", path.display())))?;
+    let root = path.parent().unwrap_or_else(|| Path::new("."));
+    let entry = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| is_valid_ident(stem))
+        .unwrap_or("main");
+    lower_matrix_input(entry, &src, &FsModuleLoader::new(root))
+}
+
+/// Lowers source to NIR without filesystem imports. N2 and N3 pass their respective verifiers.
 pub fn lower_verified_source_to_nir(src: &str) -> Result<NirModule, MatrixError> {
-    if is_sys_dialect(src) {
+    lower_matrix_input("main", src, &MemoryModuleLoader::new())
+}
+
+fn lower_matrix_input(
+    entry: &str,
+    src: &str,
+    loader: &dyn ModuleLoader,
+) -> Result<NirModule, MatrixError> {
+    if is_n3_source(src) {
+        let (sys_mod, _) = compile_frontend_with_loader(entry, src, loader)
+            .map_err(|e| MatrixError::Frontend(e.to_string()))?;
+        lower_n2_module(&sys_mod).map_err(MatrixError::Frontend)
+    } else if is_sys_dialect(src) {
         let sys_mod = parse_sys_noe(src).map_err(|e| MatrixError::Frontend(e.to_string()))?;
         verify_sys_module(&sys_mod).map_err(|e| MatrixError::Frontend(e.to_string()))?;
         lower_n2_module(&sys_mod).map_err(MatrixError::Frontend)
