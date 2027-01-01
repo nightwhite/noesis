@@ -1,0 +1,96 @@
+import copy
+from unittest import TestCase
+
+from protocol import ROOT, digest, freeze_protocol, loads
+from test_protocol import config
+
+
+def fixture():
+    return freeze_protocol(config()), [loads(line) for line in
+        (ROOT / 'fixtures/mock_pair.jsonl').read_bytes().splitlines()]
+
+
+class LedgerTests(TestCase):
+    def api(self):
+        try:
+            import ledger
+        except ImportError as exc:
+            self.fail('missing actual-usage replay: ' + str(exc))
+        return ledger
+
+    def test_repair_and_failure_usage(self):
+        ledger = self.api()
+        schedule, events = fixture()
+        rows = ledger.replay(schedule, events)
+        arm = [r for r in rows if r['language'] == 'noesis']
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(sum(r['success'] for r in arm), 1)
+        self.assertEqual(sum(r['pass_at_1'] for r in arm), 0)
+        self.assertEqual(sum(r['after_repair'] for r in arm), 1)
+        self.assertEqual(sum(r['known_tokens'] for r in arm), 1400)
+        self.assertEqual(sorted(r['elapsed_ms'] for r in arm), [100, 230])
+        repaired, = [r for r in arm if r['success']]
+        self.assertEqual([x['tokens'] for x in repaired['requests']], [500, 720])
+
+    def test_timeout_and_unknown_usage(self):
+        ledger = self.api()
+        schedule, events = fixture()
+        e = next(e for e in events if e['language'] == 'noesis' and e['task_id'] == 'count_byte_runs')
+        e.update(outcome='api_timeout', response_id=None, candidate_b64=None, verdict=None, verdict_sha256=None)
+        r, = [r for r in ledger.replay(schedule, events) if r['context_id'] == e['context_id']]
+        self.assertEqual((r['status'], r['total_tokens'], r['success']), ('api_timeout', 180, False))
+        for u in (None, {'kind':'estimated','adapter':'openai-chat-usage-v1','raw':{'total_tokens':1}},
+                  {'kind':'actual','adapter':'openai-chat-usage-v1','raw':{'total_tokens':True}}):
+            e['usage'] = u
+            r, = [r for r in ledger.replay(schedule, events) if r['context_id'] == e['context_id']]
+            self.assertIsNone(r['total_tokens'])
+            self.assertEqual((r['unknown_receipts'], r['known_tokens']), (1, 0))
+        r, = [r for r in ledger.replay(schedule, [x for x in events if x is not e])
+              if r['context_id'] == e['context_id']]
+        self.assertEqual((r['status'], r['total_tokens'], r['unknown_receipts']), ('unstarted', None, 0))
+
+    def test_diagnostic_and_identity_failures(self):
+        ledger = self.api()
+        schedule, events = fixture()
+        row = next(r for r in ledger.replay(schedule, events) if r['language']=='rust'
+                   and r['task_id']=='lower_bound_u64')
+        self.assertEqual((row['success'], row['status']), (False, 'static_reject'))
+        self.assertEqual(row['requests'][0]['verdict']['diagnostics_state'], 'missing')
+        for field in ('source_sha256', 'corpus_sha256', 'language', 'schema', 'task'):
+            bad = copy.deepcopy(events)
+            bad[0]['verdict'][field] = 'invalid'
+            bad[0]['verdict_sha256'] = digest(bad[0]['verdict'])
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                ledger.replay(schedule, bad)
+        with self.assertRaises(ValueError):
+            ledger.replay(schedule, events + events[:1])
+        bad = copy.deepcopy(events)
+        bad[0]['controls']['model_revision'] = 'different-version'
+        results = ledger.replay(schedule, bad)
+        self.assertTrue(any('control_mismatch' in r['issues'] for r in results))
+
+    def test_billed_retry_and_duplicate_coverage(self):
+        ledger = self.api()
+        schedule, events = fixture()
+        single = next(e for e in events if e['task_id']=='count_byte_runs' and e['language']=='noesis')
+        retry = copy.deepcopy(single)
+        retry.update(attempt=2, request_id='retry', started_ms=single['finished_ms']+1,
+                     received_ms=single['finished_ms']+51, finished_ms=single['finished_ms']+101)
+        single.update(outcome='api_error', response_id=None, candidate_b64=None, verdict=None, verdict_sha256=None)
+        rows = ledger.replay(schedule, events+[retry])
+        row = next(r for r in rows if r['context_id']==single['context_id'])
+        self.assertEqual((row['total_tokens'], len(row['requests']), row['issues']), (360, 2, []))
+        retry['attempt'] = 1
+        with self.assertRaises(ValueError):
+            ledger.replay(schedule, events+[retry])
+
+    def test_accounting_dimensions_are_not_double_counted(self):
+        ledger = self.api()
+        def tokens(raw):
+            return ledger.tokens({'kind':'actual','adapter':'openai-chat-usage-v1','raw':raw}, 'synthetic-provider')
+        self.assertEqual(tokens(dict(prompt_tokens=110, completion_tokens=20,
+                                     prompt_tokens_details={'cached_tokens':80},
+                                     completion_tokens_details={'reasoning_tokens':15})), 130)
+        self.assertEqual(tokens({'total_tokens':0}), 0)
+        self.assertIsNone(tokens({'prompt_tokens':100}))
+        self.assertIsNone(tokens({'total_tokens':42,'prompt_tokens':41,'completion_tokens':42}))
