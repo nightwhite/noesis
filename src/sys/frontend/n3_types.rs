@@ -83,6 +83,27 @@ pub fn needs_composite_desugaring(src: &str) -> bool {
 /// Desugars `!N3` composite types (`struct`, tagged `enum`, exhaustive `match`, `impl`)
 /// into canonical pure `!N3` source.
 pub fn desugar_n3_composite_types(src: &str) -> Result<String, FrontendError> {
+    Ok(desugar_n3_composite_types_with_map(src)?.text)
+}
+
+/// Canonical rewritten N3 plus the original construct responsible for each line.
+#[derive(Default)]
+pub(super) struct CompositeRewrite {
+    pub(super) text: String,
+    pub(super) input_lines: Vec<usize>,
+}
+
+impl CompositeRewrite {
+    pub(super) fn push(&mut self, line: &str, origin: usize) {
+        self.text.push_str(line);
+        self.text.push('\n');
+        self.input_lines.push(origin);
+    }
+}
+
+pub(super) fn desugar_n3_composite_types_with_map(
+    src: &str,
+) -> Result<CompositeRewrite, FrontendError> {
     let toks = tokenize(src)?;
     let module = Parser::new(toks).parse_module()?;
     let types = TypeRegistry::build(&module)?;
@@ -431,7 +452,8 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, FrontendError> {
 // ============================================================================
 
 struct Module {
-    uses: Vec<String>,
+    header_line: usize,
+    uses: Vec<(String, usize)>,
     structs: Vec<StructDef>,
     enums: Vec<EnumDef>,
     impls: Vec<ImplBlock>,
@@ -485,6 +507,7 @@ struct FnDef {
 #[derive(Clone)]
 enum Stmt {
     Guard {
+        line: usize,
         conds: Vec<Expr>,
     },
     Let {
@@ -506,6 +529,7 @@ enum Stmt {
         line: usize,
     },
     For {
+        line: usize,
         par: bool,
         iv: String,
         lo: Expr,
@@ -513,10 +537,12 @@ enum Stmt {
         body: Vec<Stmt>,
     },
     While {
+        line: usize,
         cond: Expr,
         body: Vec<Stmt>,
     },
     If {
+        line: usize,
         cond: Expr,
         then_b: Vec<Stmt>,
         else_b: Option<Vec<Stmt>>,
@@ -525,8 +551,12 @@ enum Stmt {
         expr: Option<Expr>,
         line: usize,
     },
-    Break,
-    Continue,
+    Break {
+        line: usize,
+    },
+    Continue {
+        line: usize,
+    },
     Eval {
         expr: Expr,
     },
@@ -715,6 +745,7 @@ impl Parser {
 
     fn parse_module(&mut self) -> Result<Module, FrontendError> {
         self.skip_nl();
+        let header_line = self.cur().line;
         if self.match_op("!") {
             let (hdr, line) = self.eat_ident()?;
             if hdr != "N3" {
@@ -739,7 +770,8 @@ impl Parser {
                 break;
             }
             if self.is_ident("use") {
-                uses.push(self.parse_use()?);
+                let line = self.cur().line;
+                uses.push((self.parse_use()?, line));
             } else if self.is_ident("struct")
                 || (self.is_ident("pub")
                     && matches!(&self.peek(1).kind, TokKind::Ident(s) if s == "struct"))
@@ -759,6 +791,7 @@ impl Parser {
         }
 
         Ok(Module {
+            header_line,
             uses,
             structs,
             enums,
@@ -1099,7 +1132,7 @@ impl Parser {
             while self.match_op(",") {
                 conds.push(self.parse_expr_with_struct()?);
             }
-            return Ok(Stmt::Guard { conds });
+            return Ok(Stmt::Guard { conds, line });
         }
         if self.is_ident("let") || self.is_ident("var") {
             let is_var = self.is_ident("var");
@@ -1139,6 +1172,7 @@ impl Parser {
             self.skip_nl();
             let body = self.parse_block()?;
             return Ok(Stmt::For {
+                line,
                 par: true,
                 iv,
                 lo,
@@ -1156,6 +1190,7 @@ impl Parser {
             self.skip_nl();
             let body = self.parse_block()?;
             return Ok(Stmt::For {
+                line,
                 par: false,
                 iv,
                 lo,
@@ -1168,7 +1203,7 @@ impl Parser {
             let cond = self.parse_expr_no_struct()?;
             self.skip_nl();
             let body = self.parse_block()?;
-            return Ok(Stmt::While { cond, body });
+            return Ok(Stmt::While { cond, body, line });
         }
         if self.is_ident("if") {
             self.i += 1;
@@ -1188,6 +1223,7 @@ impl Parser {
                 None
             };
             return Ok(Stmt::If {
+                line,
                 cond,
                 then_b,
                 else_b,
@@ -1210,11 +1246,11 @@ impl Parser {
         }
         if self.is_ident("break") {
             self.i += 1;
-            return Ok(Stmt::Break);
+            return Ok(Stmt::Break { line });
         }
         if self.is_ident("continue") {
             self.i += 1;
-            return Ok(Stmt::Continue);
+            return Ok(Stmt::Continue { line });
         }
 
         let lhs = self.parse_expr_with_struct()?;
@@ -2242,6 +2278,7 @@ impl CompositeKind {
 
 #[derive(Clone)]
 struct CallableDef {
+    line: usize,
     lowered_name: String,
     pub_vis: bool,
     params: Vec<(String, String)>,
@@ -2291,6 +2328,7 @@ impl FnRegistry {
                 Self::validate_sig(&params, &m.ret_ty, types, m.line)?;
                 let needs_inline = types.is_composite(&m.ret_ty) || m.mut_self;
                 let def = CallableDef {
+                    line: m.line,
                     lowered_name: lowered_name.clone(),
                     pub_vis: m.pub_vis,
                     params,
@@ -2316,6 +2354,7 @@ impl FnRegistry {
             Self::validate_sig(&f.params, &f.ret_ty, types, f.line)?;
             let needs_inline = types.is_composite(&f.ret_ty);
             let def = CallableDef {
+                line: f.line,
                 lowered_name: f.name.clone(),
                 pub_vis: f.pub_vis,
                 params: f.params.clone(),
@@ -2412,11 +2451,11 @@ impl<'a> ModuleLowerer<'a> {
         Self { types, fns }
     }
 
-    fn lower_module(&mut self, module: &Module) -> Result<String, FrontendError> {
-        let mut out = Vec::new();
-        out.push("!N3".to_string());
-        for u in &module.uses {
-            out.push(u.clone());
+    fn lower_module(&mut self, module: &Module) -> Result<CompositeRewrite, FrontendError> {
+        let mut out = CompositeRewrite::default();
+        out.push("!N3", module.header_line);
+        for (use_line, origin) in &module.uses {
+            out.push(use_line, *origin);
         }
 
         for name in &self.fns.ordered_names {
@@ -2428,13 +2467,12 @@ impl<'a> ModuleLowerer<'a> {
                 continue;
             }
             let mut fn_lower = FnDesugarer::new(self.types, self.fns, &def.ret_ty);
-            let lines = fn_lower.lower_top_fn(def)?;
-            out.extend(lines);
+            fn_lower.lower_top_fn(def)?;
+            out.text.push_str(&fn_lower.output.text);
+            out.input_lines.extend(fn_lower.output.input_lines);
         }
 
-        let mut text = out.join("\n");
-        text.push('\n');
-        Ok(text)
+        Ok(out)
     }
 }
 
@@ -2444,7 +2482,7 @@ struct FnDesugarer<'a> {
     ret_ty: String,
     scopes: Vec<HashMap<String, VarInfo>>,
     used_names: HashSet<String>,
-    lines: Vec<String>,
+    output: CompositeRewrite,
     indent: usize,
     tmp_id: usize,
     inline_stack: Vec<String>,
@@ -2459,7 +2497,7 @@ impl<'a> FnDesugarer<'a> {
             ret_ty: ret_ty.to_string(),
             scopes: vec![HashMap::new()],
             used_names: HashSet::new(),
-            lines: Vec::new(),
+            output: CompositeRewrite::default(),
             indent: 0,
             tmp_id: 0,
             inline_stack: Vec::new(),
@@ -2491,9 +2529,9 @@ impl<'a> FnDesugarer<'a> {
         }
     }
 
-    fn emit(&mut self, line: String) {
+    fn emit(&mut self, origin: usize, line: String) {
         let pad = " ".repeat(self.indent);
-        self.lines.push(format!("{pad}{line}"));
+        self.output.push(&format!("{pad}{line}"), origin);
     }
 
     fn push_scope(&mut self) {
@@ -2519,7 +2557,7 @@ impl<'a> FnDesugarer<'a> {
         None
     }
 
-    fn lower_top_fn(&mut self, def: &CallableDef) -> Result<Vec<String>, FrontendError> {
+    fn lower_top_fn(&mut self, def: &CallableDef) -> Result<(), FrontendError> {
         let mut flat_params = Vec::new();
         for (pname, pty) in &def.params {
             self.used_names.insert(pname.clone());
@@ -2556,19 +2594,22 @@ impl<'a> FnDesugarer<'a> {
         } else {
             format!(" -> {}", def.ret_ty)
         };
-        self.emit(format!(
-            "{vis}fn {}({}){} {{",
-            def.lowered_name,
-            flat_params.join(", "),
-            ret_part
-        ));
+        self.emit(
+            def.line,
+            format!(
+                "{vis}fn {}({}){} {{",
+                def.lowered_name,
+                flat_params.join(", "),
+                ret_part
+            ),
+        );
         self.indent += 4;
         for st in &def.body {
             self.lower_stmt(st)?;
         }
         self.indent -= 4;
-        self.emit("}".to_string());
-        Ok(std::mem::take(&mut self.lines))
+        self.emit(def.line, "}".to_string());
+        Ok(())
     }
 
     fn lower_fn_for_validation(&mut self, def: &CallableDef) -> Result<(), FrontendError> {
@@ -2619,13 +2660,13 @@ impl<'a> FnDesugarer<'a> {
 
     fn lower_stmt(&mut self, st: &Stmt) -> Result<(), FrontendError> {
         match st {
-            Stmt::Guard { conds } => {
+            Stmt::Guard { conds, line } => {
                 let mut parts = Vec::with_capacity(conds.len());
                 for c in conds {
                     let s = self.lower_scalar(c, Some("bool"))?;
                     parts.push(s.0);
                 }
-                self.emit(format!("guard {}", parts.join(", ")));
+                self.emit(*line, format!("guard {}", parts.join(", ")));
             }
             Stmt::Let {
                 name,
@@ -2656,9 +2697,10 @@ impl<'a> FnDesugarer<'a> {
                     let (ar_s, _) = self.lower_scalar(ar, None)?;
                     let (cnt_s, _) = self.lower_scalar(cnt, Some("usize"))?;
                     let lname = self.alloc_local_name(name);
-                    self.emit(format!(
-                        "{kw} {lname} = arena_alloc<{elem_ty}>({ar_s}, {cnt_s})"
-                    ));
+                    self.emit(
+                        *line,
+                        format!("{kw} {lname} = arena_alloc<{elem_ty}>({ar_s}, {cnt_s})"),
+                    );
                     self.bind_var(
                         name.clone(),
                         VarInfo::Scalar {
@@ -2690,7 +2732,7 @@ impl<'a> FnDesugarer<'a> {
                         for (slot, expr_s) in layout_slots.iter().zip(slot_exprs.iter()) {
                             let sname = format!("{prefix}__{}", slot.suffix);
                             self.used_names.insert(sname.clone());
-                            self.emit(format!("{kw} {sname}: {} = {expr_s}", slot.ty));
+                            self.emit(*line, format!("{kw} {sname}: {} = {expr_s}", slot.ty));
                         }
                         self.bind_var(
                             name.clone(),
@@ -2708,9 +2750,9 @@ impl<'a> FnDesugarer<'a> {
                         let final_ty = ty.clone().unwrap_or(sty);
                         let lname = self.alloc_local_name(name);
                         if ty.is_some() || !final_ty.is_empty() {
-                            self.emit(format!("{kw} {lname}: {final_ty} = {s_expr}"));
+                            self.emit(*line, format!("{kw} {lname}: {final_ty} = {s_expr}"));
                         } else {
-                            self.emit(format!("{kw} {lname} = {s_expr}"));
+                            self.emit(*line, format!("{kw} {lname} = {s_expr}"));
                         }
                         self.bind_var(
                             name.clone(),
@@ -2734,6 +2776,7 @@ impl<'a> FnDesugarer<'a> {
                 self.lower_assign(lhs, op.as_deref(), rhs, *line)?;
             }
             Stmt::For {
+                line,
                 par,
                 iv,
                 lo,
@@ -2744,7 +2787,7 @@ impl<'a> FnDesugarer<'a> {
                 let (hi_s, _) = self.lower_scalar(hi, Some("usize"))?;
                 let iv_low = self.alloc_local_name(iv);
                 let kw = if *par { "par for" } else { "for" };
-                self.emit(format!("{kw} {iv_low} in {lo_s}..{hi_s} {{"));
+                self.emit(*line, format!("{kw} {iv_low} in {lo_s}..{hi_s} {{"));
                 self.indent += 4;
                 self.push_scope();
                 self.bind_var(
@@ -2760,16 +2803,16 @@ impl<'a> FnDesugarer<'a> {
                 }
                 self.pop_scope();
                 self.indent -= 4;
-                self.emit("}".to_string());
+                self.emit(*line, "}".to_string());
                 if let Some(ref ctx) = self.inline_ctx {
                     if let Some(ref done) = ctx.done_flag {
-                        self.emit(format!("if {done} {{ break }}"));
+                        self.emit(*line, format!("if {done} {{ break }}"));
                     }
                 }
             }
-            Stmt::While { cond, body } => {
+            Stmt::While { cond, body, line } => {
                 let (cond_s, _) = self.lower_scalar(cond, Some("bool"))?;
-                self.emit(format!("while {cond_s} {{"));
+                self.emit(*line, format!("while {cond_s} {{"));
                 self.indent += 4;
                 self.push_scope();
                 for s in body {
@@ -2777,20 +2820,21 @@ impl<'a> FnDesugarer<'a> {
                 }
                 self.pop_scope();
                 self.indent -= 4;
-                self.emit("}".to_string());
+                self.emit(*line, "}".to_string());
                 if let Some(ref ctx) = self.inline_ctx {
                     if let Some(ref done) = ctx.done_flag {
-                        self.emit(format!("if {done} {{ break }}"));
+                        self.emit(*line, format!("if {done} {{ break }}"));
                     }
                 }
             }
             Stmt::If {
+                line,
                 cond,
                 then_b,
                 else_b,
             } => {
                 let (cond_s, _) = self.lower_scalar(cond, Some("bool"))?;
-                self.emit(format!("if {cond_s} {{"));
+                self.emit(*line, format!("if {cond_s} {{"));
                 self.indent += 4;
                 self.push_scope();
                 for s in then_b {
@@ -2799,7 +2843,7 @@ impl<'a> FnDesugarer<'a> {
                 self.pop_scope();
                 self.indent -= 4;
                 if let Some(eb) = else_b {
-                    self.emit("} else {".to_string());
+                    self.emit(*line, "} else {".to_string());
                     self.indent += 4;
                     self.push_scope();
                     for s in eb {
@@ -2808,7 +2852,7 @@ impl<'a> FnDesugarer<'a> {
                     self.pop_scope();
                     self.indent -= 4;
                 }
-                self.emit("}".to_string());
+                self.emit(*line, "}".to_string());
             }
             Stmt::Ret { expr, line } => {
                 if self.inline_ctx.is_some() {
@@ -2832,24 +2876,24 @@ impl<'a> FnDesugarer<'a> {
                                 let mut temps = Vec::with_capacity(slots.len());
                                 for (s, sl) in slots.iter().zip(layout_slots.iter()) {
                                     let t = self.fresh_name("rval");
-                                    self.emit(format!("let {t}: {} = {s}", sl.ty));
+                                    self.emit(*line, format!("let {t}: {} = {s}", sl.ty));
                                     temps.push(t);
                                 }
                                 for (dst, src_t) in target_slots.iter().zip(temps.iter()) {
-                                    self.emit(format!("{dst} = {src_t}"));
+                                    self.emit(*line, format!("{dst} = {src_t}"));
                                 }
                             }
                             LoweredVal::Scalar { expr: s, .. } => {
                                 if let Some(dst) = target_slots.first() {
-                                    self.emit(format!("{dst} = {s}"));
+                                    self.emit(*line, format!("{dst} = {s}"));
                                 }
                             }
                             LoweredVal::Void => {}
                         }
                     }
                     if let Some(done) = done_flag {
-                        self.emit(format!("{done} = true"));
-                        self.emit("break".to_string());
+                        self.emit(*line, format!("{done} = true"));
+                        self.emit(*line, "break".to_string());
                     }
                     return Ok(());
                 }
@@ -2857,13 +2901,13 @@ impl<'a> FnDesugarer<'a> {
                 if let Some(e) = expr {
                     let rt = self.ret_ty.clone();
                     let (s, _) = self.lower_scalar(e, Some(&rt))?;
-                    self.emit(format!("ret {s}"));
+                    self.emit(*line, format!("ret {s}"));
                 } else {
-                    self.emit("ret".to_string());
+                    self.emit(*line, "ret".to_string());
                 }
             }
-            Stmt::Break => self.emit("break".to_string()),
-            Stmt::Continue => self.emit("continue".to_string()),
+            Stmt::Break { line } => self.emit(*line, "break".to_string()),
+            Stmt::Continue { line } => self.emit(*line, "continue".to_string()),
             Stmt::Eval { expr } => {
                 // Statement-position `match` lowers directly without allocating a result variable!
                 if let ExprKind::Match { scrutinee, arms } = &expr.kind {
@@ -2873,7 +2917,7 @@ impl<'a> FnDesugarer<'a> {
                 let val = self.lower_value(expr, None)?;
                 if let LoweredVal::Scalar { expr: s, .. } = val {
                     if !s.is_empty() {
-                        self.emit(s);
+                        self.emit(expr.line, s);
                     }
                 }
             }
@@ -2906,7 +2950,7 @@ impl<'a> FnDesugarer<'a> {
             let (ir, _) = self.lower_scalar(i_expr, Some("usize"))?;
             let (vr, _) = self.lower_scalar(rhs, elem_hint.as_deref())?;
             let assign_op = op.unwrap_or("=");
-            self.emit(format!("{sr}[{ir}] {assign_op} {vr}"));
+            self.emit(line, format!("{sr}[{ir}] {assign_op} {vr}"));
             return Ok(());
         }
 
@@ -2950,7 +2994,7 @@ impl<'a> FnDesugarer<'a> {
                 }
                 let (vr, _) = self.lower_scalar(rhs, Some(&ty))?;
                 let assign_op = op.unwrap_or("=");
-                self.emit(format!("{lowered} {assign_op} {vr}"));
+                self.emit(line, format!("{lowered} {assign_op} {vr}"));
             }
             VarInfo::Composite { prefix, ty, is_var } => {
                 if !is_var {
@@ -3009,13 +3053,13 @@ impl<'a> FnDesugarer<'a> {
                             let mut temps = Vec::with_capacity(slots.len());
                             for (s, fl) in slots.iter().zip(target_slots.iter()) {
                                 let t = self.fresh_name("asg");
-                                self.emit(format!("let {t}: {} = {s}", fl.ty));
+                                self.emit(line, format!("let {t}: {} = {s}", fl.ty));
                                 temps.push(t);
                             }
                             for (k, t) in temps.iter().enumerate() {
                                 let dst =
                                     format!("{prefix}__{}", root_slots[slot_offset + k].suffix);
-                                self.emit(format!("{dst} = {t}"));
+                                self.emit(line, format!("{dst} = {t}"));
                             }
                         }
                         _ => {
@@ -3031,7 +3075,7 @@ impl<'a> FnDesugarer<'a> {
                     let dst = format!("{prefix}__{}", target_slot.suffix);
                     let (vr, _) = self.lower_scalar(rhs, Some(&target_slot.ty))?;
                     let assign_op = op.unwrap_or("=");
-                    self.emit(format!("{dst} {assign_op} {vr}"));
+                    self.emit(line, format!("{dst} {assign_op} {vr}"));
                 }
             }
         }
@@ -3740,7 +3784,7 @@ impl<'a> FnDesugarer<'a> {
             }
             let call_expr = format!("{}({})", def.lowered_name, flat_args.join(", "));
             if def.ret_ty == "void" {
-                self.emit(call_expr);
+                self.emit(line, call_expr);
                 return Ok(LoweredVal::Void);
             }
             return Ok(LoweredVal::Scalar {
@@ -3774,7 +3818,7 @@ impl<'a> FnDesugarer<'a> {
                     for (sl, sexpr) in layout_slots.iter().zip(slots.iter()) {
                         let sname = format!("{prefix}__{}", sl.suffix);
                         self.used_names.insert(sname.clone());
-                        self.emit(format!("{kw} {sname}: {} = {sexpr}", sl.ty));
+                        self.emit(line, format!("{kw} {sname}: {} = {sexpr}", sl.ty));
                     }
                     if is_mut_self {
                         mut_self_prefix = Some(prefix.clone());
@@ -3790,7 +3834,7 @@ impl<'a> FnDesugarer<'a> {
                 }
                 LoweredVal::Scalar { expr, .. } => {
                     let lname = self.fresh_name(&format!("in_{pname}"));
-                    self.emit(format!("let {lname}: {pty} = {expr}"));
+                    self.emit(line, format!("let {lname}: {pty} = {expr}"));
                     staged_bindings.push((
                         pname.clone(),
                         VarInfo::Scalar {
@@ -3813,29 +3857,31 @@ impl<'a> FnDesugarer<'a> {
             for sl in &layout_slots {
                 let sname = format!("{rprefix}__{}", sl.suffix);
                 self.used_names.insert(sname.clone());
-                self.emit(format!(
-                    "var {sname}: {} = {}",
-                    sl.ty,
-                    default_zero_expr(&sl.ty)
-                ));
+                self.emit(
+                    line,
+                    format!("var {sname}: {} = {}", sl.ty, default_zero_expr(&sl.ty)),
+                );
                 ret_slots.push(sname);
             }
         } else if def.ret_ty != "void" {
             let rname = self.fresh_name("ret");
-            self.emit(format!(
-                "var {rname}: {} = {}",
-                def.ret_ty,
-                default_zero_expr(&def.ret_ty)
-            ));
+            self.emit(
+                line,
+                format!(
+                    "var {rname}: {} = {}",
+                    def.ret_ty,
+                    default_zero_expr(&def.ret_ty)
+                ),
+            );
             ret_slots.push(rname);
         }
 
         let needs_early_guard = has_non_tail_ret(&def.body);
         let done_flag = if needs_early_guard {
             let df = self.fresh_name("rdone");
-            self.emit(format!("var {df}: bool = false"));
+            self.emit(line, format!("var {df}: bool = false"));
             let once = self.fresh_name("once");
-            self.emit(format!("for {once} in 0..1 {{"));
+            self.emit(line, format!("for {once} in 0..1 {{"));
             self.indent += 4;
             Some(df)
         } else {
@@ -3868,7 +3914,7 @@ impl<'a> FnDesugarer<'a> {
 
         if done_flag.is_some() {
             self.indent -= 4;
-            self.emit("}".to_string());
+            self.emit(line, "}".to_string());
         }
 
         // Write back mutated `self` slots into the caller's receiver lvalue!
@@ -3920,7 +3966,7 @@ impl<'a> FnDesugarer<'a> {
                 for (k, ssl) in self_slots.iter().enumerate() {
                     let dst = format!("{prefix}__{}", root_slots[offset + k].suffix);
                     let src = format!("{self_prefix}__{}", ssl.suffix);
-                    self.emit(format!("{dst} = {src}"));
+                    self.emit(line, format!("{dst} = {src}"));
                 }
             }
         }
@@ -3981,7 +4027,10 @@ impl<'a> FnDesugarer<'a> {
                     for (slot_expr, fl) in slots.iter().zip(elayout.slots.iter()) {
                         let sname = format!("{sp}__{}", fl.suffix);
                         self.used_names.insert(sname.clone());
-                        self.emit(format!("let {sname}: {} = {slot_expr}", fl.ty));
+                        self.emit(
+                            scrutinee.line,
+                            format!("let {sname}: {} = {slot_expr}", fl.ty),
+                        );
                         v.push(sname);
                     }
                     v
@@ -4121,7 +4170,7 @@ impl<'a> FnDesugarer<'a> {
                     s_expr
                 } else {
                     let name = self.fresh_name("scrut");
-                    self.emit(format!("let {name}: {ty} = {s_expr}"));
+                    self.emit(scrutinee.line, format!("let {name}: {ty} = {s_expr}"));
                     name
                 };
                 let mut has_wildcard = false;
@@ -4196,7 +4245,7 @@ impl<'a> FnDesugarer<'a> {
         }
     }
 
-    fn emit_arm_bindings(&mut self, bindings: &[(String, String, Vec<String>)]) {
+    fn emit_arm_bindings(&mut self, bindings: &[(String, String, Vec<String>)], line: usize) {
         for (bname, pty, src_slots) in bindings {
             if let Some(layout_slots) = self.types.slots_of(pty) {
                 let prefix = self.fresh_name(&format!("arm_{bname}"));
@@ -4204,7 +4253,7 @@ impl<'a> FnDesugarer<'a> {
                 for (fl, src_s) in layout_slots.iter().zip(src_slots.iter()) {
                     let sname = format!("{prefix}__{}", fl.suffix);
                     self.used_names.insert(sname.clone());
-                    self.emit(format!("let {sname}: {} = {src_s}", fl.ty));
+                    self.emit(line, format!("let {sname}: {} = {src_s}", fl.ty));
                 }
                 self.bind_var(
                     bname.clone(),
@@ -4216,7 +4265,7 @@ impl<'a> FnDesugarer<'a> {
                 );
             } else {
                 let lname = self.fresh_name(&format!("arm_{bname}"));
-                self.emit(format!("let {lname}: {pty} = {}", src_slots[0]));
+                self.emit(line, format!("let {lname}: {pty} = {}", src_slots[0]));
                 self.bind_var(
                     bname.clone(),
                     VarInfo::Scalar {
@@ -4238,21 +4287,22 @@ impl<'a> FnDesugarer<'a> {
         let (_, validated) = self.validate_and_stage_match(scrutinee, arms, line)?;
         let n = validated.len();
         for (pos, varm) in validated.iter().enumerate() {
+            let arm = &arms[varm.arm_idx];
             if n > 1 {
                 if pos == 0 {
                     let cond = varm.cond.as_deref().unwrap_or("true");
-                    self.emit(format!("if {cond} {{"));
+                    self.emit(arm.line, format!("if {cond} {{"));
                 } else if pos + 1 == n {
-                    self.emit("} else {".to_string());
+                    self.emit(arm.line, "} else {".to_string());
                 } else {
                     let cond = varm.cond.as_deref().unwrap_or("true");
-                    self.emit(format!("}} else if {cond} {{"));
+                    self.emit(arm.line, format!("}} else if {cond} {{"));
                 }
                 self.indent += 4;
             }
             self.push_scope();
-            self.emit_arm_bindings(&varm.bindings);
-            match &arms[varm.arm_idx].body {
+            self.emit_arm_bindings(&varm.bindings, arm.line);
+            match &arm.body {
                 ArmBody::Block(stmts) => {
                     for s in stmts {
                         self.lower_stmt(s)?;
@@ -4265,7 +4315,7 @@ impl<'a> FnDesugarer<'a> {
                     let val = self.lower_value(e, None)?;
                     if let LoweredVal::Scalar { expr: s, .. } = val {
                         if !s.is_empty() {
-                            self.emit(s);
+                            self.emit(e.line, s);
                         }
                     }
                 }
@@ -4276,7 +4326,7 @@ impl<'a> FnDesugarer<'a> {
             }
         }
         if n > 1 {
-            self.emit("}".to_string());
+            self.emit(line, "}".to_string());
         }
         Ok(())
     }
@@ -4301,21 +4351,22 @@ impl<'a> FnDesugarer<'a> {
             // Lower as statement-only match!
             let n = validated.len();
             for (pos, varm) in validated.iter().enumerate() {
+                let arm = &arms[varm.arm_idx];
                 if n > 1 {
                     if pos == 0 {
                         let cond = varm.cond.as_deref().unwrap_or("true");
-                        self.emit(format!("if {cond} {{"));
+                        self.emit(arm.line, format!("if {cond} {{"));
                     } else if pos + 1 == n {
-                        self.emit("} else {".to_string());
+                        self.emit(arm.line, "} else {".to_string());
                     } else {
                         let cond = varm.cond.as_deref().unwrap_or("true");
-                        self.emit(format!("}} else if {cond} {{"));
+                        self.emit(arm.line, format!("}} else if {cond} {{"));
                     }
                     self.indent += 4;
                 }
                 self.push_scope();
-                self.emit_arm_bindings(&varm.bindings);
-                match &arms[varm.arm_idx].body {
+                self.emit_arm_bindings(&varm.bindings, arm.line);
+                match &arm.body {
                     ArmBody::Block(stmts) => {
                         for s in stmts {
                             self.lower_stmt(s)?;
@@ -4332,7 +4383,7 @@ impl<'a> FnDesugarer<'a> {
                 }
             }
             if n > 1 {
-                self.emit("}".to_string());
+                self.emit(line, "}".to_string());
             }
             return Ok(LoweredVal::Void);
         }
@@ -4346,39 +4397,39 @@ impl<'a> FnDesugarer<'a> {
             for sl in &layout_slots {
                 let sname = format!("{prefix}__{}", sl.suffix);
                 self.used_names.insert(sname.clone());
-                self.emit(format!(
-                    "var {sname}: {} = {}",
-                    sl.ty,
-                    default_zero_expr(&sl.ty)
-                ));
+                self.emit(
+                    line,
+                    format!("var {sname}: {} = {}", sl.ty, default_zero_expr(&sl.ty)),
+                );
                 res_slots.push(sname);
             }
         } else {
             let rname = self.fresh_name("match");
-            self.emit(format!(
-                "var {rname}: {res_ty} = {}",
-                default_zero_expr(&res_ty)
-            ));
+            self.emit(
+                line,
+                format!("var {rname}: {res_ty} = {}", default_zero_expr(&res_ty)),
+            );
             res_slots.push(rname);
         }
 
         let n = validated.len();
         for (pos, varm) in validated.iter().enumerate() {
+            let arm = &arms[varm.arm_idx];
             if n > 1 {
                 if pos == 0 {
                     let cond = varm.cond.as_deref().unwrap_or("true");
-                    self.emit(format!("if {cond} {{"));
+                    self.emit(arm.line, format!("if {cond} {{"));
                 } else if pos + 1 == n {
-                    self.emit("} else {".to_string());
+                    self.emit(arm.line, "} else {".to_string());
                 } else {
                     let cond = varm.cond.as_deref().unwrap_or("true");
-                    self.emit(format!("}} else if {cond} {{"));
+                    self.emit(arm.line, format!("}} else if {cond} {{"));
                 }
                 self.indent += 4;
             }
             self.push_scope();
-            self.emit_arm_bindings(&varm.bindings);
-            match &arms[varm.arm_idx].body {
+            self.emit_arm_bindings(&varm.bindings, arm.line);
+            match &arm.body {
                 ArmBody::Expr(e) => {
                     self.assign_match_arm_result(e, &res_ty, &res_slots, line)?;
                 }
@@ -4404,7 +4455,7 @@ impl<'a> FnDesugarer<'a> {
             }
         }
         if n > 1 {
-            self.emit("}".to_string());
+            self.emit(line, "}".to_string());
         }
 
         if is_comp {
@@ -4438,11 +4489,11 @@ impl<'a> FnDesugarer<'a> {
                     ));
                 }
                 for (dst, src) in res_slots.iter().zip(slots.iter()) {
-                    self.emit(format!("{dst} = {src}"));
+                    self.emit(expr.line, format!("{dst} = {src}"));
                 }
             }
             LoweredVal::Scalar { expr: s, .. } => {
-                self.emit(format!("{} = {s}", res_slots[0]));
+                self.emit(expr.line, format!("{} = {s}", res_slots[0]));
             }
             LoweredVal::Void => {}
         }
@@ -4477,12 +4528,16 @@ impl<'a> FnDesugarer<'a> {
             let arm_ty = match &arms[varm.arm_idx].body {
                 ArmBody::Expr(e) => self.infer_expr_ty(e),
                 ArmBody::Stmt(st) => match st.as_ref() {
-                    Stmt::Ret { .. } | Stmt::Break | Stmt::Continue => InferredTy::Never,
+                    Stmt::Ret { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {
+                        InferredTy::Never
+                    }
                     _ => InferredTy::Void,
                 },
                 ArmBody::Block(stmts) => match stmts.last() {
                     Some(Stmt::Eval { expr }) => self.infer_expr_ty(expr),
-                    Some(Stmt::Ret { .. } | Stmt::Break | Stmt::Continue) => InferredTy::Never,
+                    Some(Stmt::Ret { .. } | Stmt::Break { .. } | Stmt::Continue { .. }) => {
+                        InferredTy::Never
+                    }
                     _ => InferredTy::Void,
                 },
             };

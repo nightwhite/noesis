@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 
+use super::n3_types::{desugar_n3_composite_types_with_map, CompositeRewrite};
 use super::{FrontendError, FrontendErrorKind};
 
 /// Output of lowering a `!N3` source module into canonical `!N2` IR.
@@ -53,13 +54,45 @@ pub fn lower_n3_to_n2_with_map(src: &str) -> Result<N3LowerOutput, FrontendError
     if crate::async_rt::has_async_or_defer_syntax(src) {
         return crate::async_rt::lower_n3_with_async_and_defer(src);
     }
-    let desugared_buf;
-    let src = if super::n3_types::needs_composite_desugaring(src) {
-        desugared_buf = desugar_composite_preserving_externs(src)?;
-        desugared_buf.as_str()
-    } else {
-        src
+    if !super::n3_types::needs_composite_desugaring(src) {
+        return lower_plain_n3(src);
+    }
+
+    // Errors in the composite pass already refer to its input. Only map errors
+    // from the next pass, whose tokens refer to the rewritten N3.
+    let rewritten = desugar_composite_preserving_externs(src)?;
+    if rewritten.input_lines.len() != rewritten.text.lines().count() {
+        return Err(inconsistent_composite_map());
+    }
+    let origin = |line: usize| {
+        line.checked_sub(1)
+            .and_then(|i| rewritten.input_lines.get(i))
+            .copied()
+            .ok_or_else(inconsistent_composite_map)
     };
+    let mut out = lower_plain_n3(&rewritten.text).map_err(|mut err| {
+        if let Some(line) = err.line {
+            match origin(line) {
+                Ok(original) => err.line = Some(original),
+                Err(missing) => return missing,
+            }
+        }
+        err
+    })?;
+    for line in &mut out.line_map {
+        *line = origin(*line)?;
+    }
+    Ok(out)
+}
+
+fn inconsistent_composite_map() -> FrontendError {
+    FrontendError::new(
+        FrontendErrorKind::ParseError,
+        "internal: inconsistent N3 composite source map",
+    )
+}
+
+fn lower_plain_n3(src: &str) -> Result<N3LowerOutput, FrontendError> {
     let toks = tokenize(src)?;
     let module = Parser::new(toks).parse_module()?;
     let mut fn_sigs: HashMap<String, FnSig> = HashMap::new();
@@ -127,19 +160,17 @@ pub fn lower_n3_to_n2_with_map(src: &str) -> Result<N3LowerOutput, FrontendError
 
 /// Runs `n3_types::desugar_n3_composite_types` while preserving top-level `extern fn`
 /// declarations and providing exact stub signatures so `n3_types` infers exact return types.
-fn desugar_composite_preserving_externs(src: &str) -> Result<String, FrontendError> {
-    let mut extern_lines: Vec<String> = Vec::new();
-    let mut stub_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+fn desugar_composite_preserving_externs(src: &str) -> Result<CompositeRewrite, FrontendError> {
+    let mut extern_lines = Vec::new();
     let mut rewritten_lines: Vec<String> = Vec::new();
 
-    for raw_line in src.lines() {
+    for (i, raw_line) in src.lines().enumerate() {
         let trimmed = raw_line.trim();
         if trimmed.starts_with("extern fn ") {
             if let Ok(toks) = tokenize(trimmed) {
                 let mut p = Parser::new(toks);
                 if let Ok(ef) = p.parse_extern_fn() {
-                    extern_lines.push(trimmed.to_string());
-                    stub_names.insert(ef.name.clone());
+                    extern_lines.push((i + 1, trimmed));
                     let params_str = ef
                         .params
                         .iter()
@@ -168,63 +199,34 @@ fn desugar_composite_preserving_externs(src: &str) -> Result<String, FrontendErr
     }
 
     if extern_lines.is_empty() {
-        return super::n3_types::desugar_n3_composite_types(src);
+        return desugar_n3_composite_types_with_map(src);
     }
 
     let mut stubbed = rewritten_lines.join("\n");
     stubbed.push('\n');
-    let lowered = super::n3_types::desugar_n3_composite_types(&stubbed)?;
-
-    // Strip stub `fn <name>(...) { ... }` blocks and re-insert `extern fn` declarations after `!N3`.
-    let mut out_lines: Vec<String> = Vec::new();
-    let mut inserted_externs = false;
-    let lines_vec: Vec<&str> = lowered.lines().collect();
-    let mut i = 0usize;
-    while i < lines_vec.len() {
-        let line = lines_vec[i];
-        let trimmed = line.trim();
-        if !inserted_externs && trimmed == "!N3" {
-            out_lines.push(line.to_string());
-            for el in &extern_lines {
-                out_lines.push(el.clone());
-            }
-            inserted_externs = true;
-            i += 1;
-            continue;
-        }
-        if !line.starts_with(' ') && !line.starts_with('\t') {
-            if let Some(rest) = line.strip_prefix("fn ") {
-                if let Some(paren_pos) = rest.find('(') {
-                    let fname = rest[..paren_pos].trim();
-                    if stub_names.contains(fname) {
-                        let mut depth = 0i32;
-                        let mut saw_open = false;
-                        while i < lines_vec.len() {
-                            for ch in lines_vec[i].chars() {
-                                if ch == '{' {
-                                    depth += 1;
-                                    saw_open = true;
-                                } else if ch == '}' {
-                                    depth -= 1;
-                                }
-                            }
-                            i += 1;
-                            if saw_open && depth <= 0 {
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                }
-            }
-        }
-        out_lines.push(line.to_string());
-        i += 1;
+    let lowered = desugar_n3_composite_types_with_map(&stubbed)?;
+    if lowered.input_lines.len() != lowered.text.lines().count() {
+        return Err(inconsistent_composite_map());
     }
 
-    let mut result = out_lines.join("\n");
-    result.push('\n');
-    Ok(result)
+    // Each temporary stub occupied precisely its original extern's input line.
+    // Drop its emitted lines using that identity (including the body), not a
+    // reparse of generated function names or balanced braces.
+    let mut out = CompositeRewrite::default();
+    for (i, (text, line)) in lowered.text.lines().zip(lowered.input_lines).enumerate() {
+        if i == 0 {
+            out.push(text, line); // the module header
+            for &(origin, declaration) in &extern_lines {
+                out.push(declaration, origin);
+            }
+        } else if extern_lines
+            .binary_search_by_key(&line, |&(n, _)| n)
+            .is_err()
+        {
+            out.push(text, line);
+        }
+    }
+    Ok(out)
 }
 
 /// Convenience wrapper returning only the lowered canonical `!N2` source string.
