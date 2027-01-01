@@ -1,0 +1,57 @@
+name: M13 executable provenance
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/m13-artifact-cache.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+      - 'scripts/test_m13_artifact_cache.sh'
+      - 'tests/m13_artifact_cache.rs'
+      - 'tests/fixtures/m13_artifact_cache/**'
+
+permissions:
+  contents: read
+
+jobs:
+  executable-cache-regression:
+    name: LLVM executable provenance and real runtime upgrade
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: '1.101.0'
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUST_TEST_THREADS: '1'
+    steps:
+      - name: Check out the PR test revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Verify revision and toolchain
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git rev-parse HEAD
+          uname -srm
+          rustup toolchain install 1.101.0 --profile minimal
+          rustc --version
+          cargo --version
+          clang-18 --version
+          ld.bfd --version
+          readelf --version
+      - name: Actual scoped tool digest-read counters and invocation identity
+        shell: bash
+        run: cargo test --locked --lib m13_digest -- --test-threads=1 --nocapture
+      - name: Focused cache integration regressions
+        shell: bash
+        run: cargo test --locked --test m13_artifact_cache --test content_pkg --test incremental_registry --test zero_llvm_native --test m12_rt_link -- --nocapture
+      - name: Real A/A/B/B runtime upgrade (source and binary input)
+        shell: bash
+        run: |
+          bash -n scripts/test_m13_artifact_cache.sh
+          bash scripts/test_m13_artifact_cache.sh
