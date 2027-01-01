@@ -689,7 +689,7 @@ fn m13_composite_map_physical_newlines_and_extern_stub_identity() {
                 format!("!N2\nextern fn foo -> u64\n{lowered_marker}{expected_suffix}"),
             );
             let mut expected = vec![1, 7, 3];
-            expected.extend(std::iter::repeat(4).take(lowered_marker.lines().count() - 2));
+            expected.extend(std::iter::repeat_n(4, lowered_marker.lines().count() - 2));
             expected.push(3);
             if !following.is_empty() {
                 expected.extend([8, 9, 8]);
@@ -750,7 +750,7 @@ fn m13_raii_map_expansions() {
     // Exercise an explicit return snapshot, natural branch cleanup, first literal
     // deduplication and each runtime declaration's first requiring construct.
     let mut expected = vec![2, 3, 9, 10, 6, 5, 6, 7, 8, 9, 7, 10, 10, 10, 5];
-    expected.extend(std::iter::repeat(6).take(9));
+    expected.extend(std::iter::repeat_n(6, 9));
     assert_eq!(output.line_map, expected);
 
     // A use directive has a real origin even though this lowering-only fixture
