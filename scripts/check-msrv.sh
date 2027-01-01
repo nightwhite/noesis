@@ -33,7 +33,8 @@ fi
 export RUSTUP_AUTO_INSTALL=0
 RUSTC=$(rustup which --toolchain "$floor" rustc)
 export RUSTC
-unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+# Empty values disable wrappers configured via Cargo config as well as the environment.
+export RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER=
 rustc +"$floor" -Vv
 cargo +"$floor" -V
 CARGO_TARGET_DIR=$(mktemp -d)

@@ -64,5 +64,7 @@ jobs:
         run: |
           floor=$(sh scripts/check-msrv.sh --print)
           rustup toolchain install "$floor" --profile minimal
+      - name: Test compiler selection against ambient wrappers
+        run: sh scripts/tests/check-msrv-toolchain.sh
       - name: Check all host targets and execute the built CLI
         run: sh scripts/check-msrv.sh --check
