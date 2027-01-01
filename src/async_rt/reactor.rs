@@ -601,7 +601,7 @@ mod os_backend {
 // Work-Stealing `spawn_blocking` Thread Pool
 // =============================================================================
 
-type BlockingJob = Box<dyn FnOnce() + Send + 'static>;
+type BlockingJob = Box<dyn FnOnce(&AtomicU64) + Send + 'static>;
 
 /// Error returned if a `spawn_blocking` task panics before producing a result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -628,7 +628,7 @@ pub struct BlockingTask<R> {
 }
 
 impl<R> BlockingTask<R> {
-    /// Blocks the caller until the work-stealing pool finishes executing this job.
+    /// Blocks the caller until this job finishes and its completion has been counted.
     pub fn join(self) -> Result<R, BlockingJoinError> {
         let mut guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
         while guard.is_none() {
@@ -637,7 +637,7 @@ impl<R> BlockingTask<R> {
         guard.take().expect("task state populated before notify")
     }
 
-    /// Non-blocking poll for task completion.
+    /// Non-blocking poll for task completion. A returned outcome is already counted.
     pub fn try_join(&self) -> Option<Result<R, BlockingJoinError>> {
         let mut guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.take()
@@ -649,11 +649,20 @@ impl<R> BlockingTask<R> {
 pub struct PoolStats {
     pub workers: usize,
     pub submitted: u64,
+    /// Terminal jobs, including caught panics and jobs whose handles were discarded.
     pub completed: u64,
     pub steals: u64,
 }
 
+#[cfg(test)]
+struct AfterJobTestHook {
+    reached: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
 struct PoolShared {
+    #[cfg(test)]
+    after_job: Mutex<Option<AfterJobTestHook>>,
     deques: Vec<Mutex<VecDeque<BlockingJob>>>,
     pending_jobs: AtomicUsize,
     wake_lock: Mutex<u64>,
@@ -707,6 +716,8 @@ impl WorkStealingPool {
             deques.push(Mutex::new(VecDeque::new()));
         }
         let shared = Arc::new(PoolShared {
+            #[cfg(test)]
+            after_job: Mutex::new(None),
             deques,
             pending_jobs: AtomicUsize::new(0),
             wake_lock: Mutex::new(0),
@@ -751,7 +762,7 @@ impl WorkStealingPool {
             cv: Condvar::new(),
         });
         let slot_for_job = Arc::clone(&slot);
-        let job: BlockingJob = Box::new(move || {
+        let job: BlockingJob = Box::new(move |completed| {
             let outcome = match panic::catch_unwind(AssertUnwindSafe(f)) {
                 Ok(val) => Ok(val),
                 Err(_) => Err(BlockingJoinError {
@@ -759,6 +770,10 @@ impl WorkStealingPool {
                 }),
             };
             let mut guard = slot_for_job.state.lock().unwrap_or_else(|e| e.into_inner());
+            // Count the terminal outcome before releasing the slot to join/try_join.
+            // The slot mutex publishes both the result and this increment to its observer;
+            // no separate ordering guarantee across telemetry fields is needed.
+            completed.fetch_add(1, Ordering::Relaxed);
             *guard = Some(outcome);
             slot_for_job.cv.notify_all();
         });
@@ -786,7 +801,7 @@ impl WorkStealingPool {
         BlockingTask { slot }
     }
 
-    /// Returns snapshot telemetry counters for this work-stealing pool.
+    /// Returns telemetry counters for this pool; fields are not one atomic snapshot.
     pub fn stats(&self) -> PoolStats {
         PoolStats {
             workers: self.shared.deques.len(),
@@ -822,8 +837,21 @@ fn worker_loop(worker_id: usize, shared: &PoolShared) {
             .or_else(|| shared.try_steal(worker_id))
         {
             shared.pending_jobs.fetch_sub(1, Ordering::SeqCst);
-            job();
-            shared.completed.fetch_add(1, Ordering::Relaxed);
+            job(&shared.completed);
+            #[cfg(test)]
+            {
+                // Pause after the job has returned, before the worker's next action.
+                // Tests can observe its published outcome at this exact boundary.
+                let hook = shared
+                    .after_job
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(hook) = hook {
+                    let _ = hook.reached.send(());
+                    let _ = hook.release.recv();
+                }
+            }
             continue;
         }
 
@@ -1116,5 +1144,137 @@ pub unsafe extern "C" fn noesis_rt_free(rt: *mut NoesisRtHandle) {
         unsafe {
             drop(Box::from_raw(rt));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{self, Receiver, Sender};
+
+    // A watchdog for broken rendezvous, not part of the ordering assertion.
+    const WATCHDOG: Duration = Duration::from_secs(10);
+
+    struct AfterJobGate {
+        reached: Receiver<()>,
+        release: Sender<()>,
+    }
+
+    impl AfterJobGate {
+        fn pause(pool: &WorkStealingPool) -> Self {
+            let (reached, wait_reached) = mpsc::channel();
+            let (release, wait_release) = mpsc::channel();
+            *pool.shared.after_job.lock().unwrap() = Some(AfterJobTestHook {
+                reached,
+                release: wait_release,
+            });
+            // Declared after the pool in every test: unwinding drops the sender
+            // first, so the paused worker can always exit before pool Drop joins.
+            Self {
+                reached: wait_reached,
+                release,
+            }
+        }
+
+        fn wait(&self) {
+            self.reached
+                .recv_timeout(WATCHDOG)
+                .expect("worker must reach the post-job rendezvous");
+        }
+
+        fn release(self) {
+            self.release.send(()).expect("release paused worker");
+        }
+    }
+
+    fn join_with_watchdog<R: Send + 'static>(
+        task: BlockingTask<R>,
+    ) -> Result<R, BlockingJoinError> {
+        let (tx, rx) = mpsc::channel();
+        let joiner = thread::spawn(move || {
+            let _ = tx.send(task.join());
+        });
+        let outcome = rx
+            .recv_timeout(WATCHDOG)
+            .expect("join must see the published result while worker is paused");
+        joiner.join().expect("join observer must not panic");
+        outcome
+    }
+
+    fn assert_single_completion(stats: PoolStats) {
+        assert_eq!(stats.workers, 1);
+        assert_eq!(stats.submitted, 1);
+        assert_eq!(stats.completed, 1);
+    }
+
+    #[test]
+    fn completion_visible_after_join() {
+        let pool = WorkStealingPool::new(1);
+        let gate = AfterJobGate::pause(&pool);
+        let task = pool.spawn_blocking(|| 42);
+        gate.wait();
+        let outcome = join_with_watchdog(task);
+        let stats = pool.stats();
+        gate.release();
+
+        assert_eq!(outcome, Ok(42));
+        assert_single_completion(stats);
+    }
+
+    #[test]
+    fn completion_visible_after_try_join() {
+        let pool = WorkStealingPool::new(1);
+        let gate = AfterJobGate::pause(&pool);
+        let (finish, wait_finish) = mpsc::channel();
+        let task = pool.spawn_blocking(move || {
+            wait_finish
+                .recv_timeout(WATCHDOG)
+                .expect("test must release the closure");
+            42
+        });
+
+        let before = task.try_join();
+        finish.send(()).expect("allow job to finish");
+        gate.wait();
+        let outcome = task.try_join();
+        let after = task.try_join();
+        let stats = pool.stats();
+        gate.release();
+
+        assert_eq!(before, None);
+        assert_eq!(outcome, Some(Ok(42)));
+        assert_eq!(after, None);
+        assert_single_completion(stats);
+    }
+
+    #[test]
+    fn completion_visible_after_panicking_join() {
+        let pool = WorkStealingPool::new(1);
+        let gate = AfterJobGate::pause(&pool);
+        let task = pool.spawn_blocking(|| -> i64 { panic!("intentional test panic") });
+        gate.wait();
+        let outcome = join_with_watchdog(task);
+        let stats = pool.stats();
+        gate.release();
+
+        assert_eq!(
+            outcome,
+            Err(BlockingJoinError {
+                message: "blocking closure panicked".to_string(),
+            })
+        );
+        assert_single_completion(stats);
+    }
+
+    #[test]
+    fn completion_without_join() {
+        let pool = WorkStealingPool::new(1);
+        let gate = AfterJobGate::pause(&pool);
+        drop(pool.spawn_blocking(|| 42));
+        gate.wait();
+        let stats = pool.stats();
+        gate.release();
+
+        assert_single_completion(stats);
     }
 }
