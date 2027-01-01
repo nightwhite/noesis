@@ -1,0 +1,7 @@
+!N2
+extern fn noesis_m13_runtime_marker -> i64
+
+fn main -> i64
+  %0:i64 = call noesis_m13_runtime_marker
+  ret %0
+end

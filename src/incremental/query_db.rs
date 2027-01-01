@@ -18,12 +18,12 @@
 //!   modifying an unrelated module or unused private function — stops propagation as soon
 //!   as a query produces an equal value (`new_val == old_val`), preserving `changed_at`
 //!   so downstream `verify_module`, `lower_nir`, `semantic_hash`, and `compile_obj` stay
-//!   100% cached (sub-millisecond warm rebuilds!).
+//!   cached. Linked executables also revalidate the external toolchain recipe.
 //! - **Per-function & per-module BLAKE3 semantic fingerprints**: Computes both module-level
 //!   canonical NIR BLAKE3-256 digests and per-function semantic hashes.
 //! - **Cross-process persistent caching**: Composes directly with
 //!   [`crate::lockpkg::ContentCache`] so cold process restarts recover verified `.noeb` v2,
-//!   `.ll`, and `.o` artifacts directly from disk with zero LLVM/Clang invocations.
+//!   `.ll`, and `.o` artifacts directly from disk; executables resolve the link job before lookup.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1170,18 +1170,22 @@ impl QueryDb {
         stack: &mut Vec<QueryKey>,
     ) -> Result<Revision, QueryError> {
         let current_rev = self.revision;
-        if let Some(memo) = self.obj_memos.get(module) {
-            if memo.verified_at == current_rev {
-                self.stats.cache_hits += 1;
-                return Ok(memo.changed_at);
-            }
-            let deps = memo.dependencies.clone();
-            let verified_at = memo.verified_at;
-            if self.deps_unchanged(&deps, verified_at, stack)? {
-                let memo = self.obj_memos.get_mut(module).unwrap();
-                memo.verified_at = current_rev;
-                self.stats.cache_hits += 1;
-                return Ok(memo.changed_at);
+        // External executable toolchain inputs can change without a new source revision.
+        // Never let a revision-only memo bypass the persistent executable recipe.
+        if self.build_options.value.crate_type != CrateType::Bin {
+            if let Some(memo) = self.obj_memos.get(module) {
+                if memo.verified_at == current_rev {
+                    self.stats.cache_hits += 1;
+                    return Ok(memo.changed_at);
+                }
+                let deps = memo.dependencies.clone();
+                let verified_at = memo.verified_at;
+                if self.deps_unchanged(&deps, verified_at, stack)? {
+                    let memo = self.obj_memos.get_mut(module).unwrap();
+                    memo.verified_at = current_rev;
+                    self.stats.cache_hits += 1;
+                    return Ok(memo.changed_at);
+                }
             }
         }
 
@@ -1262,7 +1266,30 @@ impl QueryDb {
             let suffix = if ext.is_empty() { "bin" } else { ext };
             let tmp_path = std::env::temp_dir()
                 .join(format!("noesis_qdb_{}_{seq}.{suffix}", std::process::id()));
-            let build_res = compile_nir_llvm(nir, &opts, &tmp_path).map_err(|e| {
+            let mut cache_key = artifact_key.cache_key_hex();
+            let build_res = if opts.crate_type == CrateType::Bin {
+                let recipe = crate::nir::llvm::executable::Executable::prepare(nir, &opts)
+                    .map_err(|e| QueryError::CompileFailed {
+                        module: module.to_owned(),
+                        message: e.to_string(),
+                    })?;
+                cache_key = recipe.cache_key(&cache_key);
+                if let Some(memo) = self.obj_memos.get_mut(module) {
+                    if memo.value.cache_key == cache_key
+                        && memo.value.semantic_hash == semantic_hash
+                    {
+                        memo.verified_at = current_rev;
+                        memo.dependencies = deps;
+                        self.stats.cache_misses -= 1;
+                        self.stats.cache_hits += 1;
+                        return Ok(memo.changed_at);
+                    }
+                }
+                recipe.build(&opts, &tmp_path)
+            } else {
+                compile_nir_llvm(nir, &opts, &tmp_path)
+            }
+            .map_err(|e| {
                 let _ = fs::remove_file(&tmp_path);
                 QueryError::CompileFailed {
                     module: module.to_string(),
@@ -1282,7 +1309,7 @@ impl QueryDb {
             CompiledModuleArtifact {
                 module: module.to_string(),
                 semantic_hash,
-                cache_key: artifact_key.cache_key_hex(),
+                cache_key,
                 crate_type: build_res.crate_type,
                 target: build_res.target.triple.triple_str().to_string(),
                 compiler: build_res.compiler,
@@ -1492,7 +1519,11 @@ fn llvm_build_options_eq(a: &LlvmBuildOptions, b: &LlvmBuildOptions) -> bool {
         && a.crate_type == b.crate_type
         && a.symbol_prefix == b.symbol_prefix
         && a.run_nir_opt == b.run_nir_opt
-        && a.opt_config.fast_math == b.opt_config.fast_math
+        && if a.crate_type == CrateType::Bin {
+            a.opt_config == b.opt_config
+        } else {
+            a.opt_config.fast_math == b.opt_config.fast_math
+        }
         && a.emit_main_entrypoint == b.emit_main_entrypoint
 }
 

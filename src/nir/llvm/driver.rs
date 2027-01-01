@@ -47,6 +47,8 @@ pub struct LlvmBuildOutput {
 pub fn detect_llvm_clang() -> Result<String, LlvmError> {
     for candidate in ["clang-18", "clang-19", "clang-17", "clang-16", "clang"] {
         if let Ok(out) = Command::new(candidate).arg("--version").output() {
+            #[cfg(test)]
+            super::provenance::instrumentation::version_probe();
             if out.status.success() {
                 return Ok(candidate.to_string());
             }
@@ -78,6 +80,9 @@ pub fn compile_nir_llvm(
     options: &LlvmBuildOptions,
     out_path: &Path,
 ) -> Result<LlvmBuildOutput, LlvmError> {
+    if options.crate_type == CrateType::Bin {
+        return super::executable::Executable::prepare(module, options)?.build(options, out_path);
+    }
     let emitted = emit_llvm_ir_detailed(module, options)?;
 
     if let Some(parent) = out_path.parent() {
@@ -149,22 +154,13 @@ pub fn compile_nir_llvm(
             });
         }
     } else {
-        let rt_obj = if options.crate_type == CrateType::Bin && !module.extern_fns.is_empty() {
-            Some(crate::rt_c::compile_cached_rt_object(
-                &compiler,
-                &options.target,
-            )?)
-        } else {
-            None
-        };
-        let extra_objects: Vec<&Path> = rt_obj.as_deref().into_iter().collect();
         invoke_clang_ir(
             &compiler,
             &emitted.llvm_ir,
             &options.target,
             options.crate_type,
             emitted.uses_libm,
-            &extra_objects,
+            &[],
             out_path,
         )?;
     }
