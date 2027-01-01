@@ -14,6 +14,9 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: '1.101.0'
       GUEST_GLIBC_VERSION: '2.39-0ubuntu8cross1'
+      GUEST_QEMU_VERSION: '1:8.2.2+ds-0ubuntu1.20'
+      GUEST_GCC_VERSION: '13.3.0-6ubuntu2~24.04.2cross1'
+      LEGACY_SHA: '931aa7d6d68a8d50908fd508e4d6d8265355787a'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -30,15 +33,17 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           rustc --version
           sudo apt-get update
-          qemu_version=$(apt-cache policy qemu-user | awk '/Candidate:/{print $2}')
-          test "$qemu_version" != '(none)'
           sudo apt-get install --no-install-recommends -y \
-            "qemu-user=$qemu_version" gcc-aarch64-linux-gnu \
+            "qemu-user=$GUEST_QEMU_VERSION" gcc-aarch64-linux-gnu=4:13.2.0-7ubuntu1 \
+            "gcc-13-aarch64-linux-gnu=$GUEST_GCC_VERSION" \
             "libc6-arm64-cross=$GUEST_GLIBC_VERSION" "libc6-dev-arm64-cross=$GUEST_GLIBC_VERSION"
           dpkg-query -W qemu-user gcc-aarch64-linux-gnu gcc-13-aarch64-linux-gnu libc6-arm64-cross libc6-dev-arm64-cross
           aarch64-linux-gnu-gcc --version
           qemu-aarch64 --version
-          sha256sum /usr/aarch64-linux-gnu/lib/{ld-linux-aarch64.so.1,libc.so.6}
+          # Pin the exact guest loader and libc from the authenticated RED receipt.
+          printf '%s\n' \
+            '142f02374792bf5f62293efc3500d472dbbe280dc658cc60480eff73ad46f33c  /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1' \
+            '101106b8ae66601234e0b61f6ba21bcf0fed952ed8ceaa22fb2ada993c25ec3c  /usr/aarch64-linux-gnu/lib/libc.so.6' | sha256sum -c -
           qemu-aarch64 -L /usr/aarch64-linux-gnu /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 --version
       - name: Build the exact CLI
         run: cargo build --locked --bin noesis
@@ -169,9 +174,55 @@ jobs:
           start, end = dynamic[3], dynamic[3] + dynamic[6]
           loads = [row for row in rows if row[0] == 1 and row[3] <= start and end <= row[3] + row[6]]
           assert loads, "PT_DYNAMIC isn't covered by a PT_LOAD"
+          assert all(row[1] & 3 != 3 for row in rows if row[0] == 1), "writable executable PT_LOAD"
           assert not dynamic[1] & 2 or any(load[1] & 2 for load in loads), "PT_DYNAMIC PF_W contradicts its loaded range"
-          print("PT_DYNAMIC mapped-permission invariant holds")
+          shoff = struct.unpack_from("<Q", b, 40)[0]
+          shentsize, shnum = struct.unpack_from("<HH", b, 58)
+          sections = [struct.unpack_from("<IIQQQQIIQQ", b, shoff + i * shentsize) for i in range(shnum)]
+          section, = [row for row in sections if row[1] == 6]  # SHT_DYNAMIC
+          assert section[3] == dynamic[3] and section[5] == dynamic[5], "section/segment dynamic table mismatch"
+          assert bool(section[2] & 1) == bool(dynamic[1] & 2), "SHF_WRITE contradicts PT_DYNAMIC PF_W"
+          print("PT_DYNAMIC and SHT_DYNAMIC mapped permissions agree; no writable executable PT_LOAD")
           PY
-          printf 'functional status=%s; layout status=%s\n' "$failed" "$layout_status"
+          # Replay a real previous-version artifact cache, not a synthetic corrupt
+          # entry: same source, host, target, kind and valid digest/metadata.
+          git -C "$GITHUB_WORKSPACE" fetch --depth=1 origin "$LEGACY_SHA"
+          git -C "$GITHUB_WORKSPACE" worktree add --detach "$dir/legacy-source" "$LEGACY_SHA"
+          test "$(git -C "$dir/legacy-source" rev-parse HEAD)" = "$LEGACY_SHA"
+          (cd "$dir/legacy-source" && cargo build --locked --bin noesis --target-dir "$dir/legacy-target")
+          legacy="$dir/legacy-target/debug/noesis"
+          upgrade_cache="$dir/upgrade-cache"
+          mkdir "$upgrade_cache"
+          env PATH='' "$legacy" build tiny.noe --backend native --target aarch64 --crate-type cdylib \
+            --cache-dir "$upgrade_cache" -o legacy-cold.so | tee legacy-cold.txt
+          grep -F 'cache=cold-populated' legacy-cold.txt
+          env PATH='' "$legacy" build tiny.noe --backend native --target aarch64 --crate-type cdylib \
+            --cache-dir "$upgrade_cache" -o legacy-warm.so | tee legacy-warm.txt
+          grep -F 'cache=artifact-hit' legacy-warm.txt
+          cmp legacy-cold.so legacy-warm.so
+          sha256sum legacy-cold.so legacy-warm.so
+          run_expect 139 legacy_cached_loader qemu-aarch64 -L "$guest" ./consumer-arm "$dir/legacy-warm.so" noesis_main
+          find "$upgrade_cache" -type f -print0 | sort -z | xargs -0 sha256sum > old-cache.txt
+          test -s old-cache.txt
+          cat old-cache.txt
+          upgrade_failed=0
+          env PATH='' "$cli" build tiny.noe --backend native --target aarch64 --crate-type cdylib \
+            --cache-dir "$upgrade_cache" -o upgraded.so | tee upgrade.txt
+          grep -F 'cache=cold-populated' upgrade.txt || upgrade_failed=1
+          sha256sum -c old-cache.txt
+          if cmp --silent legacy-warm.so upgraded.so; then
+            echo 'Upgrade returned the exact legacy artifact'
+            upgrade_failed=1
+          fi
+          run_expect 0 upgraded_loader qemu-aarch64 -L "$guest" ./consumer-arm "$dir/upgraded.so" noesis_main || upgrade_failed=1
+          env PATH='' "$cli" build tiny.noe --backend native --target aarch64 --crate-type cdylib \
+            --cache-dir "$upgrade_cache" -o upgraded-warm.so | tee upgrade-warm.txt
+          grep -F 'cache=artifact-hit' upgrade-warm.txt
+          cmp upgraded.so upgraded-warm.so
+          cmp cold-arm.so upgraded.so
+          sha256sum upgraded.so upgraded-warm.so
+          run_expect 0 upgraded_warm_loader qemu-aarch64 -L "$guest" ./consumer-arm "$dir/upgraded-warm.so" noesis_main || upgrade_failed=1
+          printf 'functional status=%s; layout status=%s; legacy upgrade status=%s\n' "$failed" "$layout_status" "$upgrade_failed"
           test "$failed" = 0
           test "$layout_status" = 0
+          test "$upgrade_failed" = 0
