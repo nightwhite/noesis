@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::nir::hash::{blake3_256, digest_to_hex};
 use crate::nir::llvm::emit::LlvmError;
-use crate::nir::llvm::provenance::{field, Tool};
+use crate::nir::llvm::provenance::{field, Tool, ToolDigests};
 use crate::nir::llvm::target::TargetSpec;
 use crate::nir::Blake3Hasher;
 
@@ -33,13 +33,16 @@ pub fn rt_object_cache_key(target: &TargetSpec) -> String {
 /// Returns the cached object path for `libnoesis_rt` targeting `target`, compiling it
 /// on demand via `compiler` (`clang-18`/`clang`) if not yet present in the cache.
 pub fn compile_cached_rt_object(compiler: &str, target: &TargetSpec) -> Result<PathBuf, LlvmError> {
-    let (path, _) = runtime_object(&Tool::resolve(compiler)?, target)?;
+    let mut digests = ToolDigests::default();
+    let tool = Tool::resolve(compiler, &mut digests)?;
+    let (path, _) = runtime_object(&tool, target, &mut digests)?;
     Ok(path)
 }
 
 pub(crate) fn runtime_object(
     tool: &Tool,
     target: &TargetSpec,
+    digests: &mut ToolDigests,
 ) -> Result<(PathBuf, String), LlvmError> {
     const OUTPUT: &str = "noesis-runtime-output.o";
     let mut args: Vec<_> = ["-x", "c", "-", "-std=c11", "-O2", "-Wall", "-Wextra", "-c"]
@@ -51,7 +54,7 @@ pub(crate) fn runtime_object(
         "-o".into(),
         OUTPUT.into(),
     ]);
-    let mut jobs = tool.jobs(&args)?;
+    let mut jobs = tool.jobs(&args, digests)?;
     if jobs.len() != 1
         || jobs[0].args.first().map(String::as_str) != Some("-cc1")
         || jobs[0].output_arg()? != OUTPUT

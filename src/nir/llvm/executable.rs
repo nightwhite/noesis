@@ -3,7 +3,7 @@
 use super::{
     driver::{detect_llvm_clang, LlvmBuildOutput},
     emit::{emit_llvm_ir_detailed, LlvmBuildOptions, LlvmEmitOutput, LlvmError},
-    provenance::{field, Job, Scratch, Tool},
+    provenance::{field, Job, Scratch, Tool, ToolDigests},
     target::CrateType,
 };
 use crate::nir::{blake3_256, digest_to_hex, Blake3Hasher, NirModule};
@@ -26,11 +26,12 @@ impl Executable {
         // The logical name comes only from detect_llvm_clang's fixed candidate list.
         // Do not expose driver installation paths (or newlines in them) to metadata/MCP.
         let compiler_name = detect_llvm_clang()?;
-        let driver = Tool::resolve(&compiler_name)?;
+        let mut digests = ToolDigests::default();
+        let driver = Tool::resolve(&compiler_name, &mut digests)?;
         let runtime = if module.extern_fns.is_empty() {
             None
         } else {
-            Some(crate::rt_c::runtime_object(&driver, &opts.target)?)
+            Some(crate::rt_c::runtime_object(&driver, &opts.target, &mut digests)?)
         };
         let mut args: Vec<String> = vec!["-x".into(), "ir".into(), "-".into()];
         let rt_path = runtime
@@ -46,7 +47,7 @@ impl Executable {
         }
         args.extend(opts.target.clang_args(CrateType::Bin, emitted.uses_libm));
         args.extend(["-o".into(), OUT.into()]);
-        let jobs = driver.jobs(&args)?;
+        let jobs = driver.jobs(&args, &mut digests)?;
         let [codegen, mut linker]: [Job; 2] = jobs.try_into().map_err(|_| {
             LlvmError::Unsupported(
                 "unrecognized executable driver recipe (expected codegen and linker)".into(),
@@ -73,6 +74,8 @@ impl Executable {
             field(&mut h, id.as_bytes());
             let bytes = fs::read(path)
                 .map_err(|e| LlvmError::Io(format!("read embedded runtime object: {e}")))?;
+            #[cfg(test)]
+            super::provenance::instrumentation::runtime_read(bytes.len() as u64);
             field(&mut h, &blake3_256(&bytes));
         } else {
             field(&mut h, b"no-runtime");
@@ -131,5 +134,51 @@ impl Executable {
             opt_report: self.emitted.opt_report,
             narrow_simd_loops_emitted: self.emitted.narrow_simd_loops_emitted,
         })
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod m13_digest_tests {
+    use super::*;
+    use crate::nir::llvm::{provenance::instrumentation, target::TargetTriple};
+    use crate::nir::lower_n2_module;
+    use crate::sys::{parse_sys_noe, verify_sys_module};
+
+    #[test]
+    fn m13_digest_actual_prepare_counts_tool_reads_without_removing_probes() {
+        let plain = "!N2\nfn main -> i64\n  %0:i64 = const 17\n  ret %0\nend\n";
+        let runtime = "!N2\nextern fn noesis_rt_live_allocs -> i64\nfn main -> i64\n  %0:i64 = call noesis_rt_live_allocs\n  %1:i64 = const 17\n  %2:i64 = add %0 %1\n  ret %2\nend\n";
+        let opts = LlvmBuildOptions::for_target(TargetTriple::X86_64Linux, CrateType::Bin);
+        let mut read_counts = Vec::new();
+        for (name, code, has_runtime) in [("plain", plain, false), ("runtime", runtime, true)] {
+            let ast = parse_sys_noe(code).unwrap();
+            verify_sys_module(&ast).unwrap();
+            let nir = lower_n2_module(&ast).unwrap();
+            // Prepare once to prime the runtime-object cache when relevant.
+            Executable::prepare(&nir, &opts).unwrap();
+            instrumentation::take();
+            let prepared = Executable::prepare(&nir, &opts).unwrap();
+            let counts = instrumentation::take();
+            eprintln!("m13 {name} prepare counts: {counts:?}");
+            assert!(counts.version_probes >= 1);
+            assert_eq!(counts.trace_probes, 1 + u64::from(has_runtime));
+            assert_eq!(counts.platform_probes, 1);
+            assert_eq!(counts.job_launches, u64::from(has_runtime));
+            assert_eq!(counts.tool_opens, 3 + u64::from(has_runtime));
+            assert_eq!(counts.preprocess_reads, u64::from(has_runtime));
+            assert_eq!(counts.runtime_reads, u64::from(has_runtime));
+            assert!(counts.link_reads > 0 && counts.link_bytes > 0);
+            read_counts.push((name, counts.tool_reads, counts.unique_tool_files as u64));
+            assert!(counts.tool_bytes > 0);
+            let scratch = Scratch::new().unwrap();
+            let output = scratch.0.join("out");
+            prepared.build(&opts, &output).unwrap();
+            assert_eq!(
+                std::process::Command::new(&output).status().unwrap().code(),
+                Some(17)
+            );
+        }
+        assert!(read_counts.iter().all(|(_, reads, unique)| reads == unique),
+                "every preparation must hash each distinct file once: {read_counts:?}");
     }
 }

@@ -23,13 +23,47 @@ fn unavailable(msg: impl Into<String>) -> LlvmError {
     LlvmError::ToolchainNotFound(format!("executable provenance: {}", msg.into()))
 }
 
+// One preparation's digest reader. Initially every open still gets a full
+// content read; the RED counters below distinguish the redundant work.
+#[derive(Default)]
+pub(crate) struct ToolDigests {}
+
+impl ToolDigests {
+    fn digest(&mut self, path: &Path) -> Result<[u8; 32], LlvmError> {
+        let mut file = fs::File::open(path)
+            .map_err(|e| unavailable(format!("read {}: {e}", path.display())))?;
+        #[cfg(test)]
+        instrumentation::tool_open(&file);
+        let mut h = Blake3Hasher::new();
+        let mut buf = [0; 65536];
+        #[cfg(test)]
+        let mut bytes = 0u64;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| unavailable(format!("hash {}: {e}", path.display())))?;
+            if n == 0 {
+                break;
+            }
+            #[cfg(test)]
+            {
+                bytes += n as u64;
+            }
+            h.update(&buf[..n]);
+        }
+        #[cfg(test)]
+        instrumentation::tool_read(bytes);
+        Ok(h.finalize())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Tool {
     pub path: PathBuf,
     pub digest: [u8; 32],
 }
 impl Tool {
-    pub fn resolve(name: &str) -> Result<Self, LlvmError> {
+    pub fn resolve(name: &str, digests: &mut ToolDigests) -> Result<Self, LlvmError> {
         let path = Path::new(name);
         let candidates: Vec<PathBuf> = if path.components().count() > 1 || path.is_absolute() {
             vec![path.to_owned()]
@@ -58,23 +92,8 @@ impl Tool {
         let path = env::current_dir()
             .map_err(|e| unavailable(e.to_string()))?
             .join(path);
-        let mut file = fs::File::open(&path)
-            .map_err(|e| unavailable(format!("read {}: {e}", path.display())))?;
-        let mut h = Blake3Hasher::new();
-        let mut buf = [0; 65536];
-        loop {
-            let n = file
-                .read(&mut buf)
-                .map_err(|e| unavailable(format!("hash {}: {e}", path.display())))?;
-            if n == 0 {
-                break;
-            }
-            h.update(&buf[..n]);
-        }
-        Ok(Self {
-            path,
-            digest: h.finalize(),
-        })
+        let digest = digests.digest(&path)?;
+        Ok(Self { path, digest })
     }
 
     pub fn identify(&self, h: &mut Blake3Hasher) {
@@ -90,6 +109,8 @@ impl Tool {
             .env_remove("LIBRARY_PATH")
             .output()
             .map_err(|e| unavailable(e.to_string()))?;
+        #[cfg(test)]
+        instrumentation::platform_probe();
         let report = std::str::from_utf8(&out.stdout)
             .map_err(|_| unavailable("non UTF-8 compiler library directories"))?;
         let dirs = report
@@ -100,12 +121,18 @@ impl Tool {
         Ok(env::split_paths(dirs).filter(|p| p.is_absolute()).collect())
     }
 
-    pub fn jobs(&self, args: &[String]) -> Result<Vec<Job>, LlvmError> {
+    pub fn jobs(
+        &self,
+        args: &[String],
+        digests: &mut ToolDigests,
+    ) -> Result<Vec<Job>, LlvmError> {
         let out = Command::new(&self.path)
             .arg("-###")
             .args(args)
             .output()
             .map_err(|e| unavailable(e.to_string()))?;
+        #[cfg(test)]
+        instrumentation::trace_probe();
         let trace =
             String::from_utf8(out.stderr).map_err(|_| unavailable("non UTF-8 driver trace"))?;
         if !out.status.success()
@@ -124,7 +151,7 @@ impl Tool {
                 .next()
                 .ok_or_else(|| unavailable("missing job tool"))?;
             jobs.push(Job {
-                tool: Tool::resolve(&program)?,
+                tool: Tool::resolve(&program, digests)?,
                 args: words.collect(),
                 env: Vec::new(),
             });
@@ -293,6 +320,8 @@ impl Job {
             // paths. Scripts and thin archives may reference other files.
             let b = fs::read(arg)
                 .map_err(|e| unavailable(format!("read linker input `{arg}`: {e}")))?;
+            #[cfg(test)]
+            instrumentation::link_read(b.len() as u64);
             if !(b.starts_with(b"\x7fELF")
                 || b.starts_with(b"!<arch>\n")
                 || b.starts_with(b"\0asm")
@@ -325,6 +354,8 @@ impl Job {
         preprocess.run(&[(output, path.as_path())], Some(source))?;
         let bytes = fs::read(path)
             .map_err(|e| LlvmError::Io(format!("read preprocessed embedded C: {e}")))?;
+        #[cfg(test)]
+        instrumentation::preprocess_read(bytes.len() as u64);
         Ok(crate::nir::blake3_256(&bytes))
     }
 
@@ -383,6 +414,8 @@ impl Job {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| unavailable(format!("invoke {}: {e}", self.tool.path.display())))?;
+        #[cfg(test)]
+        instrumentation::job_launch();
         // Drain diagnostics while feeding IR/C. A tool that emits a long diagnostic
         // before consuming all stdin must not deadlock the driver on a full pipe.
         let stdin = child.stdin.take();
@@ -435,5 +468,181 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+
+/// Only unit-test instrumentation. Counts successful process launches/outputs
+/// and completed full content reads, not wall time or sensitive paths.
+#[cfg(test)]
+pub(crate) mod instrumentation {
+    use std::{cell::RefCell, collections::HashSet, fs::File};
+
+    #[derive(Debug, Default)]
+    pub(crate) struct Counts {
+        pub version_probes: u64,
+        pub trace_probes: u64,
+        pub platform_probes: u64,
+        pub job_launches: u64,
+        pub tool_opens: u64,
+        pub unique_tool_files: usize,
+        pub tool_reads: u64,
+        pub tool_bytes: u64,
+        pub link_reads: u64,
+        pub link_bytes: u64,
+        pub preprocess_reads: u64,
+        pub preprocess_bytes: u64,
+        pub runtime_reads: u64,
+        pub runtime_bytes: u64,
+    }
+
+    thread_local! {
+        static STATE: RefCell<(Counts, HashSet<(u64, u64)>)> = RefCell::default();
+    }
+
+    pub(crate) fn take() -> Counts {
+        STATE.with(|state| std::mem::take(&mut *state.borrow_mut()).0)
+    }
+
+    pub(crate) fn tool_open(file: &File) {
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.0.tool_opens += 1;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if let Ok(m) = file.metadata() {
+                    if m.is_file() && m.ino() != 0 {
+                        if state.1.insert((m.dev(), m.ino())) {
+                            state.0.unique_tool_files += 1;
+                        }
+                        return;
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = file;
+            state.0.unique_tool_files += 1;
+        });
+    }
+
+    pub(crate) fn version_probe() {
+        STATE.with(|s| s.borrow_mut().0.version_probes += 1);
+    }
+    pub(crate) fn trace_probe() {
+        STATE.with(|s| s.borrow_mut().0.trace_probes += 1);
+    }
+    pub(crate) fn platform_probe() {
+        STATE.with(|s| s.borrow_mut().0.platform_probes += 1);
+    }
+    pub(crate) fn job_launch() {
+        STATE.with(|s| s.borrow_mut().0.job_launches += 1);
+    }
+    pub(crate) fn tool_read(bytes: u64) {
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.0.tool_reads += 1;
+            s.0.tool_bytes += bytes;
+        });
+    }
+    pub(crate) fn link_read(bytes: u64) {
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.0.link_reads += 1;
+            s.0.link_bytes += bytes;
+        });
+    }
+    pub(crate) fn preprocess_read(bytes: u64) {
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.0.preprocess_reads += 1;
+            s.0.preprocess_bytes += bytes;
+        });
+    }
+    pub(crate) fn runtime_read(bytes: u64) {
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.0.runtime_reads += 1;
+            s.0.runtime_bytes += bytes;
+        });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod m13_digest_tests {
+    use super::*;
+    use crate::nir::blake3_256;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn fixture(path: &Path, data: &[u8]) {
+        fs::write(path, data).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn m13_digest_same_file_aliases_preserve_argv0_and_read_once() {
+        let tmp = Scratch::new().unwrap();
+        let original = tmp.0.join("original");
+        let a = tmp.0.join("first");
+        let b = tmp.0.join("second");
+        let script = b"#!/bin/sh\ncase \"\x24{0##*/}\" in first) exit 17;; second) exit 29;; *) exit 1;; esac\n";
+        fixture(&original, script);
+        symlink(&original, &a).unwrap();
+        fs::hard_link(&original, &b).unwrap();
+        instrumentation::take();
+        let mut digests = ToolDigests::default();
+        let first = Tool::resolve(a.to_str().unwrap(), &mut digests).unwrap();
+        let second = Tool::resolve(b.to_str().unwrap(), &mut digests).unwrap();
+        let counts = instrumentation::take();
+        eprintln!("m13 alias counts: {counts:?}");
+        assert_eq!(first.path, a);
+        assert_eq!(second.path, b);
+        assert_eq!(first.digest, blake3_256(script));
+        assert_eq!(second.digest, first.digest);
+        let mut ah = Blake3Hasher::new();
+        let mut bh = Blake3Hasher::new();
+        first.identify(&mut ah);
+        second.identify(&mut bh);
+        assert_ne!(ah.finalize(), bh.finalize(), "invocation spelling is part of witness");
+        assert_eq!(Command::new(&first.path).status().unwrap().code(), Some(17));
+        assert_eq!(Command::new(&second.path).status().unwrap().code(), Some(29));
+        assert_eq!(counts.tool_opens, 2);
+        assert_eq!(counts.tool_reads, 1, "same-file aliases must share only content reads");
+        assert_eq!(counts.tool_bytes, script.len() as u64);
+    }
+
+    #[test]
+    fn m13_digest_retarget_reads_new_opened_identity_and_next_prepare_rereads() {
+        let tmp = Scratch::new().unwrap();
+        let old = tmp.0.join("old");
+        let new = tmp.0.join("new");
+        let link = tmp.0.join("tool");
+        fixture(&old, b"#!/bin/sh\nexit 17\n");
+        fixture(&new, b"#!/bin/sh\nexit 29\n");
+        symlink(&old, &link).unwrap();
+        instrumentation::take();
+        let mut digests = ToolDigests::default();
+        let first = Tool::resolve(link.to_str().unwrap(), &mut digests).unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(&new, &link).unwrap();
+        let second = Tool::resolve(link.to_str().unwrap(), &mut digests).unwrap();
+        assert_eq!(first.path, second.path);
+        assert_ne!(first.digest, second.digest, "retarget to different identity needs fresh digest");
+        assert_eq!(Command::new(&second.path).status().unwrap().code(), Some(29));
+        let counts = instrumentation::take();
+        assert_eq!(counts.tool_reads, 2);
+        drop(digests);
+
+        // Same path, same byte length, same mtime; an independent preparation
+        // after a rewrite must consume bytes instead of trusting old metadata.
+        let modified_time = fs::metadata(&new).unwrap().modified().unwrap();
+        fixture(&new, b"#!/bin/sh\nexit 41\n");
+        fs::File::open(&new).unwrap().set_modified(modified_time).unwrap();
+        assert_eq!(fs::metadata(&old).unwrap().len(), fs::metadata(&new).unwrap().len());
+        assert_eq!(fs::metadata(&new).unwrap().modified().unwrap(), modified_time);
+        let third = Tool::resolve(link.to_str().unwrap(), &mut ToolDigests::default()).unwrap();
+        assert_ne!(third.digest, second.digest);
+        assert_eq!(Command::new(&third.path).status().unwrap().code(), Some(41));
+        assert_eq!(instrumentation::take().tool_reads, 1);
     }
 }

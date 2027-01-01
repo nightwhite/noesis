@@ -47,6 +47,8 @@ pub struct LlvmBuildOutput {
 pub fn detect_llvm_clang() -> Result<String, LlvmError> {
     for candidate in ["clang-18", "clang-19", "clang-17", "clang-16", "clang"] {
         if let Ok(out) = Command::new(candidate).arg("--version").output() {
+            #[cfg(test)]
+            super::provenance::instrumentation::version_probe();
             if out.status.success() {
                 return Ok(candidate.to_string());
             }
