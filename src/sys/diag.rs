@@ -3167,31 +3167,12 @@ fn n3_frontend_error(path: String, error: crate::sys::frontend::FrontendError) -
     CheckReport::err("!N3", path, Diagnostic::from_sys_parse_error(&err))
 }
 
-fn check_n3_text(path: String, src: &str, entry: Option<&std::path::Path>) -> CheckReport {
-    use crate::sys::frontend::{
-        modules::{resolve_modules, FsModuleLoader},
-        n3,
-    };
+fn check_inline_n3(path: String, src: &str) -> CheckReport {
+    use crate::sys::frontend::n3;
     let lowered = match n3::lower_n3_to_n2_with_map(src) {
         Ok(out) => out,
         Err(err) => return n3_frontend_error(path, err),
     };
-    if let Some(entry) = entry.filter(|_| lowered.n2_source.lines().any(|l| l.starts_with("use ")))
-    {
-        let root = entry.parent().unwrap_or_else(|| std::path::Path::new("."));
-        let name = entry.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
-        let linked = match resolve_modules(name, &lowered.n2_source, &FsModuleLoader::new(root)) {
-            Ok(linked) => linked,
-            Err(err) => return n3_frontend_error(path, err),
-        };
-        let mut report = check_n2_text(path, &linked);
-        report.dialect = "!N3";
-        for d in &mut report.diagnostics {
-            // A patch in linked IR cannot be applied to the caller's entry source.
-            d.patch = None;
-        }
-        return report;
-    }
     let mut report = check_n2_text(path, &lowered.n2_source);
     report.dialect = "!N3";
     for d in &mut report.diagnostics {
@@ -3209,14 +3190,46 @@ fn check_n3_text(path: String, src: &str, entry: Option<&std::path::Path>) -> Ch
 
 /// Checks an already-read N3 entry file. Its imports resolve relative to the entry's parent.
 pub fn check_n3_file_report(entry: &std::path::Path, src: &str) -> CheckReport {
-    check_n3_text(entry.display().to_string(), src, Some(entry))
+    use crate::sys::frontend::{modules::resolve_n3_files_with_origins, n3};
+
+    let mapped = match resolve_n3_files_with_origins(entry, src) {
+        Ok(mapped) => mapped,
+        Err(e) => return n3_frontend_error(e.path.display().to_string(), e.error),
+    };
+    let mut report = check_n2_text(entry.display().to_string(), &mapped.text);
+    report.dialect = "!N3";
+    for diagnostic in &mut report.diagnostics {
+        let origin = diagnostic
+            .line
+            .and_then(|line| line.checked_sub(1))
+            .and_then(|index| mapped.origins.get(index))
+            .and_then(Option::as_ref);
+        diagnostic.line = origin.map(|(_, line)| *line);
+        if let Some((path, _)) = origin {
+            report.path = path.display().to_string();
+        }
+        if mapped.linked {
+            // Neither snippets nor offsets in flattened N2 can patch an N3 entry file.
+            diagnostic.patch = None;
+        } else if diagnostic.message.contains("line ") {
+            // Preserve the existing single-file diagnostic, including embedded line references.
+            let lines: Vec<_> = mapped
+                .origins
+                .iter()
+                .flatten()
+                .map(|(_, line)| *line)
+                .collect();
+            diagnostic.message = n3::remap_n2_error_line(&diagnostic.message, &lines);
+        }
+    }
+    report
 }
 
 /// Parses and verifies inline N3, N2 or N1. The display path does not authorize file reads.
 pub fn check_source_report(path: impl Into<String>, src: &str) -> CheckReport {
     let path = path.into();
     if crate::sys::frontend::n3::is_n3_source(src) {
-        check_n3_text(path, src, None)
+        check_inline_n3(path, src)
     } else if is_sys_dialect(src) {
         check_n2_text(path, src)
     } else {

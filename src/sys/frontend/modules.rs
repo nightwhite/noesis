@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::sys::ast::is_valid_ident;
 use crate::sys::frontend::cfg_const::{strip_cfg_blocks, CfgEnv};
@@ -45,45 +45,45 @@ impl FsModuleLoader {
     }
 }
 
+impl FsModuleLoader {
+    fn load_file(&self, mod_path: &str) -> Result<(PathBuf, String), FrontendError> {
+        let segments = parse_module_path(mod_path, None)?;
+        let mut candidate = self.root_dir.clone();
+        for seg in segments {
+            candidate.push(seg);
+        }
+        let direct = candidate.with_extension("noe");
+        let nested = candidate.join("mod.noe");
+        let path = if direct.is_file() {
+            direct
+        } else if nested.is_file() {
+            nested
+        } else {
+            return Err(FrontendError::new(
+                FrontendErrorKind::ModuleNotFound,
+                format!(
+                    "module `{mod_path}` not found (searched `{}` and `{}`)",
+                    direct.display(),
+                    nested.display()
+                ),
+            ));
+        };
+        let src = fs::read_to_string(&path).map_err(|e| {
+            FrontendError::new(
+                FrontendErrorKind::ModuleNotFound,
+                format!(
+                    "failed to read module `{mod_path}` from `{}`: {e}",
+                    path.display()
+                ),
+            )
+        })?;
+        Ok((path, src))
+    }
+}
+
 impl ModuleLoader for FsModuleLoader {
     fn load_module(&self, mod_path: &str) -> Result<String, FrontendError> {
-        let segments = parse_module_path(mod_path, None)?;
-        let mut file_candidate = self.root_dir.clone();
-        for seg in &segments {
-            file_candidate.push(seg);
-        }
-        let direct = file_candidate.with_extension("noe");
-        if direct.is_file() {
-            return fs::read_to_string(&direct).map_err(|e| {
-                FrontendError::new(
-                    FrontendErrorKind::ModuleNotFound,
-                    format!(
-                        "failed to read module `{mod_path}` from `{}`: {e}",
-                        direct.display()
-                    ),
-                )
-            });
-        }
-        let nested = file_candidate.join("mod.noe");
-        if nested.is_file() {
-            return fs::read_to_string(&nested).map_err(|e| {
-                FrontendError::new(
-                    FrontendErrorKind::ModuleNotFound,
-                    format!(
-                        "failed to read module `{mod_path}` from `{}`: {e}",
-                        nested.display()
-                    ),
-                )
-            });
-        }
-        Err(FrontendError::new(
-            FrontendErrorKind::ModuleNotFound,
-            format!(
-                "module `{mod_path}` not found (searched `{}` and `{}`)",
-                direct.display(),
-                nested.display()
-            ),
-        ))
+        self.load_file(mod_path).map(|(_, src)| src)
     }
 }
 
@@ -154,6 +154,8 @@ struct TopItem {
 
 #[derive(Debug, Clone)]
 struct ImplItem {
+    start_line: usize,
+    end_line: usize,
     interface_name: String,
     target_type: String,
     /// Each method is stored as its full `fn ... end` lines.
@@ -203,6 +205,142 @@ pub fn resolve_modules_with_cfg(
     loader: &dyn ModuleLoader,
     cfg: &CfgEnv,
 ) -> Result<String, FrontendError> {
+    let mut input = ResolverInput::Unmapped(loader);
+    resolve_project(entry_module, entry_src, &mut input, cfg).map(|m| m.text)
+}
+
+type Origin = Option<(PathBuf, usize)>;
+
+/// The canonical IR and the original source location of each emitted line. The
+/// synthetic header and separators of linked IR have no source location.
+#[derive(Default)]
+pub(in crate::sys) struct MappedModule {
+    pub(in crate::sys) text: String,
+    pub(in crate::sys) origins: Vec<Origin>,
+    pub(in crate::sys) linked: bool,
+}
+
+pub(in crate::sys) struct LocatedFrontendError {
+    pub(in crate::sys) path: PathBuf,
+    pub(in crate::sys) error: FrontendError,
+}
+
+struct FileOrigin {
+    path: PathBuf,
+    /// Identity for source already in N2; otherwise lowered N2 -> original N3.
+    lines: Option<Vec<usize>>,
+}
+
+impl FileOrigin {
+    fn source_line(&self, line: usize) -> Option<usize> {
+        match &self.lines {
+            Some(lines) => lines.get(line.checked_sub(1)?).copied(),
+            None => Some(line),
+        }
+    }
+}
+
+enum ResolverInput<'a> {
+    Unmapped(&'a dyn ModuleLoader),
+    Files {
+        loader: FsModuleLoader,
+        sources: BTreeMap<String, FileOrigin>,
+    },
+}
+
+impl ResolverInput<'_> {
+    fn load(&mut self, module: &str) -> Result<String, FrontendError> {
+        match self {
+            Self::Unmapped(loader) => loader.load_module(module),
+            Self::Files { loader, sources } => {
+                let (path, src) = loader.load_file(module)?;
+                // Record the actual path before lowering; a lowering error is already in original coordinates.
+                sources.insert(module.to_owned(), FileOrigin { path, lines: None });
+                Ok(src)
+            }
+        }
+    }
+
+    fn source(&self, module: &str) -> Option<&FileOrigin> {
+        match self {
+            Self::Files { sources, .. } => sources.get(module),
+            Self::Unmapped(_) => None,
+        }
+    }
+}
+
+impl MappedModule {
+    fn push(
+        &mut self,
+        text: &str,
+        source: Option<&FileOrigin>,
+        lines: impl Iterator<Item = usize>,
+    ) {
+        self.text.push_str(text);
+        self.text.push('\n');
+        if let Some(source) = source {
+            let before = self.origins.len();
+            self.origins
+                .extend(lines.map(|l| source.source_line(l).map(|l| (source.path.clone(), l))));
+            debug_assert_eq!(self.origins.len() - before, text.lines().count());
+            // Rewritten top-level items end in a newline; the extra newline separates them.
+            if text.ends_with('\n') {
+                self.origins.push(None);
+            }
+        }
+    }
+}
+
+pub(in crate::sys) fn resolve_n3_files_with_origins(
+    entry: &Path,
+    src: &str,
+) -> Result<MappedModule, LocatedFrontendError> {
+    let lowered =
+        super::n3::lower_n3_to_n2_with_map(src).map_err(|error| LocatedFrontendError {
+            path: entry.to_owned(),
+            error,
+        })?;
+    // Inspect canonical top-level imports, not raw comments or whitespace.
+    if !lowered.n2_source.lines().any(|l| l.starts_with("use ")) {
+        return Ok(MappedModule {
+            text: lowered.n2_source,
+            origins: lowered
+                .line_map
+                .into_iter()
+                .map(|l| Some((entry.to_owned(), l)))
+                .collect(),
+            linked: false,
+        });
+    }
+    let root_name = entry.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
+    let mut input = ResolverInput::Files {
+        loader: FsModuleLoader::new(entry.parent().unwrap_or_else(|| Path::new("."))),
+        sources: BTreeMap::from([(
+            root_name.to_owned(),
+            FileOrigin {
+                path: entry.to_owned(),
+                lines: Some(lowered.line_map),
+            },
+        )]),
+    };
+    resolve_project(root_name, &lowered.n2_source, &mut input, &CfgEnv::host()).map_err(
+        |mut error| {
+            let source = error.module.as_deref().and_then(|m| input.source(m));
+            let path = source.map_or_else(|| entry.to_owned(), |s| s.path.clone());
+            if let Some(source) = source {
+                error.line = error.line.and_then(|l| source.source_line(l));
+            }
+            LocatedFrontendError { path, error }
+        },
+    )
+}
+
+fn resolve_project(
+    entry_module: &str,
+    entry_src: &str,
+    input: &mut ResolverInput<'_>,
+    cfg: &CfgEnv,
+) -> Result<MappedModule, FrontendError> {
     let mut visiting: Vec<String> = Vec::new();
     let mut resolved: BTreeMap<String, ResolvedModule> = BTreeMap::new();
     let mut topo_order: Vec<String> = Vec::new();
@@ -211,7 +349,7 @@ pub fn resolve_modules_with_cfg(
         entry_module,
         Some(entry_src),
         true,
-        loader,
+        input,
         cfg,
         &mut visiting,
         &mut resolved,
@@ -220,18 +358,19 @@ pub fn resolve_modules_with_cfg(
 
     // Global canonical collision check & cell deduplication check.
     let mut global_cells: HashSet<String> = HashSet::new();
-    let mut emitted_cells: Vec<String> = Vec::new();
+    let mut emitted_cells = MappedModule::default();
     let mut global_names: HashSet<String> = HashSet::new();
-    let mut emitted_consts: Vec<String> = Vec::new();
-    let mut emitted_schemas: Vec<String> = Vec::new();
-    let mut emitted_enums: Vec<String> = Vec::new();
-    let mut emitted_structs: Vec<String> = Vec::new();
-    let mut emitted_interfaces: Vec<String> = Vec::new();
-    let mut emitted_impls: Vec<String> = Vec::new();
-    let mut emitted_fns: Vec<String> = Vec::new();
+    let mut emitted_consts = MappedModule::default();
+    let mut emitted_schemas = MappedModule::default();
+    let mut emitted_enums = MappedModule::default();
+    let mut emitted_structs = MappedModule::default();
+    let mut emitted_interfaces = MappedModule::default();
+    let mut emitted_impls = MappedModule::default();
+    let mut emitted_fns = MappedModule::default();
 
     for mod_name in &topo_order {
         let rmod = &resolved[mod_name];
+        let source = input.source(mod_name);
         for (line_no, cell) in &rmod.parsed.cells {
             let cell_id = cell
                 .strip_prefix('~')
@@ -246,7 +385,7 @@ pub fn resolve_modules_with_cfg(
                     format!("duplicate reflex cell `~{cell_id}` across linked modules"),
                 ));
             }
-            emitted_cells.push(cell.clone());
+            emitted_cells.push(cell, source, std::iter::once(*line_no));
         }
 
         for item in &rmod.parsed.items {
@@ -259,58 +398,53 @@ pub fn resolve_modules_with_cfg(
                     format!("canonical symbol collision on `{canonical}`"),
                 ));
             }
-            let rewritten = rewrite_item(mod_name, item, canonical, &rmod.local_scope)?;
-            match item.kind {
-                SymbolKind::Const | SymbolKind::ConstTable => emitted_consts.push(rewritten),
-                SymbolKind::Schema => emitted_schemas.push(rewritten),
-                SymbolKind::Enum => emitted_enums.push(rewritten),
-                SymbolKind::Struct => emitted_structs.push(rewritten),
-                SymbolKind::Interface => emitted_interfaces.push(rewritten),
-                SymbolKind::Fn => emitted_fns.push(rewritten),
-            }
+            let rewritten = rewrite_item(mod_name, item, canonical, &rmod.local_scope)
+                .map_err(|e| with_module(e, mod_name))?;
+            let group = match item.kind {
+                SymbolKind::Const | SymbolKind::ConstTable => &mut emitted_consts,
+                SymbolKind::Schema => &mut emitted_schemas,
+                SymbolKind::Enum => &mut emitted_enums,
+                SymbolKind::Struct => &mut emitted_structs,
+                SymbolKind::Interface => &mut emitted_interfaces,
+                SymbolKind::Fn => &mut emitted_fns,
+            };
+            group.push(&rewritten, source, item.lines.iter().map(|(l, _)| *l));
         }
 
-        for impl_item in &rmod.parsed.impls {
-            let rewritten = rewrite_impl_item(mod_name, impl_item, &rmod.local_scope)?;
-            emitted_impls.push(rewritten);
+        for imp in &rmod.parsed.impls {
+            let rewritten = rewrite_impl_item(mod_name, imp, &rmod.local_scope)
+                .map_err(|e| with_module(e, mod_name))?;
+            let lines = std::iter::once(imp.start_line)
+                .chain(imp.methods.iter().flatten().map(|(l, _)| *l))
+                .chain(std::iter::once(imp.end_line));
+            emitted_impls.push(&rewritten, source, lines);
         }
     }
 
-    let mut out = String::new();
-    out.push_str("!N2\n");
-    for c in emitted_cells {
-        out.push_str(&c);
-        out.push('\n');
-    }
-    for k in emitted_consts {
-        out.push_str(&k);
-        out.push('\n');
-    }
-    for s in emitted_schemas {
-        out.push_str(&s);
-        out.push('\n');
-    }
-    for e in emitted_enums {
-        out.push_str(&e);
-        out.push('\n');
-    }
-    for st in emitted_structs {
-        out.push_str(&st);
-        out.push('\n');
-    }
-    for iface in emitted_interfaces {
-        out.push_str(&iface);
-        out.push('\n');
-    }
-    for imp in emitted_impls {
-        out.push_str(&imp);
-        out.push('\n');
-    }
-    for f in emitted_fns {
-        out.push_str(&f);
-        out.push('\n');
+    let mut out = MappedModule {
+        text: String::from("!N2\n"),
+        origins: vec![None],
+        linked: true,
+    };
+    for group in [
+        emitted_cells,
+        emitted_consts,
+        emitted_schemas,
+        emitted_enums,
+        emitted_structs,
+        emitted_interfaces,
+        emitted_impls,
+        emitted_fns,
+    ] {
+        out.text.push_str(&group.text);
+        out.origins.extend(group.origins);
     }
     Ok(out)
+}
+
+fn with_module(mut error: FrontendError, module: &str) -> FrontendError {
+    error.module.get_or_insert_with(|| module.to_owned());
+    error
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -318,7 +452,7 @@ fn resolve_dfs(
     mod_path: &str,
     inline_src: Option<&str>,
     is_root: bool,
-    loader: &dyn ModuleLoader,
+    input: &mut ResolverInput<'_>,
     cfg: &CfgEnv,
     visiting: &mut Vec<String>,
     resolved: &mut BTreeMap<String, ResolvedModule>,
@@ -340,15 +474,17 @@ fn resolve_dfs(
 
     let loaded_src = match inline_src {
         Some(s) => s.to_string(),
-        None => loader.load_module(mod_path)?,
+        None => input.load(mod_path)?,
     };
     let raw_src = if super::n3::is_n3_source(&loaded_src) {
-        super::n3::lower_n3_to_n2(&loaded_src).map_err(|mut e| {
-            if e.module.is_none() {
-                e.module = Some(mod_path.to_string());
+        let out = super::n3::lower_n3_to_n2_with_map(&loaded_src)
+            .map_err(|e| with_module(e, mod_path))?;
+        if let ResolverInput::Files { sources, .. } = input {
+            if let Some(source) = sources.get_mut(mod_path) {
+                source.lines = Some(out.line_map);
             }
-            e
-        })?
+        }
+        out.n2_source
     } else {
         loaded_src
     };
@@ -358,7 +494,7 @@ fn resolve_dfs(
         }
         e
     })?;
-    let parsed = parse_module(mod_path, &src)?;
+    let parsed = parse_module(mod_path, &src).map_err(|e| with_module(e, mod_path))?;
 
     visiting.push(mod_path.to_string());
 
@@ -395,12 +531,25 @@ fn resolve_dfs(
             &u.mod_path,
             None,
             false,
-            loader,
+            input,
             cfg,
             visiting,
             resolved,
             topo_order,
-        )?;
+        )
+        .map_err(|mut e| {
+            if matches!(input, ResolverInput::Files { .. })
+                && e.line.is_none()
+                && matches!(
+                    e.kind,
+                    FrontendErrorKind::ModuleNotFound | FrontendErrorKind::ImportCycle
+                )
+            {
+                e.module = Some(mod_path.to_owned());
+                e.line = Some(u.line);
+            }
+            e
+        })?;
         let dep = &resolved[&u.mod_path];
         let Some(entry) = dep.exports.get(&u.symbol) else {
             return Err(FrontendError::in_module(
@@ -1061,6 +1210,8 @@ fn parse_impl_item(
         if mt[0] == "end" {
             *pos += 1;
             return Ok(ImplItem {
+                start_line: line_no,
+                end_line: ml,
                 interface_name,
                 target_type,
                 methods,
