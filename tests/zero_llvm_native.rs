@@ -179,6 +179,15 @@ fn stage2_zero_llvm_compiles_and_matches_systems_kernels_parity() {
         .compile_and_load(&src)
         .expect("Stage-2 zero-LLVM failed to compile examples/sys/systems_kernels.noe");
     assert_eq!(&lib.elf_so_bytes()[..4], b"\x7fELF");
+    let probe = Command::new("/usr/bin/python3")
+        .arg("tests/fixtures/native_cpu/trace_rows.py")
+        .arg(lib.so_path())
+        .status()
+        .expect("run Q8 CPU probe-count regression");
+    assert!(
+        probe.success(),
+        "Q8 CPU probe-count regression failed: {probe}"
+    );
 
     unsafe {
         // 3a. `q8_batch_rerank`
