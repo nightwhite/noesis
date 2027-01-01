@@ -2641,7 +2641,10 @@ fn resolve_error_line_and_patch(
 impl Diagnostic {
     /// Converts a `!N2` [`SysParseError`] into a structured `E1001` parse diagnostic.
     pub fn from_sys_parse_error(err: &SysParseError) -> Self {
-        let msg = err.message.as_str();
+        Self::from_parse_message(&err.message, Some(err.line))
+    }
+
+    fn from_parse_message(msg: &str, line: Option<usize>) -> Self {
         let (hint, fix_template) = if msg.contains("!N2") && msg.contains("header") {
             (
                 "Place `!N2` on the first active line of a Noesis systems module.".to_string(),
@@ -2714,8 +2717,8 @@ impl Diagnostic {
             severity: "error",
             phase: "parse",
             func: None,
-            line: Some(err.line),
-            message: err.message.clone(),
+            line,
+            message: msg.to_string(),
             hint,
             fix_template,
             witness: None,
@@ -3160,11 +3163,11 @@ fn check_n2_text(path: String, src: &str) -> CheckReport {
 }
 
 fn n3_frontend_error(path: String, error: crate::sys::frontend::FrontendError) -> CheckReport {
-    let err = SysParseError {
-        line: error.line.unwrap_or(1),
-        message: error.message,
-    };
-    CheckReport::err("!N3", path, Diagnostic::from_sys_parse_error(&err))
+    CheckReport::err(
+        "!N3",
+        path,
+        Diagnostic::from_parse_message(&error.message, error.line),
+    )
 }
 
 fn check_inline_n3(path: String, src: &str) -> CheckReport {

@@ -14,9 +14,12 @@
 //! - **Zero-cost compile-time byte/slice intrinsics:** `buf.at(pos, "lit")`, `buf.at_ci(pos, "lit")`,
 //!   `out.put(pos, "lit")`, and `arr.swap(i, j)` expand directly into statically bounds-proven `!N2`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use super::n3_types::{desugar_n3_composite_types_with_map, CompositeRewrite};
+use super::n3_types::{
+    desugar_n3_composite_types_with_map, desugar_n3_composite_types_without_stub_bodies,
+    CompositeRewrite,
+};
 use super::{FrontendError, FrontendErrorKind};
 
 /// Output of lowering a `!N3` source module into canonical `!N2` IR.
@@ -162,6 +165,7 @@ fn lower_plain_n3(src: &str) -> Result<N3LowerOutput, FrontendError> {
 /// declarations and providing exact stub signatures so `n3_types` infers exact return types.
 fn desugar_composite_preserving_externs(src: &str) -> Result<CompositeRewrite, FrontendError> {
     let mut extern_lines = Vec::new();
+    let mut stub_names = HashSet::new();
     let mut rewritten_lines: Vec<String> = Vec::new();
 
     for (i, raw_line) in src.lines().enumerate() {
@@ -171,6 +175,7 @@ fn desugar_composite_preserving_externs(src: &str) -> Result<CompositeRewrite, F
                 let mut p = Parser::new(toks);
                 if let Ok(ef) = p.parse_extern_fn() {
                     extern_lines.push((i + 1, trimmed));
+                    stub_names.insert(ef.name.clone());
                     let params_str = ef
                         .params
                         .iter()
@@ -204,26 +209,20 @@ fn desugar_composite_preserving_externs(src: &str) -> Result<CompositeRewrite, F
 
     let mut stubbed = rewritten_lines.join("\n");
     stubbed.push('\n');
-    let lowered = desugar_n3_composite_types_with_map(&stubbed)?;
+    let lowered = desugar_n3_composite_types_without_stub_bodies(&stubbed, &stub_names)?;
     if lowered.input_lines.len() != lowered.text.lines().count() {
         return Err(inconsistent_composite_map());
     }
 
-    // Each temporary stub occupied precisely its original extern's input line.
-    // Drop its emitted lines using that identity (including the body), not a
-    // reparse of generated function names or balanced braces.
+    // The composite lowerer has already omitted the synthetic callable bodies.
+    // Reinsert the extern declarations and their original lines after the header.
     let mut out = CompositeRewrite::default();
     for (i, (text, line)) in lowered.text.lines().zip(lowered.input_lines).enumerate() {
+        out.push(text, line);
         if i == 0 {
-            out.push(text, line); // the module header
             for &(origin, declaration) in &extern_lines {
                 out.push(declaration, origin);
             }
-        } else if extern_lines
-            .binary_search_by_key(&line, |&(n, _)| n)
-            .is_err()
-        {
-            out.push(text, line);
         }
     }
     Ok(out)

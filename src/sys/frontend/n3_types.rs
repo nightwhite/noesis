@@ -104,12 +104,22 @@ impl CompositeRewrite {
 pub(super) fn desugar_n3_composite_types_with_map(
     src: &str,
 ) -> Result<CompositeRewrite, FrontendError> {
+    desugar_n3_composite_types_without_stub_bodies(src, &HashSet::new())
+}
+
+/// Lower with temporary extern signatures present for inference and validation,
+/// but omit their synthetic bodies from the result. Names are supplied by the
+/// parsed extern declarations, not extracted from rewritten text or line numbers.
+pub(super) fn desugar_n3_composite_types_without_stub_bodies(
+    src: &str,
+    stub_names: &HashSet<String>,
+) -> Result<CompositeRewrite, FrontendError> {
     let toks = tokenize(src)?;
     let module = Parser::new(toks).parse_module()?;
     let types = TypeRegistry::build(&module)?;
     let fns = FnRegistry::build(&module, &types)?;
     let mut lowerer = ModuleLowerer::new(&types, &fns);
-    lowerer.lower_module(&module)
+    lowerer.lower_module(&module, stub_names)
 }
 
 // ============================================================================
@@ -272,6 +282,9 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, FrontendError> {
                 let raw = &src[start..i];
                 i += 1;
                 let decoded = decode_escapes(raw, start_line)?;
+                // An escaped physical newline is legal inside a string. It
+                // belongs to the literal, not a statement separator.
+                line += raw.bytes().filter(|&b| b == b'\n').count();
                 toks.push(Tok {
                     kind: TokKind::Str(decoded),
                     line: start_line,
@@ -301,6 +314,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, FrontendError> {
                         "char literal must decode to exactly 1 byte",
                     ));
                 }
+                line += bytes[start..i].iter().filter(|&&b| b == b'\n').count();
                 i += 1;
                 toks.push(Tok {
                     kind: TokKind::Char(decoded[0]),
@@ -2451,7 +2465,11 @@ impl<'a> ModuleLowerer<'a> {
         Self { types, fns }
     }
 
-    fn lower_module(&mut self, module: &Module) -> Result<CompositeRewrite, FrontendError> {
+    fn lower_module(
+        &mut self,
+        module: &Module,
+        stub_names: &HashSet<String>,
+    ) -> Result<CompositeRewrite, FrontendError> {
         let mut out = CompositeRewrite::default();
         out.push("!N3", module.header_line);
         for (use_line, origin) in &module.uses {
@@ -2468,8 +2486,12 @@ impl<'a> ModuleLowerer<'a> {
             }
             let mut fn_lower = FnDesugarer::new(self.types, self.fns, &def.ret_ty);
             fn_lower.lower_top_fn(def)?;
-            out.text.push_str(&fn_lower.output.text);
-            out.input_lines.extend(fn_lower.output.input_lines);
+            // The registry has already rejected duplicate callable names.
+            // Preserve validation of the stub; only its output is discarded.
+            if !stub_names.contains(name) {
+                out.text.push_str(&fn_lower.output.text);
+                out.input_lines.extend(fn_lower.output.input_lines);
+            }
         }
 
         Ok(out)
