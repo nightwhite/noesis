@@ -10,9 +10,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::sys::ast::is_valid_ident;
+use super::n3::GeneratedExterns;
+use crate::sys::ast::{is_valid_ident, ExternFnDecl};
 use crate::sys::frontend::cfg_const::{strip_cfg_blocks, CfgEnv};
 use crate::sys::frontend::{
     is_closure_opener, lex_frontend_lines, parse_fn_header, parse_fn_ptr_type, split_array_type,
@@ -45,45 +46,45 @@ impl FsModuleLoader {
     }
 }
 
+impl FsModuleLoader {
+    fn load_file(&self, mod_path: &str) -> Result<(PathBuf, String), FrontendError> {
+        let segments = parse_module_path(mod_path, None)?;
+        let mut candidate = self.root_dir.clone();
+        for seg in segments {
+            candidate.push(seg);
+        }
+        let direct = candidate.with_extension("noe");
+        let nested = candidate.join("mod.noe");
+        let path = if direct.is_file() {
+            direct
+        } else if nested.is_file() {
+            nested
+        } else {
+            return Err(FrontendError::new(
+                FrontendErrorKind::ModuleNotFound,
+                format!(
+                    "module `{mod_path}` not found (searched `{}` and `{}`)",
+                    direct.display(),
+                    nested.display()
+                ),
+            ));
+        };
+        let src = fs::read_to_string(&path).map_err(|e| {
+            FrontendError::new(
+                FrontendErrorKind::ModuleNotFound,
+                format!(
+                    "failed to read module `{mod_path}` from `{}`: {e}",
+                    path.display()
+                ),
+            )
+        })?;
+        Ok((path, src))
+    }
+}
+
 impl ModuleLoader for FsModuleLoader {
     fn load_module(&self, mod_path: &str) -> Result<String, FrontendError> {
-        let segments = parse_module_path(mod_path, None)?;
-        let mut file_candidate = self.root_dir.clone();
-        for seg in &segments {
-            file_candidate.push(seg);
-        }
-        let direct = file_candidate.with_extension("noe");
-        if direct.is_file() {
-            return fs::read_to_string(&direct).map_err(|e| {
-                FrontendError::new(
-                    FrontendErrorKind::ModuleNotFound,
-                    format!(
-                        "failed to read module `{mod_path}` from `{}`: {e}",
-                        direct.display()
-                    ),
-                )
-            });
-        }
-        let nested = file_candidate.join("mod.noe");
-        if nested.is_file() {
-            return fs::read_to_string(&nested).map_err(|e| {
-                FrontendError::new(
-                    FrontendErrorKind::ModuleNotFound,
-                    format!(
-                        "failed to read module `{mod_path}` from `{}`: {e}",
-                        nested.display()
-                    ),
-                )
-            });
-        }
-        Err(FrontendError::new(
-            FrontendErrorKind::ModuleNotFound,
-            format!(
-                "module `{mod_path}` not found (searched `{}` and `{}`)",
-                direct.display(),
-                nested.display()
-            ),
-        ))
+        self.load_file(mod_path).map(|(_, src)| src)
     }
 }
 
@@ -152,8 +153,16 @@ struct TopItem {
     lines: Vec<(usize, Vec<String>)>,
 }
 
+impl TopItem {
+    fn is_extern(&self) -> bool {
+        self.lines[0].1[0] == "extern"
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ImplItem {
+    start_line: usize,
+    end_line: usize,
     interface_name: String,
     target_type: String,
     /// Each method is stored as its full `fn ... end` lines.
@@ -161,7 +170,15 @@ struct ImplItem {
 }
 
 #[derive(Debug, Clone)]
+struct LinkedExtern {
+    line: usize,
+    abi: ExternFnDecl,
+    text: String,
+}
+
+#[derive(Debug, Clone)]
 struct ParsedModule {
+    externs: Vec<LinkedExtern>,
     uses: Vec<UseDecl>,
     cells: Vec<(usize, String)>,
     items: Vec<TopItem>,
@@ -203,6 +220,151 @@ pub fn resolve_modules_with_cfg(
     loader: &dyn ModuleLoader,
     cfg: &CfgEnv,
 ) -> Result<String, FrontendError> {
+    let mut input = ResolverInput::Unmapped(loader);
+    resolve_project(entry_module, entry_src, &mut input, cfg).map(|m| m.text)
+}
+
+type Origin = Option<(PathBuf, usize)>;
+
+/// The canonical IR and the original source location of each emitted line. The
+/// synthetic header and separators of linked IR have no source location.
+#[derive(Default)]
+pub(in crate::sys) struct MappedModule {
+    pub(in crate::sys) text: String,
+    pub(in crate::sys) origins: Vec<Origin>,
+    pub(in crate::sys) linked: bool,
+}
+
+pub(in crate::sys) struct LocatedFrontendError {
+    pub(in crate::sys) path: PathBuf,
+    pub(in crate::sys) error: FrontendError,
+}
+
+struct FileOrigin {
+    path: PathBuf,
+    /// Identity for source already in N2; otherwise lowered N2 -> original N3.
+    lines: Option<Vec<usize>>,
+    generated: GeneratedExterns,
+}
+
+impl FileOrigin {
+    fn source_line(&self, line: usize) -> Option<usize> {
+        match &self.lines {
+            Some(lines) => lines.get(line.checked_sub(1)?).copied(),
+            None => Some(line),
+        }
+    }
+}
+
+enum ResolverInput<'a> {
+    Unmapped(&'a dyn ModuleLoader),
+    Files {
+        loader: FsModuleLoader,
+        sources: BTreeMap<String, FileOrigin>,
+    },
+}
+
+impl ResolverInput<'_> {
+    fn load(&mut self, module: &str) -> Result<String, FrontendError> {
+        match self {
+            Self::Unmapped(loader) => loader.load_module(module),
+            Self::Files { loader, sources } => {
+                let (path, src) = loader.load_file(module)?;
+                // Record the actual path before lowering; a lowering error is already in original coordinates.
+                sources.insert(
+                    module.to_owned(),
+                    FileOrigin {
+                        path,
+                        lines: None,
+                        generated: GeneratedExterns::new(),
+                    },
+                );
+                Ok(src)
+            }
+        }
+    }
+
+    fn source(&self, module: &str) -> Option<&FileOrigin> {
+        match self {
+            Self::Files { sources, .. } => sources.get(module),
+            Self::Unmapped(_) => None,
+        }
+    }
+}
+
+impl MappedModule {
+    fn push(
+        &mut self,
+        text: &str,
+        source: Option<&FileOrigin>,
+        lines: impl Iterator<Item = usize>,
+    ) {
+        self.text.push_str(text);
+        self.text.push('\n');
+        if let Some(source) = source {
+            let before = self.origins.len();
+            self.origins
+                .extend(lines.map(|l| source.source_line(l).map(|l| (source.path.clone(), l))));
+            debug_assert_eq!(self.origins.len() - before, text.lines().count());
+            // Rewritten top-level items end in a newline; the extra newline separates them.
+            if text.ends_with('\n') {
+                self.origins.push(None);
+            }
+        }
+    }
+}
+
+pub(in crate::sys) fn resolve_n3_files_with_origins(
+    entry: &Path,
+    src: &str,
+) -> Result<MappedModule, LocatedFrontendError> {
+    let (lowered, generated) =
+        super::n3::lower_n3_for_resolver(src).map_err(|error| LocatedFrontendError {
+            path: entry.to_owned(),
+            error,
+        })?;
+    // Inspect canonical top-level imports, not raw comments or whitespace.
+    if !lowered.n2_source.lines().any(|l| l.starts_with("use ")) {
+        return Ok(MappedModule {
+            text: lowered.n2_source,
+            origins: lowered
+                .line_map
+                .into_iter()
+                .map(|l| Some((entry.to_owned(), l)))
+                .collect(),
+            linked: false,
+        });
+    }
+    let root_name = entry.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
+    let mut input = ResolverInput::Files {
+        loader: FsModuleLoader::new(entry.parent().unwrap_or_else(|| Path::new("."))),
+        sources: BTreeMap::from([(
+            root_name.to_owned(),
+            FileOrigin {
+                path: entry.to_owned(),
+                lines: Some(lowered.line_map),
+                generated,
+            },
+        )]),
+    };
+    resolve_project(root_name, &lowered.n2_source, &mut input, &CfgEnv::host()).map_err(
+        |mut error| {
+            let source = error.module.as_deref().and_then(|m| input.source(m));
+            let path = source.map_or_else(|| entry.to_owned(), |s| s.path.clone());
+            if let Some(source) = source {
+                error.line = error.line.and_then(|l| source.source_line(l));
+            }
+            LocatedFrontendError { path, error }
+        },
+    )
+}
+
+fn resolve_project(
+    entry_module: &str,
+    entry_src: &str,
+    input: &mut ResolverInput<'_>,
+    cfg: &CfgEnv,
+) -> Result<MappedModule, FrontendError> {
     let mut visiting: Vec<String> = Vec::new();
     let mut resolved: BTreeMap<String, ResolvedModule> = BTreeMap::new();
     let mut topo_order: Vec<String> = Vec::new();
@@ -211,7 +373,7 @@ pub fn resolve_modules_with_cfg(
         entry_module,
         Some(entry_src),
         true,
-        loader,
+        input,
         cfg,
         &mut visiting,
         &mut resolved,
@@ -220,18 +382,31 @@ pub fn resolve_modules_with_cfg(
 
     // Global canonical collision check & cell deduplication check.
     let mut global_cells: HashSet<String> = HashSet::new();
-    let mut emitted_cells: Vec<String> = Vec::new();
-    let mut global_names: HashSet<String> = HashSet::new();
-    let mut emitted_consts: Vec<String> = Vec::new();
-    let mut emitted_schemas: Vec<String> = Vec::new();
-    let mut emitted_enums: Vec<String> = Vec::new();
-    let mut emitted_structs: Vec<String> = Vec::new();
-    let mut emitted_interfaces: Vec<String> = Vec::new();
-    let mut emitted_impls: Vec<String> = Vec::new();
-    let mut emitted_fns: Vec<String> = Vec::new();
+    let mut emitted_cells = MappedModule::default();
+    // A runtime ABI name is global only in the *output*, never in module lookup.
+    // Topological order chooses a reproducible first real origin for shared declarations.
+    let mut abi = BTreeMap::new();
+    for module in &topo_order {
+        for decl in &resolved[module].parsed.externs {
+            intern_generated_extern(&mut abi, module, decl)?;
+        }
+    }
+    let mut global_names: HashSet<String> = abi.keys().map(|s| (*s).to_owned()).collect();
+    let mut emitted_externs = MappedModule::default();
+    for (module, decl) in abi.into_values() {
+        emitted_externs.push(&decl.text, input.source(module), std::iter::once(decl.line));
+    }
+    let mut emitted_consts = MappedModule::default();
+    let mut emitted_schemas = MappedModule::default();
+    let mut emitted_enums = MappedModule::default();
+    let mut emitted_structs = MappedModule::default();
+    let mut emitted_interfaces = MappedModule::default();
+    let mut emitted_impls = MappedModule::default();
+    let mut emitted_fns = MappedModule::default();
 
     for mod_name in &topo_order {
         let rmod = &resolved[mod_name];
+        let source = input.source(mod_name);
         for (line_no, cell) in &rmod.parsed.cells {
             let cell_id = cell
                 .strip_prefix('~')
@@ -246,7 +421,7 @@ pub fn resolve_modules_with_cfg(
                     format!("duplicate reflex cell `~{cell_id}` across linked modules"),
                 ));
             }
-            emitted_cells.push(cell.clone());
+            emitted_cells.push(cell, source, std::iter::once(*line_no));
         }
 
         for item in &rmod.parsed.items {
@@ -259,58 +434,75 @@ pub fn resolve_modules_with_cfg(
                     format!("canonical symbol collision on `{canonical}`"),
                 ));
             }
-            let rewritten = rewrite_item(mod_name, item, canonical, &rmod.local_scope)?;
-            match item.kind {
-                SymbolKind::Const | SymbolKind::ConstTable => emitted_consts.push(rewritten),
-                SymbolKind::Schema => emitted_schemas.push(rewritten),
-                SymbolKind::Enum => emitted_enums.push(rewritten),
-                SymbolKind::Struct => emitted_structs.push(rewritten),
-                SymbolKind::Interface => emitted_interfaces.push(rewritten),
-                SymbolKind::Fn => emitted_fns.push(rewritten),
-            }
+            let rewritten = rewrite_item(mod_name, item, canonical, &rmod.local_scope)
+                .map_err(|e| with_module(e, mod_name))?;
+            let group = match item.kind {
+                SymbolKind::Const | SymbolKind::ConstTable => &mut emitted_consts,
+                SymbolKind::Schema => &mut emitted_schemas,
+                SymbolKind::Enum => &mut emitted_enums,
+                SymbolKind::Struct => &mut emitted_structs,
+                SymbolKind::Interface => &mut emitted_interfaces,
+                SymbolKind::Fn => &mut emitted_fns,
+            };
+            group.push(&rewritten, source, item.lines.iter().map(|(l, _)| *l));
         }
 
-        for impl_item in &rmod.parsed.impls {
-            let rewritten = rewrite_impl_item(mod_name, impl_item, &rmod.local_scope)?;
-            emitted_impls.push(rewritten);
+        for imp in &rmod.parsed.impls {
+            let rewritten = rewrite_impl_item(mod_name, imp, &rmod.local_scope)
+                .map_err(|e| with_module(e, mod_name))?;
+            let lines = std::iter::once(imp.start_line)
+                .chain(imp.methods.iter().flatten().map(|(l, _)| *l))
+                .chain(std::iter::once(imp.end_line));
+            emitted_impls.push(&rewritten, source, lines);
         }
     }
 
-    let mut out = String::new();
-    out.push_str("!N2\n");
-    for c in emitted_cells {
-        out.push_str(&c);
-        out.push('\n');
-    }
-    for k in emitted_consts {
-        out.push_str(&k);
-        out.push('\n');
-    }
-    for s in emitted_schemas {
-        out.push_str(&s);
-        out.push('\n');
-    }
-    for e in emitted_enums {
-        out.push_str(&e);
-        out.push('\n');
-    }
-    for st in emitted_structs {
-        out.push_str(&st);
-        out.push('\n');
-    }
-    for iface in emitted_interfaces {
-        out.push_str(&iface);
-        out.push('\n');
-    }
-    for imp in emitted_impls {
-        out.push_str(&imp);
-        out.push('\n');
-    }
-    for f in emitted_fns {
-        out.push_str(&f);
-        out.push('\n');
+    let mut out = MappedModule {
+        text: String::from("!N2\n"),
+        origins: vec![None],
+        linked: true,
+    };
+    for group in [
+        emitted_cells,
+        emitted_consts,
+        emitted_schemas,
+        emitted_enums,
+        emitted_structs,
+        emitted_interfaces,
+        emitted_impls,
+        emitted_externs,
+        emitted_fns,
+    ] {
+        out.text.push_str(&group.text);
+        out.origins.extend(group.origins);
     }
     Ok(out)
+}
+
+fn intern_generated_extern<'a>(
+    abi: &mut BTreeMap<&'a str, (&'a str, &'a LinkedExtern)>,
+    module: &'a str,
+    decl: &'a LinkedExtern,
+) -> Result<(), FrontendError> {
+    let name = decl.abi.name.as_str();
+    if let Some((_, previous)) = abi.get(name) {
+        if previous.abi != decl.abi {
+            return Err(FrontendError::in_module(
+                FrontendErrorKind::DuplicateSymbol,
+                module,
+                Some(decl.line),
+                format!("incompatible runtime ABI declarations for `{name}`"),
+            ));
+        }
+    } else {
+        abi.insert(name, (module, decl));
+    }
+    Ok(())
+}
+
+fn with_module(mut error: FrontendError, module: &str) -> FrontendError {
+    error.module.get_or_insert_with(|| module.to_owned());
+    error
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -318,7 +510,7 @@ fn resolve_dfs(
     mod_path: &str,
     inline_src: Option<&str>,
     is_root: bool,
-    loader: &dyn ModuleLoader,
+    input: &mut ResolverInput<'_>,
     cfg: &CfgEnv,
     visiting: &mut Vec<String>,
     resolved: &mut BTreeMap<String, ResolvedModule>,
@@ -340,15 +532,21 @@ fn resolve_dfs(
 
     let loaded_src = match inline_src {
         Some(s) => s.to_string(),
-        None => loader.load_module(mod_path)?,
+        None => input.load(mod_path)?,
     };
     let raw_src = if super::n3::is_n3_source(&loaded_src) {
-        super::n3::lower_n3_to_n2(&loaded_src).map_err(|mut e| {
-            if e.module.is_none() {
-                e.module = Some(mod_path.to_string());
-            }
-            e
-        })?
+        if let ResolverInput::Files { sources, .. } = input {
+            let (out, generated) = super::n3::lower_n3_for_resolver(&loaded_src)
+                .map_err(|e| with_module(e, mod_path))?;
+            let source = sources
+                .get_mut(mod_path)
+                .expect("file source recorded before lowering");
+            source.lines = Some(out.line_map);
+            source.generated = generated;
+            out.n2_source
+        } else {
+            super::n3::lower_n3_to_n2(&loaded_src).map_err(|e| with_module(e, mod_path))?
+        }
     } else {
         loaded_src
     };
@@ -358,7 +556,8 @@ fn resolve_dfs(
         }
         e
     })?;
-    let parsed = parse_module(mod_path, &src)?;
+    let parsed = parse_module(mod_path, &src, input.source(mod_path).map(|s| &s.generated))
+        .map_err(|e| with_module(e, mod_path))?;
 
     visiting.push(mod_path.to_string());
 
@@ -367,7 +566,13 @@ fn resolve_dfs(
     let mut exports: BTreeMap<String, ExportEntry> = BTreeMap::new();
 
     for item in &parsed.items {
-        let canonical = canonical_symbol_name(mod_path, &item.name, is_root);
+        // Typed extern declarations already name their global C-ABI symbol.
+        // Unlike normal functions, they must never acquire a module prefix.
+        let canonical = if item.is_extern() {
+            item.name.clone()
+        } else {
+            canonical_symbol_name(mod_path, &item.name, is_root)
+        };
         if local_scope
             .insert(item.name.clone(), (item.kind, canonical.clone()))
             .is_some()
@@ -389,18 +594,47 @@ fn resolve_dfs(
         );
     }
 
+    for decl in &parsed.externs {
+        let name = &decl.abi.name;
+        if local_scope
+            .insert(name.clone(), (SymbolKind::Fn, name.clone()))
+            .is_some()
+        {
+            return Err(FrontendError::in_module(
+                FrontendErrorKind::DuplicateSymbol,
+                mod_path,
+                Some(decl.line),
+                format!("duplicate top-level declaration `{name}`"),
+            ));
+        }
+        // Deliberately no entry in exports, including for explicit re-exports.
+    }
+
     // Resolve each explicit `use` dependency (recursively via DFS).
     for u in &parsed.uses {
         resolve_dfs(
             &u.mod_path,
             None,
             false,
-            loader,
+            input,
             cfg,
             visiting,
             resolved,
             topo_order,
-        )?;
+        )
+        .map_err(|mut e| {
+            if matches!(input, ResolverInput::Files { .. })
+                && e.line.is_none()
+                && matches!(
+                    e.kind,
+                    FrontendErrorKind::ModuleNotFound | FrontendErrorKind::ImportCycle
+                )
+            {
+                e.module = Some(mod_path.to_owned());
+                e.line = Some(u.line);
+            }
+            e
+        })?;
         let dep = &resolved[&u.mod_path];
         let Some(entry) = dep.exports.get(&u.symbol) else {
             return Err(FrontendError::in_module(
@@ -496,7 +730,11 @@ fn parse_module_path<'a>(
     Ok(segments)
 }
 
-fn parse_module(mod_path: &str, src: &str) -> Result<ParsedModule, FrontendError> {
+fn parse_module(
+    mod_path: &str,
+    src: &str,
+    generated: Option<&GeneratedExterns>,
+) -> Result<ParsedModule, FrontendError> {
     let lines = lex_frontend_lines(src);
     if lines.is_empty() || lines[0].1 != ["!N2"] {
         return Err(FrontendError::in_module(
@@ -507,6 +745,7 @@ fn parse_module(mod_path: &str, src: &str) -> Result<ParsedModule, FrontendError
         ));
     }
 
+    let mut externs = Vec::new();
     let mut uses = Vec::new();
     let mut cells = Vec::new();
     let mut items = Vec::new();
@@ -544,7 +783,33 @@ fn parse_module(mod_path: &str, src: &str) -> Result<ParsedModule, FrontendError
             (false, toks.as_slice())
         };
 
+        let marked = generated.and_then(|g| g.get(&line_no));
         match rest[0] {
+            "extern" if !is_pub && marked.is_some() => {
+                let text = rest.join(" ");
+                if marked != Some(&text) {
+                    return Err(FrontendError::in_module(
+                        FrontendErrorKind::ParseError,
+                        mod_path,
+                        Some(line_no),
+                        "inconsistent generated runtime declaration",
+                    ));
+                }
+                let abi = crate::sys::parser::parse_extern_fn(line_no, rest, &[]).map_err(|e| {
+                    FrontendError::in_module(
+                        FrontendErrorKind::ParseError,
+                        mod_path,
+                        Some(line_no),
+                        e.message,
+                    )
+                })?;
+                externs.push(LinkedExtern {
+                    line: line_no,
+                    abi,
+                    text,
+                });
+                pos += 1;
+            }
             "use" => {
                 uses.push(parse_use_decl(mod_path, line_no, is_pub, rest)?);
                 pos += 1;
@@ -597,20 +862,56 @@ fn parse_module(mod_path: &str, src: &str) -> Result<ParsedModule, FrontendError
                 let item = parse_fn_item(mod_path, &lines, &mut pos, is_pub, rest)?;
                 items.push(item);
             }
+            "extern" if generated.is_none() => {
+                // Preserve the legacy unmapped matrix/loader contract. A mapped
+                // file check only accepts the generated declaration arm above.
+                // The canonical N2 parser validates the full typed signature.
+                // Only register the function name for module symbol resolution.
+                if is_pub || rest.len() < 5 || rest[1] != "fn" || !is_valid_ident(rest[2]) {
+                    return Err(FrontendError::in_module(
+                        FrontendErrorKind::ParseError,
+                        mod_path,
+                        Some(line_no),
+                        "invalid typed extern function declaration",
+                    ));
+                }
+                items.push(TopItem {
+                    kind: SymbolKind::Fn,
+                    name: rest[2].to_string(),
+                    is_pub: false,
+                    line: line_no,
+                    lines: vec![(line_no, rest.iter().map(|s| (*s).to_string()).collect())],
+                });
+                pos += 1;
+            }
             other => {
+                let legacy_extern = if generated.is_none() {
+                    ", `extern fn`"
+                } else {
+                    ""
+                };
                 return Err(FrontendError::in_module(
                     FrontendErrorKind::ParseError,
                     mod_path,
                     Some(line_no),
                     format!(
-                        "unexpected top-level token `{other}` (expected `use`, `[pub] fn`, `[pub] schema`, `[pub] enum`, `[pub] struct`, `[pub] interface`, `impl`, `[pub] const*`, or `~...`)"
+                        "unexpected top-level token `{other}` (expected `use`, `[pub] fn`{legacy_extern}, `[pub] schema`, `[pub] enum`, `[pub] struct`, `[pub] interface`, `impl`, `[pub] const*`, or `~...`)"
                     ),
                 ));
             }
         }
     }
 
+    if generated.is_some_and(|g| g.len() != externs.len()) {
+        return Err(FrontendError::in_module(
+            FrontendErrorKind::ParseError,
+            mod_path,
+            None,
+            "missing generated runtime declaration",
+        ));
+    }
     Ok(ParsedModule {
+        externs,
         uses,
         cells,
         items,
@@ -1061,6 +1362,8 @@ fn parse_impl_item(
         if mt[0] == "end" {
             *pos += 1;
             return Ok(ImplItem {
+                start_line: line_no,
+                end_line: ml,
                 interface_name,
                 target_type,
                 methods,
@@ -1355,8 +1658,13 @@ fn rewrite_item(
             out.push_str("end\n");
         }
         SymbolKind::Fn => {
-            let fn_str = rewrite_fn_lines(mod_path, &item.lines, Some(canonical), scope, "")?;
-            out.push_str(&fn_str);
+            if item.is_extern() {
+                out.push_str(&item.lines[0].1.join(" "));
+                out.push('\n');
+            } else {
+                let fn_str = rewrite_fn_lines(mod_path, &item.lines, Some(canonical), scope, "")?;
+                out.push_str(&fn_str);
+            }
         }
     }
     Ok(out)
@@ -1911,4 +2219,226 @@ fn rewrite_enum_make_target(
         rest.to_string()
     };
     Ok(format!("{can}::{new_rest}"))
+}
+
+#[cfg(test)]
+mod linked_raii_tests {
+    use super::*;
+    use crate::sys::{parse_sys_noe, verify_sys_module};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const LABEL: &str = "pub fn label_len() -> i64 {\n let label = \"x\"\n ret label.len()\n}\n";
+
+    struct Project(PathBuf);
+    impl Project {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "noesis_linked_raii_{}_{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+        fn put(&self, file: &str, src: &str) {
+            fs::write(self.0.join(file), src).unwrap();
+        }
+        fn resolve(&self, root: &str) -> Result<MappedModule, LocatedFrontendError> {
+            self.put("main.noe", root);
+            resolve_n3_files_with_origins(&self.0.join("main.noe"), root)
+        }
+    }
+    impl Drop for Project {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn m13_linked_raii_extern_diamond() {
+        let p = Project::new();
+        p.put("shared.noe", "!N3\npub fn id() -> i64 { ret 7 }\n");
+        for file in ["left.noe", "right.noe"] {
+            p.put(file, &format!("!N3\nuse shared id\n{LABEL}"));
+        }
+        let root = format!("!N3\nuse left label_len as left_len\nuse right label_len as right_len\n{LABEL}\nfn main() -> i64 {{ ret label_len() }}\n");
+        let resolve = || p.resolve(&root).unwrap_or_else(|e| panic!("{}", e.error));
+        let linked = resolve();
+        let again = resolve();
+        assert_eq!(linked.text, again.text);
+        assert_eq!(linked.origins, again.origins);
+        assert_eq!(linked.text.lines().count(), linked.origins.len());
+        let declarations: Vec<_> = linked
+            .text
+            .lines()
+            .zip(&linked.origins)
+            .filter(|(s, _)| s.starts_with("extern "))
+            .collect();
+        let expected = [
+            ("extern fn noesis_str_drop i64 -> void", 5),
+            ("extern fn noesis_str_len i64 -> i64", 5),
+            ("extern fn noesis_str_new ro<u8> -> i64", 4),
+        ];
+        assert_eq!(declarations.len(), expected.len());
+        for ((s, origin), (want, line)) in declarations.into_iter().zip(expected) {
+            assert_eq!(s, want);
+            assert_eq!(origin, &Some((p.0.join("left.noe"), line)));
+        }
+        for ns in ["left__", "right__", ""] {
+            let name = format!("{ns}__noesis_lit_0");
+            assert!(linked.text.contains(&format!("fn {name} -> i64")));
+            assert!(linked.text.contains(&format!("= call {name}\n")));
+        }
+        assert!(linked.text.contains("call noesis_str_drop %0"));
+        assert!(linked.text.contains("= call noesis_str_len %0"));
+        let module = parse_sys_noe(&linked.text).unwrap();
+        assert_eq!(module.extern_fns.len(), 3);
+        assert_eq!(verify_sys_module(&module).unwrap().functions.len(), 8);
+    }
+
+    #[test]
+    fn m13_linked_raii_extern_scope_and_collisions() {
+        let p = Project::new();
+        p.put("helper.noe", &format!("!N3\n{LABEL}"));
+        for (extra, expected) in [
+            (
+                "fn entry() -> i64 { ret noesis_str_len(0) }",
+                "unknown function",
+            ),
+            ("fn noesis_str_len() -> i64 { ret 0 }", "collision"),
+            ("use helper noesis_str_len", "does not exist"),
+        ] {
+            let root = format!("!N3\nuse helper label_len\n{extra}\n");
+            let e = p.resolve(&root).err().expect("must reject").error;
+            assert!(e.message.contains(expected), "{e}");
+        }
+        // Extended N2 supports public re-exports; look up the name through that actual path.
+        p.put(
+            "bridge.noe",
+            "!N2\npub use helper noesis_str_len as visible\npub fn wrapper -> i64\n ret 0\nend\n",
+        );
+        let e = p
+            .resolve("!N3\nuse bridge wrapper\nfn entry() -> i64 { ret 0 }\n")
+            .err()
+            .expect("must reject re-export")
+            .error;
+        assert!(e.message.contains("does not exist"), "{e}");
+        p.put("helper.noe", "!N3\npub fn other() -> i64 { ret 0 }\n");
+        let root = format!("!N3\nuse helper other as noesis_str_len\n{LABEL}");
+        let e = p.resolve(&root).err().expect("alias collision").error;
+        assert!(e.message.contains("collides"), "{e}");
+        let root = format!(
+            "!N3\nuse helper other\n{LABEL}\nfn noesis_str_len(x: i64) -> i64 {{ ret x }}\n"
+        );
+        let e = p.resolve(&root).err().expect("local collision").error;
+        assert!(e.message.contains("duplicate"), "{e}");
+    }
+
+    #[test]
+    fn m13_linked_raii_extern_user_and_raw_declarations_stay_private() {
+        let p = Project::new();
+        let root = "!N3\nuse helper answer\nfn main() -> i64 { ret 1 }\n";
+        for decl in [
+            "extern fn noesis_str_len(x: i64) -> i64",
+            "pub extern fn noesis_str_len(x: i64) -> i64",
+            "extern fn other(x: i64) -> i64",
+            "extern fn broken(",
+        ] {
+            // A user declaration of even the exact runtime signature remains user-authored
+            // when RAII lowering suppresses the otherwise required generated declaration.
+            p.put(
+                "helper.noe",
+                &format!("!N3\n{decl}\n{LABEL}pub fn answer() -> i64 {{ ret 1 }}\n"),
+            );
+            assert!(p.resolve(root).is_err(), "accepted {decl}");
+        }
+        p.put("helper.noe", "!N3\nextern fn noesis_str_len(x: i64) -> i64; pub fn answer() -> i64 { let s = \"x\"; ret s.len() }\n");
+        assert!(
+            p.resolve(root).is_err(),
+            "user and generated declarations may share an original source line"
+        );
+        p.put(
+            "helper.noe",
+            "!N2\nextern fn noesis_str_len i64 -> i64\npub fn answer -> i64\n ret 1\nend\n",
+        );
+        assert!(p.resolve(root).is_err());
+        // Ordinary user FFI is still allowed on the existing standalone path.
+        let standalone =
+            "!N3\nextern fn foreign(x: i64) -> i64\nfn main() -> i64 { ret foreign(1) }\n";
+        let single = p
+            .resolve(standalone)
+            .unwrap_or_else(|e| panic!("{}", e.error));
+        verify_sys_module(&parse_sys_noe(&single.text).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn m13_linked_raii_extern_interner_rejects_typed_conflicts() {
+        let parse = |text: &str, line| LinkedExtern {
+            line,
+            abi: crate::sys::parser::parse_extern_fn(
+                line,
+                &text.split_whitespace().collect::<Vec<_>>(),
+                &[],
+            )
+            .unwrap(),
+            text: text.to_owned(),
+        };
+        let a = parse("extern fn dep i64 ro<u8> -> i64", 3);
+        for text in [
+            "extern fn dep ro<u8> i64 -> i64",
+            "extern fn dep i64 mut<u8> -> i64",
+            "extern fn dep i64 ro<u8> -> void",
+            "extern fn dep i64 -> i64",
+        ] {
+            let b = parse(text, 8);
+            let mut abi = BTreeMap::new();
+            intern_generated_extern(&mut abi, "left", &a).unwrap();
+            let e = intern_generated_extern(&mut abi, "right", &b).unwrap_err();
+            assert_eq!(e.kind, FrontendErrorKind::DuplicateSymbol);
+            assert_eq!((e.module.as_deref(), e.line), (Some("right"), Some(8)));
+            assert_eq!(abi["dep"].0, "left");
+        }
+    }
+
+    #[test]
+    fn m13_linked_raii_extern_inconsistent_evidence_fails_closed() {
+        let decl = "extern fn dep ro<u8> -> i64";
+        let src = format!("!N2\n{decl}\nfn main -> i64\n ret 0\nend\n");
+        for marks in [
+            GeneratedExterns::new(),
+            BTreeMap::from([(1, decl.to_owned())]),
+            BTreeMap::from([(2, "extern fn dep mut<u8> -> i64".to_owned())]),
+        ] {
+            assert!(parse_module("module", &src, Some(&marks)).is_err());
+        }
+        let marks = BTreeMap::from([(2, decl.to_owned())]);
+        assert!(parse_module(
+            "module",
+            "!N2\nfn entry -> i64\n ret 1\nend\n",
+            Some(&marks)
+        )
+        .is_err());
+        assert!(parse_module(
+            "module",
+            &src.replace(decl, &format!("pub {decl}")),
+            Some(&marks)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn m13_linked_raii_extern_bad_call_reaches_prover() {
+        let p = Project::new();
+        p.put(
+            "helper.noe",
+            &format!("!N3\n{LABEL}pub fn bad() -> i64 {{ ret noesis_str_len() }}\n"),
+        );
+        let root = "!N3\nuse helper bad\nfn main() -> i64 { ret 0 }\n";
+        let linked = p.resolve(root).unwrap_or_else(|e| panic!("{}", e.error));
+        let module = parse_sys_noe(&linked.text).unwrap();
+        let e = verify_sys_module(&module).unwrap_err().to_string();
+        let wrong_arity = "callee `noesis_str_len` expects 1 args, got 0";
+        assert!(e.contains(wrong_arity), "{e}");
+    }
 }

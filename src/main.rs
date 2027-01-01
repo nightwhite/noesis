@@ -13,11 +13,14 @@ use noesis::mcp::{
     apply_tune_overrides, install_skills, parse_dataset_json, parse_json, parse_tune_strategy,
     render_skills, run_stdio_server, JsonValue, SkillAgent, SkillFormat,
 };
+use noesis::native_multi::{NativeOutputKind, NativeTarget};
 use noesis::nir::llvm::emit_llvm_ir_detailed;
 use noesis::nir::NirType;
-use noesis::release_matrix::{run_tier1_matrix, MatrixConfig};
+use noesis::release_matrix::target::lower_matrix_file_to_nir;
+use noesis::release_matrix::{run_tier1_matrix_nir, MatrixConfig};
 use noesis::sec_std::csprng;
 use noesis::sys::ast::ScalarType;
+use noesis::sys::diag::check_n3_file_report;
 use noesis::sys::frontend::modules::ModuleLoader;
 use noesis::sys::lens::v2::{
     decompile_source_to_pseudocode, generate_audit_certificate_from_bytes, render_certificate_html,
@@ -53,6 +56,9 @@ impl From<String> for CliError {
     }
 }
 
+const BUILD_TARGETS: &str = "LLVM targets: x86_64, aarch64, wasm32, no_std.
+  Native targets: x86_64, aarch64 (bin or cdylib); aarch64-macos, x86_64-macos, x86_64-windows, aarch64-windows (cdylib only). No native --emit-* outputs.";
+
 fn print_usage() {
     eprintln!(
         concat!(
@@ -70,10 +76,11 @@ fn print_usage() {
          \x20 noesis tune   <module.noe|module.noeb> --dataset <file.json> Optimize @Q8 weights & constants via AutoDiff / CMA-ES\n\
          \x20               [-o <tuned.noeb|.noe>] [--strategy autodiff|cmaes|hybrid] [--iters N] [--seed S]\n\
          \x20 noesis build  <module.noe|module.noeb> -o <output>           Compile natively via LLVM IR, zero-LLVM native, or C11\n\
-         \x20               [--backend llvm|native|c] [--target x86_64|aarch64|wasm32|no_std]\n\
+         \x20               [--backend llvm|native|c] [--target <target>]\n\
          \x20               [--crate-type bin|cdylib|staticlib|obj|asm|llvm-ir] [--prefix noesis]\n\
          \x20               [--emit-ll f.ll] [--emit-c f.c] [--emit-h f.h] [--emit-rs f_ffi.rs]\n\
          \x20               [--no-opt] [--no-cache] [--cache-dir <dir>]\n\
+         \x20               {build_targets}\n\
          \x20 noesis matrix <module.noe> [--json]                          Cross-compile & verify all 8 Tier-1 targets + LTO/PGO\n\
          \x20 noesis bind   <module.noe|module.noeb> --lang rust|python|node|c|wasm|ts -o <out_dir>\n\
          \x20               [--name <pkg>] [--version <v>] [--prefix <sym_prefix>]\n\
@@ -87,7 +94,8 @@ fn print_usage() {
          \x20 noesis pack   <input.noe> -o <output.noeb> [--v2|--v1]\n\
          \x20 noesis unpack <input.noeb> [-o <output.noe>]\n\
          \x20 noesis web    <init|build|dev|serve|bench> [dir] [OPTIONS]   Full-stack !N3 backend & Vite-replacing frontend compiler\n"
-        )
+        ),
+        build_targets = BUILD_TARGETS,
     );
 }
 
@@ -306,6 +314,9 @@ fn cmd_check(args: &[String]) -> Result<(), CliError> {
             },
             Ok(raw) => {
                 let report = match String::from_utf8(raw) {
+                    Ok(src) if noesis::sys::frontend::n3::is_n3_source(&src) => {
+                        check_n3_file_report(Path::new(path), &src)
+                    }
                     Ok(src) => check_source_report(path, &src),
                     Err(utf8_err) => CheckReport::err(
                         "unknown",
@@ -356,15 +367,27 @@ fn cmd_check(args: &[String]) -> Result<(), CliError> {
     }
 
     let src = String::from_utf8(raw).map_err(|e| format!("invalid UTF-8 in `{path}`: {e}"))?;
-    let (prepared, line_map, was_n3) = prepare_sys_source(&src, Some(path))?;
-    if is_sys_dialect(&prepared) {
-        let sys_mod = parse_sys_noe(&prepared)
-            .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
-        let cert = verify_sys_module(&sys_mod)
-            .map_err(|e| remap_err_if_n3(e.to_string(), line_map.as_deref()))?;
-        let dialect = if was_n3 { "!N3 -> !N2" } else { "!N2" };
+    if noesis::sys::frontend::n3::is_n3_source(&src) {
+        let report = check_n3_file_report(Path::new(path), &src);
+        if let Some(d) = report.diagnostics.first() {
+            let location = d.line.map_or_else(
+                || report.path.clone(),
+                |line| format!("{}:{line}", report.path),
+            );
+            return Err(CliError::Message(format!(
+                "{location}: {}: {}",
+                d.code, d.message
+            )));
+        }
         println!(
-            "OK (`{dialect}` systems module `{path}`): {} function(s) verified, {} bounds check(s) statically eliminated, 0 `unsafe`.",
+            "OK (`!N3 -> !N2` systems module `{path}`): {} function(s) verified, {} bounds check(s) statically eliminated, 0 `unsafe`.",
+            report.functions_verified, report.eliminated_bounds_checks
+        );
+    } else if is_sys_dialect(&src) {
+        let sys_mod = parse_sys_noe(&src).map_err(|e| e.to_string())?;
+        let cert = verify_sys_module(&sys_mod).map_err(|e| e.to_string())?;
+        println!(
+            "OK (`!N2` systems module `{path}`): {} function(s) verified, {} bounds check(s) statically eliminated, 0 `unsafe`.",
             cert.functions.len(),
             cert.total_eliminated_bounds_checks()
         );
@@ -642,12 +665,34 @@ fn write_compiled_output(dest: &Path, bytes: &[u8], crate_type: CrateType) -> Re
     Ok(())
 }
 
+fn native_build_kind(
+    target: NativeTarget,
+    requested: Option<CrateType>,
+    out: Option<&Path>,
+) -> Result<NativeOutputKind, String> {
+    let kind = match requested {
+        Some(CrateType::Bin) => NativeOutputKind::Executable,
+        Some(CrateType::Cdylib) => NativeOutputKind::SharedLib,
+        Some(other) => {
+            return Err(format!(
+                "native target `{}` does not support crate type `{other}`",
+                target.name()
+            ))
+        }
+        None if out.and_then(Path::extension).and_then(|e| e.to_str()) == Some("exe") => {
+            NativeOutputKind::Executable
+        }
+        None => NativeOutputKind::SharedLib,
+    };
+    target.validate_output(kind)?;
+    Ok(kind)
+}
+
 fn cmd_build(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        return Err(
-            "usage: noesis build <module.noe|module.noeb> [-o <output>] [--backend llvm|native|c] [--target x86_64|aarch64|wasm32|no_std] [--crate-type bin|cdylib|staticlib|obj|asm|llvm-ir] [--prefix p] [--emit-ll f.ll] [--emit-c f.c] [--emit-h f.h] [--emit-rs f.rs] [--no-opt] [--no-cache] [--cache-dir <dir>]"
-                .to_string(),
-        );
+        return Err(format!(
+            "usage: noesis build <module.noe|module.noeb> [-o <output>] [--backend llvm|native|c] [--target <target>] [--crate-type bin|cdylib|staticlib|obj|asm|llvm-ir] [--prefix p] [--emit-ll f.ll] [--emit-c f.c] [--emit-h f.h] [--emit-rs f.rs] [--no-opt] [--no-cache] [--cache-dir <dir>]\n{BUILD_TARGETS}"
+        ));
     }
     let in_path = &args[0];
     let mut out_path: Option<&str> = None;
@@ -761,9 +806,34 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     });
 
     if backend == BuildBackend::Native {
-        use noesis::native_multi::{
-            compile_zero_llvm_target_with_cache, NativeOutputKind, NativeTarget,
+        use noesis::native_multi::compile_zero_llvm_target_with_cache;
+
+        let native_target = match target_raw {
+            Some(t) => NativeTarget::parse(t).ok_or_else(|| {
+                format!(
+                    "invalid --target `{t}` for `--backend native` (expected `x86_64`, `aarch64`, `aarch64-macos`, `x86_64-macos`, `x86_64-windows`, or `aarch64-windows`)"
+                )
+            })?,
+            None => match out_path.and_then(|p| Path::new(p).extension().and_then(|e| e.to_str())) {
+                Some("dylib") => NativeTarget::MacOsArm64,
+                Some("dll") | Some("exe") => NativeTarget::WindowsX64,
+                _ => NativeTarget::LinuxX64,
+            },
         };
+        let kind = native_build_kind(native_target, crate_type_override, out_path.map(Path::new))?;
+        for (flag, output) in [
+            ("--emit-ll", emit_ll),
+            ("--emit-c", emit_c),
+            ("--emit-h", emit_h),
+            ("--emit-rs", emit_rs),
+        ] {
+            if output.is_some() {
+                return Err(format!(
+                    "native target `{}` does not support `{flag}`",
+                    native_target.name()
+                ));
+            }
+        }
 
         if is_noeb_v2 || raw.starts_with(b"NOE\x01") {
             return Err(
@@ -797,26 +867,6 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             prepared
         };
 
-        let native_target = match target_raw {
-            Some(t) => NativeTarget::parse(t).ok_or_else(|| {
-                format!(
-                    "invalid --target `{t}` for `--backend native` (expected `x86_64`, `aarch64`, `aarch64-macos`, `x86_64-macos`, `x86_64-windows`, or `aarch64-windows`)"
-                )
-            })?,
-            None => match out_path.and_then(|p| Path::new(p).extension().and_then(|e| e.to_str())) {
-                Some("dylib") => NativeTarget::MacOsArm64,
-                Some("dll") | Some("exe") => NativeTarget::WindowsX64,
-                _ => NativeTarget::LinuxX64,
-            },
-        };
-        let kind = if crate_type_override == Some(CrateType::Bin)
-            || out_path.and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
-                == Some("exe")
-        {
-            NativeOutputKind::Executable
-        } else {
-            NativeOutputKind::SharedLib
-        };
         let out_file = match out_path {
             Some(p) => PathBuf::from(p),
             None => Path::new(in_path).with_extension(native_target.default_extension(kind)),
@@ -2452,14 +2502,15 @@ fn cmd_matrix(args: &[String]) -> Result<(), CliError> {
         }
     }
     let path = path.ok_or_else(|| "missing <module.noe> for `noesis matrix`".to_string())?;
-    let src = fs::read_to_string(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+    let path = Path::new(path);
+    let nir = lower_matrix_file_to_nir(path).map_err(|e| e.to_string())?;
     let mut cfg = MatrixConfig::all_tier1();
-    cfg.module_name = Path::new(path)
+    cfg.module_name = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("noesis_module")
         .to_string();
-    let report = run_tier1_matrix(&src, &cfg).map_err(|e| e.to_string())?;
+    let report = run_tier1_matrix_nir(&nir, &cfg).map_err(|e| e.to_string())?;
     if emit_json {
         println!("{}", report.to_json());
     } else {

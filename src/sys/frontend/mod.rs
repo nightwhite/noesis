@@ -192,6 +192,16 @@ pub fn lower_frontend_source_with_loader_and_cfg(
     trusted::enforce_app_iron_law(entry_module, src)?;
     let resolved = modules::resolve_modules_with_cfg(entry_module, src, loader, cfg)?;
     trusted::enforce_app_iron_law(entry_module, &resolved)?;
+    // N3 lowers typed externs to canonical N2 declarations. The legacy extended
+    // frontend passes predate these declarations and do not understand them.
+    // Accept this path only as fully resolved, canonical N2; do not discard
+    // declarations or bypass semantic verification in the compiler entrypoint.
+    if is_n3_source(src) && resolved.lines().any(|line| line.starts_with("extern fn ")) {
+        parse_sys_noe(&resolved).map_err(|e| {
+            FrontendError::at_line(FrontendErrorKind::SysParseError, e.line, e.message)
+        })?;
+        return Ok(resolved);
+    }
     let consts_lowered = cfg_const::lower_consts(&resolved)?;
     let monomorphized = generics::monomorphize_source(&consts_lowered)?;
     let closures_lowered = closures::lower_closures_and_interfaces(&monomorphized)?;

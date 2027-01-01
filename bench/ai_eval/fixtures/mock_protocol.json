@@ -1,0 +1,31 @@
+{
+  "schema": "ai-pair-config-v1",
+  "provenance": "mock",
+  "provider": "synthetic-provider",
+  "model_revision": "synthetic-model-2027-01-01",
+  "corpus_sha256": "80bb6cbdc5086760c95bb68dcd03a58effe291465955bd64cf28a894816b5bb8",
+  "manifest_sha256": "73abf15a5b8278a906bc513839b12093c08303f740b2677d6eaece5bcdb77f92",
+  "evaluator_revision": "cfc986b3752e3584c3cbca106fbfa5a715d3bd9b",
+  "compiler_revision": "cfc986b3752e3584c3cbca106fbfa5a715d3bd9b",
+  "rust_toolchain": "synthetic-rust-1.96.0",
+  "image_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+  "temperature": 0,
+  "provider_seed": null,
+  "output_cap": 1000,
+  "trial_token_cap": 2000,
+  "trial_time_ms": 90000,
+  "max_attempts_per_turn": 2,
+  "replicates": 1,
+  "order_seed": 13,
+  "pricing_currency": "USD",
+  "tasks": [
+    {
+      "id": "lower_bound_u64",
+      "category": "search"
+    },
+    {
+      "id": "count_byte_runs",
+      "category": "counting"
+    }
+  ]
+}

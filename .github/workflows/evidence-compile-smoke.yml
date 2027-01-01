@@ -1,0 +1,113 @@
+name: M13 paired compile smoke (no performance claims)
+
+on:
+  pull_request:
+    paths:
+      - 'bench/evidence/compile_*.py'
+      - 'bench/evidence/build_reference.py'
+      - 'bench/evidence/pairing.py'
+      - 'bench/evidence/replay.py'
+      - 'bench/evidence/validation.py'
+      - 'bench/evidence/v1/protocol.json'
+      - 'bench/evidence/v1/compile.json'
+      - 'bench/evidence/tests/test_compile_*.py'
+      - '.github/workflows/evidence-compile-smoke.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    container: debian:13
+    timeout-minutes: 40
+    env:
+      BASE: f355b280d8d1e2618ce0884a8791224009fdbb82
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Install host tools
+        run: |
+          apt-get update
+          apt-get install --no-install-recommends -y ca-certificates git curl build-essential clang-19 binutils python3
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify checkout Git access in container
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/compile-evidence"
+          mkdir -p "$E"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git rev-parse --verify HEAD 2>&1 | tee "$E/checkout-head.log"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.101.0'
+      - name: Unit tests and clean release receipt
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/compile-evidence"
+          python3 -m unittest discover -s bench/evidence/tests -v 2>&1 | tee "$E/unit-tests.log"
+          git worktree add --detach "$RUNNER_TEMP/compile-base" "$BASE"
+          git config --global --add safe.directory "$RUNNER_TEMP/compile-base"
+          python3 -m bench.evidence.build_reference --source "$RUNNER_TEMP/compile-base" --out "$E/reference" 2>&1 | tee "$E/reference-build.log"
+      - name: Commit smoke-only host registration; run and replay without retries
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/compile-evidence"; M=bench/evidence/v1/compile-host.json
+          NOESIS="$E/reference/target/release/noesis"; RUSTC=$(command -v rustc)
+          CPU=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
+          START=$(git rev-parse HEAD)
+          python3 -m bench.evidence.compile_registration --receipt "$E/reference/receipt.json" \
+            --noesis "$NOESIS" --rustc "$RUSTC" --cpu "$CPU" --kind smoke --out "$M" 2>&1 | tee "$E/preregister.log"
+          git add "$M"
+          git -c user.name=Noesis-CI -c user.email=no-reply@github.com commit -m 'CI-only compile smoke registration'
+          git bundle create "$E/registration.bundle" HEAD "^$START"
+          cp "$M" bench/evidence/v1/{compile,protocol}.json "$E/"
+          set +e
+          python3 -m bench.evidence.compile_runner --manifest "$M" --mode smoke \
+            --noesis "$NOESIS" --rustc "$RUSTC" --out "$E/run" > "$E/runner.log" 2>&1
+          capture=$?
+          python3 -m bench.evidence.replay --manifest "$M" --raw "$E/run/samples.jsonl" \
+            --out "$E/replay.json" > "$E/replay.log" 2>&1
+          replay=$?
+          set -e
+          test "$capture" -eq 0
+          test "$replay" -eq 0
+          python3 - "$E" <<'PY'
+          import json, pathlib, sys
+          e=pathlib.Path(sys.argv[1]); s=json.loads((e/'replay.json').read_text())
+          assert s == json.loads((e/'run/summary.json').read_text())
+          assert s['complete'] and not s['headline_eligible'] and len(s['cases'])==12 and len(s['classes'])==4
+          assert all(c['rows']=={'warmup':2,'measured':4} for c in s['cases'])
+          controls=json.loads((e/'run/controls.json').read_text())
+          assert len(controls)==18 and all(c['ok'] for c in controls)
+          PY
+      - name: Stage allowlisted evidence
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/compile-evidence"
+          STAGE="$RUNNER_TEMP/compile-evidence-upload"
+          mkdir -p "$STAGE"
+          for rel in checkout-head.log unit-tests.log reference-build.log preregister.log runner.log replay.log \
+                     compile.json compile-host.json protocol.json replay.json registration.bundle \
+                     reference/receipt.json reference/cargo.stdout.log reference/cargo.stderr.log \
+                     run/controls.json run/provenance.json run/manifest.json run/summary.json run/samples.jsonl; do
+            src="$E/$rel"
+            if [[ -f "$src" && ! -L "$src" && "$(realpath -e "$src")" == "$(realpath -e "$E")/$rel" ]]; then
+              mkdir -p "$STAGE/$(dirname "$rel")"
+              cp -- "$src" "$STAGE/$rel"
+            fi
+          done
+      - name: Keep successful and failed evidence (never publish a speed ratio)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compile-evidence-smoke-not-headline
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/compile-evidence-upload

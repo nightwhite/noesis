@@ -217,7 +217,7 @@ pub fn parse_sys_noe(src: &str) -> Result<SysModule, SysParseError> {
 }
 
 /// Syntax: `extern fn <name> [<T0> <T1> ...] -> <RetTy>`
-fn parse_extern_fn(
+pub(super) fn parse_extern_fn(
     line_no: usize,
     toks: &[&str],
     existing: &[ExternFnDecl],
