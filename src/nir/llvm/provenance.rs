@@ -193,12 +193,20 @@ impl Job {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| unavailable(format!("invoke {}: {e}", self.tool.path.display())))?;
-        let sent = input
-            .map(|b| child.stdin.take().unwrap().write_all(b))
-            .transpose();
-        let out = child
-            .wait_with_output()
-            .map_err(|e| LlvmError::Io(e.to_string()))?;
+        // Drain diagnostics while feeding IR/C. A tool that emits a long diagnostic
+        // before consuming all stdin must not deadlock the driver on a full pipe.
+        let stdin = child.stdin.take();
+        let (out, sent) = std::thread::scope(|scope| {
+            let writer = input
+                .zip(stdin)
+                .map(|(data, mut pipe)| scope.spawn(move || pipe.write_all(data)));
+            let result = child.wait_with_output();
+            let sent = writer
+                .map(|t| t.join().expect("stdin writer panicked"))
+                .transpose();
+            (result, sent)
+        });
+        let out = out.map_err(|e| LlvmError::Io(e.to_string()))?;
         if !out.status.success() {
             return Err(LlvmError::CompilationFailed {
                 tool: self.tool.path.display().to_string(),

@@ -20,7 +20,6 @@ pub(crate) struct Executable {
     driver: Tool,
     codegen: Job,
     linker: Job,
-    runtime: Option<(PathBuf, String)>,
     digest: [u8; 32],
 }
 impl Executable {
@@ -89,7 +88,6 @@ impl Executable {
             driver,
             codegen,
             linker,
-            runtime,
             digest: h.finalize(),
         })
     }
@@ -106,10 +104,7 @@ impl Executable {
         }
         let tmp = Scratch::new()?;
         let object = tmp.0.join("module.o");
-        let mut substitutions = vec![(self.codegen.output_arg()?, object.as_path()), (OUT, out)];
-        if let Some((p, _)) = &self.runtime {
-            substitutions.push((p.to_str().expect("checked runtime path"), p.as_path()));
-        }
+        let substitutions = [(self.codegen.output_arg()?, object.as_path()), (OUT, out)];
         self.codegen
             .run(&substitutions, Some(self.emitted.llvm_ir.as_bytes()))?;
         self.linker.run(&substitutions, None)?;

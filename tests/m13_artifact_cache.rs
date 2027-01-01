@@ -163,3 +163,88 @@ fn executable_provenance_separates_inputs() {
         "no externs: runtime not an input"
     );
 }
+
+#[test]
+fn runtime_object_uses_actual_c_compilation_recipe() {
+    let tmp = Temp::new("runtime");
+    let dir = &tmp.0;
+    let clang = path_tool(&noesis::nir::llvm::detect_llvm_clang().unwrap());
+    // Augment only the test driver's C invocation; both Noesis package and NIR stay constant.
+    fs::write(
+        dir.join("marker.h"),
+        "long long noesis_m13_runtime_marker(void) { return M13_MARK; }\n",
+    )
+    .unwrap();
+    wrapper(&dir.join("clang-18"), "#!/bin/sh\ncase \" $* \" in *' -x c '*) exec \"$TEST_CLANG\" \"$@\" -include marker.h \"-DM13_MARK=$TEST_MARKER\";; *) exec \"$TEST_CLANG\" \"$@\";; esac\n");
+    fs::write(
+        dir.join("probe.noe"),
+        include_str!("fixtures/m13_artifact_cache/probe.noe"),
+    )
+    .unwrap();
+    let mut paths = vec![dir.clone()];
+    paths.extend(env::split_paths(&env::var_os("PATH").unwrap()));
+    let path = env::join_paths(paths).unwrap();
+    let run = |marker: &str, skip_final: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_noesis"));
+        cmd.current_dir(dir)
+            .env("PATH", &path)
+            .env("TMPDIR", dir)
+            .env("TEST_CLANG", &clang)
+            .env("TEST_MARKER", marker)
+            .args([
+                "build",
+                "probe.noe",
+                "--backend",
+                "llvm",
+                "--crate-type",
+                "bin",
+                "--cache-dir",
+                "cache",
+                "-o",
+                "out",
+            ]);
+        if skip_final {
+            cmd.arg("--no-cache");
+        }
+        let build = cmd.output().unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let log = String::from_utf8(build.stdout).unwrap();
+        let label = log
+            .split("cache=")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap()
+            .to_owned();
+        (
+            label,
+            Command::new(dir.join("out"))
+                .status()
+                .unwrap()
+                .code()
+                .unwrap(),
+        )
+    };
+    let got = [
+        run("17", false),
+        run("17", false),
+        run("29", true),
+        run("29", false),
+        run("29", false),
+    ];
+    assert_eq!(
+        got,
+        [
+            ("miss".into(), 17),
+            ("hit".into(), 17),
+            ("off".into(), 29),
+            ("miss".into(), 29),
+            ("hit".into(), 29)
+        ]
+    );
+}

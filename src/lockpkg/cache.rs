@@ -2,10 +2,11 @@
 //!
 //! Stores verified `.noeb` v2 binary capsules, emitted LLVM 18 `.ll` IR, and compiled
 //! native/cross-target artifacts (`.o`, `.so`, `.a`, `.s`, `.ll`, executables) keyed by
-//! `BLAKE3-256(canonical_nir_hash || target || crate_type || opt_flags || symbol_prefix)`:
+//! the canonical NIR/build tuple (plus executable provenance when linking a bin):
 //! - **100% deterministic incremental rebuilds**: Comment, indentation, and formatting
 //!   edits keep the identical canonical NIR structural hash and produce an instant
-//!   verified cache hit (`hit == true`) without invoking Clang/LLVM.
+//!   verified cache hit (`hit == true`). LLVM executables first validate the resolved
+//!   driver/linker recipe and any linked runtime; other artifact kinds keep v1 offline hits.
 //! - **Cryptographic integrity on every read**: Every cached `meta.txt`, `module.noeb`,
 //!   `module.ll`, and `artifact.<ext>` is verified against BLAKE3-256 digests and lossless
 //!   `.noeb` v2 decoding. Any 1-byte corruption is immediately detected, reported via
