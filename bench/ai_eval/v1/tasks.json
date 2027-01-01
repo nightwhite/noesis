@@ -1,0 +1,17 @@
+{
+  "schema": "ai-tasks-v1",
+  "tasks": [
+    {
+      "id": "lower_bound_u64",
+      "semantics": "Return the index of the first element greater than or equal to key in the ascending (nondecreasing) u64 slice. If none qualifies, return the slice length. Do not mutate the input, use FFI or perform I/O.",
+      "examples": [{"values":[2,2,9],"key":3,"output":2}],
+      "entry": {"rust":"pub fn lower_bound_u64(values: &[u64], key: u64) -> u64", "noesis":"fn lower_bound_u64 %0:ro<u64> %1:u64 -> u64"}
+    },
+    {
+      "id": "count_byte_runs",
+      "semantics": "Return the number of maximal contiguous runs of key in the u8 slice. Do not mutate the input, use FFI or perform I/O.",
+      "examples": [{"values":[3,3,7,3],"key":3,"output":2}],
+      "entry": {"rust":"pub fn count_byte_runs(values: &[u8], key: u8) -> u64", "noesis":"fn count_byte_runs %0:ro<u8> %1:u8 -> u64"}
+    }
+  ]
+}
