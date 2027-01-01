@@ -2014,3 +2014,54 @@ fn m13_composite_origin_entrypoints() {
     }
     client.shutdown();
 }
+
+#[test]
+fn m13_locationless_frontend_failure_has_no_fabricated_line() {
+    // The existing async frontend emits this structured EOF error without an
+    // origin. File-backed and inline reports must preserve that absence.
+    let source = "!N3\n\n// truncated return type\nasync fn probe() ->";
+    let err = noesis::sys::frontend::n3::lower_n3_to_n2_with_map(source).unwrap_err();
+    assert_eq!(err.line, None);
+    assert!(err.message.contains("end of file"));
+    let dir = unique_tmp_dir("m13_locationless_frontend");
+    let entry = dir.join("main.noe");
+    fs::write(&entry, source).unwrap();
+    let h = cli_check(&entry, false);
+    let j = cli_check(&entry, true);
+    assert_eq!((h.status.code(), j.status.code()), (Some(1), Some(1)));
+    let r = report(&j);
+    assert_eq!(r.get("ok").unwrap().as_bool(), Some(false));
+    assert_eq!(r.get("dialect").unwrap().as_str(), Some("!N3"));
+    assert_eq!(r.get("path").unwrap().as_str(), entry.to_str());
+    let ds = r.get("diagnostics").unwrap().as_array().unwrap();
+    assert_eq!(ds.len(), 1);
+    assert_eq!(ds[0].get("code").unwrap().as_str(), Some("E1001"));
+    let mut client = McpClient::spawn();
+    client.initialize_newline();
+    for (id, args) in [
+        (
+            10,
+            JsonValue::object([("path", entry.to_str().unwrap().into())]),
+        ),
+        (
+            11,
+            JsonValue::object([
+                ("path", entry.to_str().unwrap().into()),
+                ("source", source.into()),
+            ]),
+        ),
+    ] {
+        assert_eq!(tool_json(&client.call_tool(id, "noesis_check", args)), r);
+    }
+    client.shutdown();
+    let stderr = String::from_utf8(h.stderr).unwrap();
+    assert_eq!(
+        (
+            ds[0].get("line"),
+            stderr.contains(&format!("{}: E1001:", entry.display()))
+        ),
+        (Some(&JsonValue::Null), true),
+        "stderr={stderr}; report={r:?}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

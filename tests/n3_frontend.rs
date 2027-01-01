@@ -640,3 +640,66 @@ fn m13_composite_map_frontend_errors() {
         assert_eq!(err.line, Some(6), "{statement}: {err:?}");
     }
 }
+
+#[test]
+fn m13_composite_map_physical_newlines_and_extern_stub_identity() {
+    let markers = [
+        (
+            "fn marker() -> u8 {\n ret '\n'\n}",
+            "fn marker -> u8\n  ret 10\nend\n",
+        ),
+        (
+            "fn marker(a: ro<u8>) -> bool {\n ret a.at(0, \"\\\n\")\n}",
+            concat!(
+                "fn marker %0:ro<u8> -> bool\n",
+                "  %1:usize = len %0\n",
+                "  var %2:bool = false\n",
+                "  %3:bool = le 1 %1\n",
+                "  if_cond %3\n",
+                "    %4:usize = sub %1 1\n",
+                "    %5:bool = le 0 %4\n",
+                "    if_cond %5\n",
+                "      var %6:bool = true\n",
+                "      %7:u8 = ld %0 0\n",
+                "      %8:bool = eq %7 10\n",
+                "      %9:bool = and %6 %8\n",
+                "      set %6 = %9\n",
+                "      set %2 = %6\n",
+                "    end\n",
+                "  end\n",
+                "  ret %2\n",
+                "end\n",
+            ),
+        ),
+    ];
+    for (marker, lowered_marker) in markers {
+        let prefix = format!("!N3\nstruct Pair {{ x: u64 }}\n{marker}\nextern fn foo() -> u64\n");
+        // Without a following function the old bug leaves the synthetic foo body
+        // in the canonical module. With one, it can strip the real header instead.
+        for following in ["", "fn following() -> u64 {\n ret 3\n}\n"] {
+            let src = format!("{prefix}{following}");
+            let out = lower_n3_to_n2_with_map(&src).unwrap();
+            let expected_suffix = if following.is_empty() {
+                ""
+            } else {
+                "fn following -> u64\n  ret 3\nend\n"
+            };
+            assert_eq!(
+                out.n2_source,
+                format!("!N2\nextern fn foo -> u64\n{lowered_marker}{expected_suffix}"),
+            );
+            let mut expected = vec![1, 7, 3];
+            expected.extend(std::iter::repeat(4).take(lowered_marker.lines().count() - 2));
+            expected.push(3);
+            if !following.is_empty() {
+                expected.extend([8, 9, 8]);
+            }
+            assert_eq!(out.line_map, expected);
+            let cert = verify_sys_module(&parse_sys_noe(&out.n2_source).unwrap()).unwrap();
+            assert_eq!(
+                cert.functions.len(),
+                if following.is_empty() { 1 } else { 2 }
+            );
+        }
+    }
+}
