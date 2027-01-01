@@ -1,0 +1,16 @@
+{
+  "schema": "noesis.bench-evidence/1",
+  "languages": ["rust", "noesis"],
+  "pairing_seed": 106,
+  "plans": {
+    "smoke": {"warmup": 1, "measured": 2, "headline_eligible": false},
+    "full": {"warmup": 3, "measured": 30, "headline_eligible": true}
+  },
+  "clock": "monotonic integer nanoseconds; wall time between declared endpoints",
+  "order": "balanced first member with one extra rust-first for odd counts, shuffled per phase: Python Random(seed).shuffle; measure seed=106, warmup seed=107",
+  "quantiles": "nearest rank: sorted[ceil(n*p)-1]; at n=30 p99 is the maximum",
+  "ratio": "Rust elapsed_ns / Noesis elapsed_ns within the same measured pair",
+  "aggregate": "equal-weight geometric mean of paired-ratio p50s within a complete track, host, class and mode; never across runs",
+  "failure": "a failed warmup or measured member invalidates its case and class/mode; unknown observations or provenance invalidate the run; preserve all failures, never replace a member",
+  "hashes": "sha256 raw file bytes for manifests, protocols, binaries and oracles; header context is sha256 of UTF8 sorted compact JSON (ensure_ascii=true)"
+}
