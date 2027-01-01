@@ -1,0 +1,106 @@
+name: M13 cache latency (hosted smoke, not gate)
+
+on:
+  pull_request:
+    types: [synchronize]
+    branches: [dot/m13-120]
+    paths: ['.github/workflows/m13-cache-latency-smoke.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m13-cache-latency-smoke-139
+  cancel-in-progress: false
+
+jobs:
+  release-profile-smoke:
+    if: github.run_attempt == 1 && github.event.pull_request.number == 139 && github.head_ref == 'dot/m13-131' && github.event.pull_request.head.repo.full_name == github.repository
+    name: Two pinned release CLIs / shared x86-64 smoke (1+2 pairs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      RUSTUP_TOOLCHAIN: '1.101.0'
+      HISTORICAL_SHA: f355b280d8d1e2618ce0884a8791224009fdbb82
+      CORRECT_SHA: 2e5c01720329fa67b04267f774e1fd6f27f65419
+      REVIEWED_RUNNER_SHA: 34c4cfd6c0ff3e4c54c324f9d4a9e67c17299a67
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: One-shot guard for the reviewed runner
+        id: once
+        run: |
+          if [ "$(git rev-parse HEAD^)" = "$REVIEWED_RUNNER_SHA" ]; then
+            echo 'execute=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Skipping: this run is authorized only immediately after the reviewed runner commit.'
+          fi
+      - name: Verify reviewed runner and prepare exact source trees
+        if: steps.once.outputs.execute == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/cache-latency-diagnostic"
+          printf 'workflow_head=%s\nhistorical=%s\ncorrect_and_candidate=%s\nreviewed_runner=%s\n' \
+            "$(git rev-parse HEAD)" "$HISTORICAL_SHA" "$CORRECT_SHA" "$REVIEWED_RUNNER_SHA" \
+            > "$RUNNER_TEMP/cache-latency-diagnostic/workflow.txt"
+          git diff --exit-code "$REVIEWED_RUNNER_SHA" -- \
+            bench/evidence/cache_latency.py bench/evidence/cache_latency_v1.json \
+            bench/evidence/tests/test_cache_latency.py
+          git worktree add --detach "$RUNNER_TEMP/historical" "$HISTORICAL_SHA"
+          git worktree add --detach "$RUNNER_TEMP/correct" "$CORRECT_SHA"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustc --version
+          cargo --version
+          clang-18 --version
+          python3 --version
+      - name: Verify Python oracle and replay tests without release builds
+        if: steps.once.outputs.execute == 'true'
+        run: python3 -B -m unittest discover -s bench/evidence/tests -p 'test_cache_latency.py' -v
+      - name: Execute registered shared-host smoke (never full mode)
+        if: steps.once.outputs.execute == 'true'
+        timeout-minutes: 43
+        run: |
+          python3 -B -m bench.evidence.cache_latency run \
+            --mode smoke --host-class shared \
+            --historical-tree "$RUNNER_TEMP/historical" \
+            --correct-tree "$RUNNER_TEMP/correct" \
+            --out "$RUNNER_TEMP/cache-latency-diagnostic/evidence"
+      - name: Inspect actual result and replay without rebuilding
+        if: always() && steps.once.outputs.execute == 'true'
+        run: |
+          p="$RUNNER_TEMP/cache-latency-diagnostic/evidence"
+          if [ -f "$p/manifest.json" ]; then
+            cat "$p/manifest.json"
+          fi
+          if [ -f "$p/summary.json" ]; then
+            cat "$p/summary.json"
+          fi
+          python3 -B -m bench.evidence.cache_latency replay --out "$p"
+          python3 - "$p" <<'PY'
+          import json
+          from collections import Counter
+          from pathlib import Path
+          import sys
+          p = Path(sys.argv[1])
+          m = json.loads((p/"manifest.json").read_text())
+          s = json.loads((p/"summary.json").read_text())
+          rows = [json.loads(line) for line in (p/"samples.jsonl").read_text().splitlines()]
+          print("members by phase/valid/status:", Counter((r["phase"],r["ok"],r.get("cache_status"))
+                                                          for r in rows))
+          print("executed program exit/streams:", Counter((r.get("program",{}).get("exit"),
+                      r.get("program",{}).get("stdout_bytes"),r.get("program",{}).get("stderr_bytes"))
+                      for r in rows))
+          assert m["mode"] == "smoke" and m["host_class"] == "shared"
+          assert s["valid"] and not s["gate_eligible"] and len(rows) == 96
+          assert m["builds"]["correct"] == m["builds"]["candidate"]
+          PY
+      - name: Retain raw evidence, including failed rows
+        if: always() && steps.once.outputs.execute == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: m13-131-release-cache-latency-hosted-smoke
+          path: ${{ runner.temp }}/cache-latency-diagnostic
+          retention-days: 14
+          if-no-files-found: error
