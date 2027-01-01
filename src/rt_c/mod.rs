@@ -68,12 +68,13 @@ pub(crate) fn runtime_object(
     for arg in &args {
         field(&mut h, arg.as_bytes());
     }
-    job.identify(&mut h, &[(OUTPUT, 1)]);
+    let out_idx = job.output_index()?;
+    job.identify(&mut h, &[(out_idx, 1)]);
     // Includes (including transitive -include paths), macro expansions and the
     // effective SDK all contribute actual translation-unit bytes, not just filenames.
     field(
         &mut h,
-        &job.preprocessed_digest(LIBNOESIS_RT_C.as_bytes(), OUTPUT)?,
+        &job.preprocessed_digest(LIBNOESIS_RT_C.as_bytes(), out_idx)?,
     );
     let key = digest_to_hex(&h.finalize());
     let cache_dir = std::env::temp_dir().join("noesis_rt_cache");
@@ -101,7 +102,7 @@ pub(crate) fn runtime_object(
         std::process::id()
     ));
 
-    if let Err(err) = job.run(&[(OUTPUT, &tmp_obj)], Some(LIBNOESIS_RT_C.as_bytes())) {
+    if let Err(err) = job.run(&[(out_idx, &tmp_obj)], Some(LIBNOESIS_RT_C.as_bytes())) {
         let _ = fs::remove_file(&tmp_obj);
         return Err(err);
     }

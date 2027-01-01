@@ -72,6 +72,17 @@ fn legacy_executable_entry_not_reused() {
         .with_remote(remote);
     let warm = peer.compile_nir_cached(&nir, &opts, None).unwrap();
     assert!(warm.hit && warm.from_remote);
+    // Raw maintenance must work without reconstructing a provenance-rich key.
+    let exact = &local_result.artifact.cache_key;
+    assert_eq!(
+        local.get_by_cache_key(exact).unwrap(),
+        Some(local_result.artifact.clone())
+    );
+    assert_eq!(local.get(&key).unwrap(), Some(legacy.clone()));
+    assert!(local.evict_by_cache_key(exact).unwrap());
+    assert!(local.get_by_cache_key(exact).unwrap().is_none());
+    assert!(local.evict(&key).unwrap());
+    assert!(local.get(&key).unwrap().is_none());
 }
 
 fn path_tool(name: &str) -> PathBuf {
@@ -372,7 +383,22 @@ fn linker_runpath_environment_changes_executable() {
             .map(str::to_owned);
         (key, runpath)
     };
-    let a = "/noesis-fixture/a";
+    let plain_driver = fs::read_to_string(dir.join("clang-18")).unwrap();
+    wrapper(
+        &dir.join("clang-18"),
+        &plain_driver.replace(
+            " \"--ld-path=",
+            " -Wl,-rpath,noesis-executable-output \"--ld-path=",
+        ),
+    );
+    let literal = run(None, true);
+    assert_eq!(
+        literal,
+        ("off".into(), Some("noesis-executable-output".into())),
+        "literal linker argument was replaced as an output slot"
+    );
+    wrapper(&dir.join("clang-18"), &plain_driver);
+    let a = "noesis-executable-output";
     let b = "/noesis-fixture/b";
     let actual = [
         run(Some(a), false),
@@ -489,4 +515,40 @@ fn explicit_link_input_changes_and_script_fails_closed() {
     let result = cli(true);
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("linker argument"));
+    let body = fs::read_to_string(&driver).unwrap();
+    wrapper(
+        &driver,
+        &body.replace("-Xlinker marker.o", "-L. -l:marker.o"),
+    );
+    cc(17);
+    let named_a = cli(false);
+    cc(29);
+    let named_b = cli(false);
+    fs::remove_file(dir.join("marker.o")).unwrap();
+    let missing = cli(false);
+    for out in [named_a, named_b, missing] {
+        assert!(
+            !out.status.success(),
+            "explicit project library/search recipe accepted"
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("library"));
+    }
+}
+
+#[test]
+fn memory_only_query_revalidates_without_relinking_unchanged_recipe() {
+    use noesis::incremental::QueryDb;
+    let mut db = QueryDb::new().with_build_options(LlvmBuildOptions::for_target(
+        TargetTriple::X86_64Linux,
+        CrateType::Bin,
+    ));
+    db.set_module_source("probe", SOURCE);
+    let first = db.compile_obj("probe").unwrap();
+    let second = db.compile_obj("probe").unwrap();
+    assert_eq!(first.cache_key, second.cache_key);
+    assert_eq!(
+        db.llvm_compile_count(),
+        1,
+        "unchanged recipe was linked twice"
+    );
 }

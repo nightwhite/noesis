@@ -724,12 +724,24 @@ impl ContentCache {
     ///   truncated, or missing (incrementing `stats.corruptions_detected`).
     pub fn get(&mut self, key: &ArtifactKey) -> Result<Option<CachedArtifact>, CacheError> {
         let key_hex = key.cache_key_hex();
-        self.get_named(key, key_hex)
+        self.get_named(Some(key), key_hex)
+    }
+
+    /// Reads a raw entry by its exact returned 64-hex key, including a prepared
+    /// executable. This verifies stored bytes, not the active compiler's provenance.
+    /// Use compile_nir_cached to request an executable matching current build inputs.
+    pub fn get_by_cache_key(
+        &mut self,
+        cache_key: &str,
+    ) -> Result<Option<CachedArtifact>, CacheError> {
+        let norm = normalize_blake3_hex(cache_key)
+            .ok_or_else(|| CacheError::InvalidKey(cache_key.into()))?;
+        self.get_named(None, norm)
     }
 
     fn get_named(
         &mut self,
-        key: &ArtifactKey,
+        key: Option<&ArtifactKey>,
         key_hex: String,
     ) -> Result<Option<CachedArtifact>, CacheError> {
         let dir = self.entry_dir(&key_hex)?;
@@ -740,11 +752,12 @@ impl ContentCache {
 
         match self.read_and_verify_entry(&dir, &key_hex) {
             Ok(artifact) => {
-                if artifact.semantic_hash != key.semantic_hash
-                    || artifact.crate_type != key.crate_type
-                    || artifact.opt_level != key.opt_level
-                    || artifact.target != key.target_triple.triple_str()
-                {
+                if key.is_some_and(|key| {
+                    artifact.semantic_hash != key.semantic_hash
+                        || artifact.crate_type != key.crate_type
+                        || artifact.opt_level != key.opt_level
+                        || artifact.target != key.target_triple.triple_str()
+                }) {
                     self.stats.corruptions_detected += 1;
                     return Err(CacheError::CorruptedEntry {
                         cache_key: key_hex,
@@ -796,10 +809,11 @@ impl ContentCache {
 
     /// Removes a cached entry from local disk, returning `true` if an entry existed.
     pub fn evict(&mut self, key: &ArtifactKey) -> Result<bool, CacheError> {
-        self.evict_named(&key.cache_key_hex())
+        self.evict_by_cache_key(&key.cache_key_hex())
     }
 
-    fn evict_named(&mut self, key_hex: &str) -> Result<bool, CacheError> {
+    /// Evicts an exact opaque cache key. Tuple-based evict retains historical v1 semantics.
+    pub fn evict_by_cache_key(&mut self, key_hex: &str) -> Result<bool, CacheError> {
         let dir = self.entry_dir(key_hex)?;
         if !dir.exists() {
             return Ok(false);
@@ -863,7 +877,7 @@ impl ContentCache {
         let mut rebuilt_after_corruption = false;
 
         // 1. Try local disk cache first
-        match self.get_named(&key, key_hex.clone()) {
+        match self.get_named(Some(&key), key_hex.clone()) {
             Ok(Some(artifact)) => {
                 if let Some(dest) = out_path {
                     materialize_artifact(dest, &artifact.artifact_bytes, artifact.crate_type)?;
@@ -879,7 +893,7 @@ impl ContentCache {
             Ok(None) => {}
             Err(CacheError::CorruptedEntry { .. }) => {
                 rebuilt_after_corruption = true;
-                let _ = self.evict_named(&key_hex);
+                let _ = self.evict_by_cache_key(&key_hex);
             }
             Err(e) => return Err(e),
         }

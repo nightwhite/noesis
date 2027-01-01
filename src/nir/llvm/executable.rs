@@ -16,6 +16,7 @@ pub(crate) struct Executable {
     driver: Tool,
     codegen: Job,
     linker: Job,
+    link_object: usize,
     digest: [u8; 32],
 }
 impl Executable {
@@ -64,9 +65,7 @@ impl Executable {
         field(&mut h, b"bin");
         field(&mut h, &blake3_256(emitted.llvm_ir.as_bytes()));
         driver.identify(&mut h);
-        let mut slots = vec![(obj, 1), (OUT, 2)];
         if let Some((path, id)) = &runtime {
-            slots.push((rt_path.unwrap(), 3));
             field(&mut h, b"runtime");
             field(&mut h, id.as_bytes());
             let bytes = fs::read(path)
@@ -77,14 +76,18 @@ impl Executable {
         }
         // clang's expanded cc1 contains effective -target-cpu / -target-feature; the
         // linker command contains ordered startup objects, search paths and flags.
-        codegen.identify(&mut h, &slots);
-        linker.bind_link_inputs(&mut h, &slots)?;
+        codegen.identify(&mut h, &[(codegen.output_index()?, 1)]);
+        let platform_dirs = codegen
+            .tool
+            .platform_library_dirs(opts.target.triple.triple_str())?;
+        let (link_object, slots) = linker.bind_link_inputs(&mut h, obj, rt_path, &platform_dirs)?;
         linker.identify(&mut h, &slots);
         Ok(Self {
             emitted,
             driver,
             codegen,
             linker,
+            link_object,
             digest: h.finalize(),
         })
     }
@@ -101,10 +104,17 @@ impl Executable {
         }
         let tmp = Scratch::new()?;
         let object = tmp.0.join("module.o");
-        let substitutions = [(self.codegen.output_arg()?, object.as_path()), (OUT, out)];
-        self.codegen
-            .run(&substitutions, Some(self.emitted.llvm_ir.as_bytes()))?;
-        self.linker.run(&substitutions, None)?;
+        self.codegen.run(
+            &[(self.codegen.output_index()?, object.as_path())],
+            Some(self.emitted.llvm_ir.as_bytes()),
+        )?;
+        self.linker.run(
+            &[
+                (self.link_object, object.as_path()),
+                (self.linker.output_index()?, out),
+            ],
+            None,
+        )?;
         let output_bytes = fs::metadata(out)
             .map_err(|e| LlvmError::Io(e.to_string()))?
             .len() as usize;

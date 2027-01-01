@@ -82,6 +82,24 @@ impl Tool {
         field(h, &self.digest);
     }
 
+    pub fn platform_library_dirs(&self, target: &str) -> Result<Vec<PathBuf>, LlvmError> {
+        // Ask the resolved frontend, not a wrapping driver supplying project -L flags.
+        let out = Command::new(&self.path)
+            .arg(format!("--target={target}"))
+            .arg("-print-search-dirs")
+            .env_remove("LIBRARY_PATH")
+            .output()
+            .map_err(|e| unavailable(e.to_string()))?;
+        let report = std::str::from_utf8(&out.stdout)
+            .map_err(|_| unavailable("non UTF-8 compiler library directories"))?;
+        let dirs = report
+            .lines()
+            .find_map(|line| line.strip_prefix("libraries: ="))
+            .filter(|_| out.status.success())
+            .ok_or_else(|| unavailable("cannot resolve default platform library directories"))?;
+        Ok(env::split_paths(dirs).filter(|p| p.is_absolute()).collect())
+    }
+
     pub fn jobs(&self, args: &[String]) -> Result<Vec<Job>, LlvmError> {
         let out = Command::new(&self.path)
             .arg("-###")
@@ -160,8 +178,10 @@ impl Job {
     pub fn bind_link_inputs(
         &mut self,
         h: &mut Blake3Hasher,
-        slots: &[(&str, u8)],
-    ) -> Result<(), LlvmError> {
+        object: &str,
+        runtime: Option<&str>,
+        platform_dirs: &[PathBuf],
+    ) -> Result<(usize, Vec<(usize, u8)>), LlvmError> {
         for name in [
             "LD_RUN_PATH",
             "LD_LIBRARY_PATH",
@@ -180,20 +200,68 @@ impl Job {
             }
             self.env.push((name, value));
         }
-        let mut args = self.args.iter();
-        while let Some(arg) = args.next() {
-            if slots.iter().any(|(p, _)| p == arg) {
+        let mut args = self.args.iter().enumerate();
+        let mut slots = vec![(self.output_index()?, 2)];
+        let mut generated = None;
+        let mut saw_runtime = false;
+        while let Some((idx, arg)) = args.next() {
+            if let Some((kind, suffix)) = arg
+                .strip_prefix("-L")
+                .map(|v| ('L', v))
+                .or_else(|| arg.strip_prefix("-l").map(|v| ('l', v)))
+            {
+                let val = if suffix.is_empty() {
+                    args.next()
+                        .map(|(_, v)| v.as_str())
+                        .ok_or_else(|| unavailable("missing library argument"))?
+                } else {
+                    suffix
+                };
+                if kind == 'l' {
+                    if !matches!(val, "c" | "m" | "gcc" | "gcc_s" | "gcc_eh" | "unwind") {
+                        return Err(unavailable(format!("unsupported explicit library request `{val}` (not a default platform runtime)")));
+                    }
+                } else {
+                    // No -L. or -L<project>, even for a familiar library basename.
+                    let p = Path::new(val);
+                    if !p.is_absolute() || !platform_dirs.iter().any(|d| d == p) {
+                        return Err(unavailable(format!(
+                            "unsupported explicit library search directory `{val}`"
+                        )));
+                    }
+                }
                 continue;
             }
-            match arg.as_str(){
-                // These consume an argument but not a project file.
-                "-o"|"-m"|"-z"|"-dynamic-linker"|"--dynamic-linker"|"-L"|"-l"|"-rpath"|"--rpath"|"--hash-style" => {
-                    args.next().ok_or_else(||unavailable("missing linker argument value"))?; continue;
-                },
-                "-pie"|"-no-pie"|"--pie"|"--eh-frame-hdr"|"--build-id"|"--as-needed"|"--no-as-needed"|"-Bstatic"|"-Bdynamic"|"--start-group"|"--end-group"|"--push-state"|"--pop-state"|"-static"|"--gc-sections"|"--no-gc-sections"|"-s"|"-export-dynamic"|"--export-dynamic"|"-X" => continue,
-                _ if ["-L","-l","--hash-style=","--build-id=","--sysroot=","--rpath="].iter().any(|p|arg.starts_with(p))=>continue,
-                _ if arg.starts_with('-') || arg.starts_with('@')=>return Err(unavailable(format!("unsupported linker argument `{arg}` (file/script provenance not established)"))),
-                _=>{}
+            match arg.as_str() {
+                "-o" | "-m" | "-z" | "-dynamic-linker" | "--dynamic-linker"
+                | "-rpath" | "--rpath" | "--hash-style" => {
+                    args.next().ok_or_else(||unavailable("missing linker argument value"))?;
+                    continue;
+                }
+                "-pie" | "-no-pie" | "--pie" | "--eh-frame-hdr" | "--build-id" | "--as-needed"
+                | "--no-as-needed" | "-Bstatic" | "-Bdynamic" | "--start-group" | "--end-group"
+                | "--push-state" | "--pop-state" | "-static" | "--gc-sections" | "--no-gc-sections"
+                | "-s" | "-export-dynamic" | "--export-dynamic" | "-X" => continue,
+                _ if ["--hash-style=","--build-id=","--rpath="]
+                    .iter().any(|p|arg.starts_with(p)) => continue,
+                _ if arg.starts_with('-') || arg.starts_with('@') => return Err(unavailable(
+                    format!("unsupported linker argument `{arg}` (file/script provenance not established)"))),
+                _ => {}
+            }
+            if arg == object {
+                if generated.replace(idx).is_some() {
+                    return Err(unavailable("ambiguous object input"));
+                }
+                slots.push((idx, 1));
+                continue;
+            }
+            if runtime == Some(arg.as_str()) {
+                if saw_runtime {
+                    return Err(unavailable("ambiguous runtime input"));
+                }
+                saw_runtime = true;
+                slots.push((idx, 3));
+                continue;
             }
             // Positional objects/ordinary archives are explicit inputs, not just
             // paths. Scripts and thin archives may reference other files.
@@ -209,10 +277,16 @@ impl Job {
             field(h, arg.as_bytes());
             field(h, &crate::nir::blake3_256(&b));
         }
-        Ok(())
+        if runtime.is_some() != saw_runtime {
+            return Err(unavailable("missing linked runtime input"));
+        }
+        Ok((
+            generated.ok_or_else(|| unavailable("missing codegen object input"))?,
+            slots,
+        ))
     }
 
-    pub fn preprocessed_digest(&self, source: &[u8], output: &str) -> Result<[u8; 32], LlvmError> {
+    pub fn preprocessed_digest(&self, source: &[u8], output: usize) -> Result<[u8; 32], LlvmError> {
         let mut preprocess = self.clone();
         let emit = preprocess
             .args
@@ -229,11 +303,14 @@ impl Job {
     }
 
     pub fn output_arg(&self) -> Result<&str, LlvmError> {
+        Ok(&self.args[self.output_index()?])
+    }
+    pub fn output_index(&self) -> Result<usize, LlvmError> {
         let mut paths = self
             .args
             .windows(2)
-            .filter(|p| p[0] == "-o")
-            .map(|p| p[1].as_str());
+            .enumerate()
+            .filter_map(|(idx, p)| (p[0] == "-o").then_some(idx + 1));
         let path = paths
             .next()
             .ok_or_else(|| unavailable("clang job has no output"))?;
@@ -242,11 +319,11 @@ impl Job {
         }
         Ok(path)
     }
-    pub fn identify(&self, h: &mut Blake3Hasher, paths: &[(&str, u8)]) {
+    pub fn identify(&self, h: &mut Blake3Hasher, paths: &[(usize, u8)]) {
         self.tool.identify(h);
         field(h, &(self.args.len() as u64).to_le_bytes());
-        for a in &self.args {
-            if let Some((_, slot)) = paths.iter().find(|(p, _)| p == a) {
+        for (idx, a) in self.args.iter().enumerate() {
+            if let Some((_, slot)) = paths.iter().find(|(p, _)| *p == idx) {
                 field(h, &[*slot]);
             } else {
                 field(h, &[0]);
@@ -254,7 +331,7 @@ impl Job {
             }
         }
     }
-    pub fn run(&self, paths: &[(&str, &Path)], input: Option<&[u8]>) -> Result<(), LlvmError> {
+    pub fn run(&self, paths: &[(usize, &Path)], input: Option<&[u8]>) -> Result<(), LlvmError> {
         let mut cmd = Command::new(&self.tool.path);
         for (k, v) in &self.env {
             if let Some(value) = v {
@@ -263,8 +340,8 @@ impl Job {
                 cmd.env_remove(k);
             }
         }
-        for a in &self.args {
-            if let Some((_, p)) = paths.iter().find(|(p, _)| p == a) {
+        for (idx, a) in self.args.iter().enumerate() {
+            if let Some((_, p)) = paths.iter().find(|(p, _)| *p == idx) {
                 cmd.arg(p);
             } else {
                 cmd.arg(a);

@@ -1268,10 +1268,24 @@ impl QueryDb {
                 .join(format!("noesis_qdb_{}_{seq}.{suffix}", std::process::id()));
             let mut cache_key = artifact_key.cache_key_hex();
             let build_res = if opts.crate_type == CrateType::Bin {
-                crate::nir::llvm::executable::Executable::prepare(nir, &opts).and_then(|r| {
-                    cache_key = r.cache_key(&cache_key);
-                    r.build(&opts, &tmp_path)
-                })
+                let recipe = crate::nir::llvm::executable::Executable::prepare(nir, &opts)
+                    .map_err(|e| QueryError::CompileFailed {
+                        module: module.to_owned(),
+                        message: e.to_string(),
+                    })?;
+                cache_key = recipe.cache_key(&cache_key);
+                if let Some(memo) = self.obj_memos.get_mut(module) {
+                    if memo.value.cache_key == cache_key
+                        && memo.value.semantic_hash == semantic_hash
+                    {
+                        memo.verified_at = current_rev;
+                        memo.dependencies = deps;
+                        self.stats.cache_misses -= 1;
+                        self.stats.cache_hits += 1;
+                        return Ok(memo.changed_at);
+                    }
+                }
+                recipe.build(&opts, &tmp_path)
             } else {
                 compile_nir_llvm(nir, &opts, &tmp_path)
             }
