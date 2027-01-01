@@ -7,7 +7,7 @@
 //!    persistent ACID `NoesisKV`, and live POSIX HTTP/1.1 into an independent native binary.
 //! 2. The standalone OS binary runs with ZERO `noesis` host process, serves live HTTP
 //!    `GET /health`, `POST /api/quote`, `PUT/GET/DELETE /api/kv/<key>`, shuts down cleanly on
-//!    `POST /shutdown` with exit code `0`, and persists KV data across full OS process restart!
+//!    `POST /shutdown` with exit code `0`, and persists KV data across a graceful process restart.
 //! 3. Live 500-request throughput & p50/p99 latency benchmark against the independent binary.
 //! 4. `noesis bind examples/pure_noe_server/contract.noe --lang ts` generates strict TypeScript
 //!    contracts & `client.mjs` passing `node --check`.
@@ -62,7 +62,14 @@ fn spawn_pure_noe_server(
     exe: &Path,
     db_path: &Path,
 ) -> (Child, u16, BufReader<std::process::ChildStdout>) {
-    let mut child = Command::new(exe)
+    spawn_server_command(Command::new(exe), db_path)
+}
+
+fn spawn_server_command(
+    mut command: Command,
+    db_path: &Path,
+) -> (Child, u16, BufReader<std::process::ChildStdout>) {
+    let mut child = command
         .arg(db_path.to_str().unwrap())
         .arg("0")
         .stdout(Stdio::piped())
@@ -97,7 +104,8 @@ fn m12_5_pure_noe_standalone_backend_service_persistence_benchmark_and_ts_contra
     let db_path = work.join("orders.nkv");
     let ts_out = work.join("ts_contract");
 
-    // 1. Compile 100% pure-`.noe` server into a standalone native executable via `noesis build`!
+    // 1. Compile a fresh standalone native executable from the candidate compiler.
+    // Runtime regressions must not reuse linked artifacts from another compiler build.
     let t_build = Instant::now();
     let build = Command::new(bin)
         .args([
@@ -107,6 +115,7 @@ fn m12_5_pure_noe_standalone_backend_service_persistence_benchmark_and_ts_contra
             "llvm",
             "--crate-type",
             "bin",
+            "--no-cache",
             "-o",
             exe.to_str().unwrap(),
         ])
@@ -172,15 +181,21 @@ fn m12_5_pure_noe_standalone_backend_service_persistence_benchmark_and_ts_contra
         "expected LIFO defer shutdown log, got: {rest1}"
     );
 
-    // 3. Launch Process #2 on the SAME `.nkv` file: prove crash/restart ACID durability + benchmark!
+    // 3. Launch Process #2 on the SAME `.nkv` file: verify graceful process restart persistence, then benchmark.
     let (mut child2, port2, mut reader2) = spawn_pure_noe_server(&exe, &db_path);
 
     let (st, body) = http_req(port2, "GET", "/api/kv/order:42", "");
-    assert_eq!(st, 200, "persisted key must survive full OS restart!");
+    assert_eq!(
+        st, 200,
+        "persisted key must survive graceful process restart"
+    );
     assert_eq!(body, "status=paid;total=145");
 
     let (st, _) = http_req(port2, "GET", "/api/kv/temp", "");
-    assert_eq!(st, 404, "deleted key must remain deleted after OS restart!");
+    assert_eq!(
+        st, 404,
+        "deleted key must remain deleted after graceful process restart"
+    );
 
     // Live 500-request throughput & p50/p99 latency benchmark against standalone pure-`.noe` binary!
     const N_REQS: usize = 500;
@@ -251,4 +266,251 @@ fn m12_5_pure_noe_standalone_backend_service_persistence_benchmark_and_ts_contra
     );
 
     let _ = fs::remove_dir_all(&work);
+}
+
+#[cfg(target_os = "linux")]
+struct WalServer(Child);
+#[cfg(target_os = "linux")]
+impl Drop for WalServer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+#[cfg(target_os = "linux")]
+impl WalServer {
+    fn kill_and_wait(&mut self) {
+        self.0.kill().unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(self.0.wait().unwrap().signal(), Some(9));
+    }
+    fn require_stopped(&mut self) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while self.0.try_wait().unwrap().is_none() {
+            assert!(
+                Instant::now() < until,
+                "server did not stop after a storage failure"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(self.0.wait().unwrap().code(), Some(1));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn build_wal_http_fixture(exe: &Path, shim: &Path) {
+    // The persistent executable cache can outlive the embedded C runtime.
+    // Exercise this compiler's linked runtime, not a previously cached executable.
+    let build = Command::new(env!("CARGO_BIN_EXE_noesis"))
+        .args([
+            "build",
+            "examples/pure_noe_server/main.noe",
+            "--backend",
+            "llvm",
+            "--crate-type",
+            "bin",
+            "--no-cache",
+            "-o",
+        ])
+        .arg(exe)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(Command::new("cc")
+        .args([
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fPIC",
+            "-shared",
+            "tests/fixtures/m13_wal/io_fault.c",
+            "-o"
+        ])
+        .arg(shim)
+        .status()
+        .unwrap()
+        .success());
+}
+
+// SIGKILL tests process death only; the host, filesystem and caches survive.
+#[cfg(target_os = "linux")]
+#[test]
+fn wal_http_status_and_process_kill() {
+    let dir = fresh_dir("wal_kill");
+    let exe = dir.join("server");
+    let db = dir.join("store.nkv");
+    let shim = dir.join("io_fault.so");
+    let events = dir.join("events");
+    build_wal_http_fixture(&exe, &shim);
+    let spawn = |fault: Option<&str>| {
+        let mut command = Command::new(&exe);
+        if let Some(mode) = fault {
+            command
+                .env("LD_PRELOAD", &shim)
+                .env("M13_WAL_PATH", &db)
+                .env("M13_WAL_EVENTS", &events)
+                .env("M13_WAL_FAULT", mode);
+        }
+        let (child, port, stdout) = spawn_server_command(command, &db);
+        (WalServer(child), port, stdout)
+    };
+    let get = |port: u16, path: &str| http_req(port, "GET", path, "");
+    let key = "/api/kv/keep";
+    let gone = "/api/kv/gone";
+    let (mut child, port, _stdout) = spawn(None);
+    assert_eq!(http_req(port, "PUT", key, "before").0, 200);
+    assert_eq!(http_req(port, "PUT", gone, "remove").0, 200);
+    assert_eq!(
+        http_req(port, "DELETE", gone, ""),
+        (200, r#"{"ok":true,"deleted":1}"#.into())
+    );
+    assert_eq!(
+        http_req(port, "DELETE", gone, ""),
+        (200, r#"{"ok":true,"deleted":0}"#.into())
+    );
+    child.kill_and_wait();
+
+    // Public 0/1 DELETE and 0/-1 PUT have no "rollback indeterminate" status.
+    // This single-writer service conservatively stops on any unconfirmed change.
+    for (method, body) in [("PUT", "after"), ("DELETE", "")] {
+        fs::write(&events, b"").unwrap();
+        let (mut child, port, _stdout) = spawn(Some("full"));
+        assert_eq!(get(port, key), (200, "before".into()));
+        assert_eq!(get(port, gone).0, 404);
+        assert!(get(port, "/health").1.contains(r#""kv_keys":1"#));
+        let result = http_req(port, method, key, body);
+        assert_eq!(fs::read(&events).unwrap(), b"F", "WAL fault did not fire");
+        assert_eq!(
+            result,
+            (503, r#"{"error":"storage_outcome_unknown"}"#.into())
+        );
+        child.require_stopped();
+    }
+    let (mut child, port, _stdout) = spawn(None);
+    assert_eq!(get(port, key), (200, "before".into()));
+    assert!(get(port, "/health").1.contains(r#""kv_keys":1"#));
+    child.kill_and_wait();
+
+    fs::write(&events, b"").unwrap();
+    let (mut child, port, _stdout) = spawn(Some("sync-truncate"));
+    assert_eq!(
+        http_req(port, "PUT", "/api/kv/ambiguous", "maybe"),
+        (503, r#"{"error":"storage_outcome_unknown"}"#.into())
+    );
+    assert_eq!(fs::read(&events).unwrap(), b"YT");
+    child.require_stopped();
+    let (mut child, port, _stdout) = spawn(None);
+    assert_eq!(get(port, key), (200, "before".into()));
+    // No assertion about the key whose sync and rollback failed.
+    child.kill_and_wait();
+
+    // An unsuccessful open/recovery must not turn the entire database into apparent 404s.
+    let mut startup = WalServer(
+        Command::new(&exe)
+            .arg(&dir)
+            .arg("0")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    startup.require_stopped();
+    let mut stdout = String::new();
+    startup
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    assert!(
+        stdout.trim().is_empty(),
+        "published port or success output despite failed open"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// These use glibc's malloc entry point in the test-only LD_PRELOAD fixture.
+// The C signatures still alias null/absent and allocation error; the service
+// must not misrepresent either failed allocation as success or a missing key.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn wal_http_allocation_failure(method: &str, fail_key_copy: bool) {
+    let dir = fresh_dir("wal_read_alloc");
+    let exe = dir.join("server");
+    let db = dir.join("store.nkv");
+    let shim = dir.join("io_fault.so");
+    let events = dir.join("events");
+    build_wal_http_fixture(&exe, &shim);
+
+    // The runtime allocates len+1 for the NUL-terminated copy. These unique
+    // lengths differ from the path, method, empty body and routing strings,
+    // so the armed size fails only the intended allocation.
+    let key = "k".repeat(47);
+    let val = "v".repeat(79);
+    let route = format!("/api/kv/{key}");
+    let fail_size = if fail_key_copy {
+        key.len() + 1
+    } else {
+        val.len() + 1
+    };
+
+    let (child, port, _stdout) = spawn_pure_noe_server(&exe, &db);
+    let mut healthy = WalServer(child);
+    assert_eq!(http_req(port, "PUT", &route, &val).0, 200);
+    healthy.kill_and_wait();
+    let original_wal = fs::read(&db).unwrap();
+
+    let mut command = Command::new(&exe);
+    command
+        .env("LD_PRELOAD", &shim)
+        .env("M13_WAL_PATH", &db)
+        .env("M13_WAL_EVENTS", &events)
+        .env("M13_WAL_FAULT", "allocation")
+        .env("M13_WAL_ALLOC_SIZE", fail_size.to_string());
+    let (child, port, _stdout) = spawn_server_command(command, &db);
+    let mut injected = WalServer(child);
+    let response = http_req(port, method, &route, "");
+    assert_eq!(
+        fs::read(&events).unwrap(),
+        b"A",
+        "target allocation fault did not fire"
+    );
+    assert_eq!(
+        response,
+        (503, r#"{"error":"storage_resource_failed"}"#.into())
+    );
+    injected.require_stopped();
+
+    assert_eq!(
+        fs::read(&db).unwrap(),
+        original_wal,
+        "resource failure modified committed WAL"
+    );
+    let (child, port, _stdout) = spawn_pure_noe_server(&exe, &db);
+    let mut healthy = WalServer(child);
+    assert_eq!(http_req(port, "GET", &route, ""), (200, val));
+    assert_eq!(http_req(port, "GET", "/api/kv/not_present", "").0, 404);
+    assert!(http_req(port, "GET", "/health", "")
+        .1
+        .contains(r#""kv_keys":1"#));
+    healthy.kill_and_wait();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn wal_http_key_slice_failure_is_not_delete_success() {
+    wal_http_allocation_failure("DELETE", true);
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn wal_http_value_copy_failure_is_not_missing() {
+    wal_http_allocation_failure("GET", false);
 }

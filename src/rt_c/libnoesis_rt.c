@@ -924,6 +924,7 @@ typedef struct {
     size_t cap;
     size_t len;
     size_t used;
+    bool write_poisoned; /* rollback could not be confirmed; reopen before writing */
 } NoesisKvStore;
 
 static NoesisKvStore *kv_get_ptr(int64_t h) {
@@ -972,72 +973,57 @@ static NoesisKvEntry *kv_find(NoesisKvStore *kv, const uint8_t *key, size_t key_
     return NULL;
 }
 
-static bool kv_mem_put(NoesisKvStore *kv, const uint8_t *key, size_t key_len, const uint8_t *val, size_t val_len) {
-    if (kv->cap == 0) {
-        if (!kv_rehash(kv, 16u)) {
-            return false;
-        }
-    } else if ((kv->used + 1u) * 10u >= kv->cap * 7u) {
-        size_t next_cap = (kv->len * 2u >= kv->cap) ? (kv->cap * 2u) : kv->cap;
-        if (!kv_rehash(kv, next_cap)) {
-            return false;
-        }
-    }
-    uint64_t hash = fnv1a_64(key, key_len);
-    size_t mask = kv->cap - 1u;
-    size_t slot = (size_t)(hash & mask);
-    size_t first_tomb = SIZE_MAX;
+/* Rehash may relocate the table but cannot change its logical contents.
+ * Reserve/copy everything needed before attempting the WAL append. */
+typedef struct {
+    NoesisKvEntry *slot;
+    NoesisKvEntry entry;
+} KvPreparedPut;
 
-    for (size_t probe = 0; probe < kv->cap; probe++) {
-        NoesisKvEntry *e = &kv->entries[slot];
-        if (e->state == MAP_EMPTY) {
-            size_t dst = first_tomb != SIZE_MAX ? first_tomb : slot;
-            uint8_t *kcopy = (uint8_t *)malloc(key_len > 0 ? key_len : 1u);
-            uint8_t *vcopy = (uint8_t *)malloc(val_len > 0 ? val_len : 1u);
-            if (kcopy == NULL || vcopy == NULL) {
-                free(kcopy);
-                free(vcopy);
-                return false;
+static bool kv_prepare_put(NoesisKvStore *kv, const uint8_t *key, size_t key_len,
+                           const uint8_t *val, size_t val_len, KvPreparedPut *p) {
+    uint64_t hash = fnv1a_64(key, key_len);
+    p->slot = kv_find(kv, key, key_len, hash);
+    if (p->slot == NULL) {
+        if (kv->cap == 0 || kv->used + 1u >= kv->cap - kv->cap / 3u) {
+            size_t cap = kv->cap;
+            if (cap == 0) {
+                cap = 16u;
+            } else if (kv->len >= cap / 2u) {
+                if (cap > SIZE_MAX / 2u) return false;
+                cap *= 2u;
             }
-            if (key_len > 0) {
-                memcpy(kcopy, key, key_len);
-            }
-            if (val_len > 0) {
-                memcpy(vcopy, val, val_len);
-            }
-            if (kv->entries[dst].state == MAP_EMPTY) {
-                kv->used += 1u;
-            }
-            kv->entries[dst].key = kcopy;
-            kv->entries[dst].key_len = key_len;
-            kv->entries[dst].val = vcopy;
-            kv->entries[dst].val_len = val_len;
-            kv->entries[dst].hash = hash;
-            kv->entries[dst].state = MAP_OCCUPIED;
-            kv->len += 1u;
-            return true;
+            if (!kv_rehash(kv, cap)) return false;
         }
-        if (e->state == MAP_TOMBSTONE) {
-            if (first_tomb == SIZE_MAX) {
-                first_tomb = slot;
-            }
-        } else if (e->hash == hash && e->key_len == key_len &&
-                   (key_len == 0 || memcmp(e->key, key, key_len) == 0)) {
-            uint8_t *vcopy = (uint8_t *)malloc(val_len > 0 ? val_len : 1u);
-            if (vcopy == NULL) {
-                return false;
-            }
-            if (val_len > 0) {
-                memcpy(vcopy, val, val_len);
-            }
-            free(e->val);
-            e->val = vcopy;
-            e->val_len = val_len;
-            return true;
-        }
-        slot = (slot + 1u) & mask;
+        size_t slot = (size_t)hash & (kv->cap - 1u);
+        while (kv->entries[slot].state == MAP_OCCUPIED) slot = (slot + 1u) & (kv->cap - 1u);
+        p->slot = &kv->entries[slot];
+        p->entry.key = (uint8_t *)malloc(key_len ? key_len : 1u);
+        if (!p->entry.key) return false;
+        if (key_len) memcpy(p->entry.key, key, key_len);
     }
-    return false;
+    p->entry.val = (uint8_t *)malloc(val_len ? val_len : 1u);
+    if (!p->entry.val) {
+        free(p->entry.key);
+        return false;
+    }
+    if (val_len) memcpy(p->entry.val, val, val_len);
+    p->entry.hash = hash;
+    p->entry.key_len = key_len;
+    p->entry.val_len = val_len;
+    p->entry.state = MAP_OCCUPIED;
+    return true;
+}
+
+static void kv_publish_put(NoesisKvStore *kv, KvPreparedPut *p) {
+    if (p->slot->state == MAP_OCCUPIED) {
+        free(p->slot->val);
+        p->entry.key = p->slot->key;
+    } else {
+        if (p->slot->state == MAP_EMPTY) kv->used++;
+        kv->len++;
+    }
+    *p->slot = p->entry;
 }
 
 static int64_t kv_mem_del(NoesisKvStore *kv, const uint8_t *key, size_t key_len) {
@@ -1096,8 +1082,10 @@ static void ensure_parent_dirs(const char *path) {
     free(copy);
 }
 
-static bool kv_append_record(int fd, uint8_t op, const uint8_t *key, size_t key_len, const uint8_t *val, size_t val_len) {
-    if (key_len > UINT32_MAX || val_len > UINT32_MAX) {
+static bool kv_append_record(NoesisKvStore *kv, uint8_t op, const uint8_t *key, size_t key_len, const uint8_t *val, size_t val_len) {
+    if (key_len > UINT32_MAX || val_len > UINT32_MAX ||
+        key_len > SIZE_MAX - NKV_HEADER_LEN - 4u ||
+        val_len > SIZE_MAX - NKV_HEADER_LEN - 4u - key_len) {
         return false;
     }
     size_t body_len = NKV_HEADER_LEN + key_len + val_len;
@@ -1122,8 +1110,23 @@ static bool kv_append_record(int fd, uint8_t op, const uint8_t *key, size_t key_
     uint32_t crc = noesis_crc32(rec, body_len);
     write_u32_le(rec + body_len, crc);
 
-    bool ok = write_all_fd(fd, rec, total_len) && (fsync(fd) == 0);
+    int fd = kv->fd;
+    struct stat st;
+    off_t start = lseek(fd, 0, SEEK_CUR);
+    if (start < 0 || fstat(fd, &st) != 0 || start != st.st_size) {
+        kv->write_poisoned = true;
+        free(rec);
+        return false;
+    }
+    bool ok = write_all_fd(fd, rec, total_len) && fsync(fd) == 0;
     free(rec);
+    if (!ok) {
+        /* A full record may already be visible even though its sync failed.
+         * A later acknowledged record must never follow a torn/unknown tail. */
+        if (ftruncate(fd, start) != 0 || fsync(fd) != 0 || lseek(fd, start, SEEK_SET) != start) {
+            kv->write_poisoned = true;
+        }
+    }
     return ok;
 }
 #endif
@@ -1151,56 +1154,34 @@ int64_t noesis_kv_open(int64_t path_h) {
     kv->fd = fd;
 
     struct stat st;
-    if (fstat(fd, &st) == 0 && st.st_size > 0) {
-        size_t fsize = (size_t)st.st_size;
-        uint8_t *buf = (uint8_t *)malloc(fsize);
-        if (buf == NULL) {
-            (void)close(fd);
-            free(kv);
-            return 0;
-        }
-        size_t got = 0;
-        while (got < fsize) {
-            ssize_t n = read(fd, buf + got, fsize - got);
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                free(buf);
-                (void)close(fd);
-                free(kv);
-                return 0;
-            }
-            if (n == 0) {
-                break;
-            }
+    uint8_t *buf = NULL;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uintmax_t)st.st_size > SIZE_MAX) goto fail;
+    size_t extent = (size_t)st.st_size, pos = 0;
+    if (extent > 0) {
+        buf = (uint8_t *)malloc(extent);
+        if (!buf) goto fail;
+        for (size_t got = 0; got < extent; ) {
+            size_t count = extent - got;
+            if (count > (size_t)SSIZE_MAX) count = (size_t)SSIZE_MAX;
+            ssize_t n = read(fd, buf + got, count);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) goto fail; /* short read is not a valid torn-tail diagnosis */
             got += (size_t)n;
         }
-
-        size_t pos = 0;
-        while (pos + NKV_HEADER_LEN + 4u <= got) {
-            if (buf[pos] != 'N' || buf[pos + 1] != 'K' || buf[pos + 2] != 'V' || buf[pos + 3] != '1') {
-                break;
-            }
-            uint8_t op = buf[pos + 4];
-            size_t klen = (size_t)read_u32_le(buf + pos + 5);
-            size_t vlen = (size_t)read_u32_le(buf + pos + 9);
-            if (klen > got || vlen > got) {
-                break;
-            }
+        while (extent - pos >= NKV_HEADER_LEN + 4u) {
+            if (memcmp(buf + pos, "NKV1", 4) != 0) break;
+            uint8_t op = buf[pos + 4u];
+            size_t klen = read_u32_le(buf + pos + 5u), vlen = read_u32_le(buf + pos + 9u);
+            size_t remaining = extent - pos - NKV_HEADER_LEN - 4u;
+            if (klen > remaining || vlen > remaining - klen) break;
             size_t body_len = NKV_HEADER_LEN + klen + vlen;
-            if (body_len < NKV_HEADER_LEN || pos + body_len + 4u > got) {
-                break;
-            }
-            uint32_t expected_crc = read_u32_le(buf + pos + body_len);
-            uint32_t actual_crc = noesis_crc32(buf + pos, body_len);
-            if (actual_crc != expected_crc) {
-                break;
-            }
+            if (noesis_crc32(buf + pos, body_len) != read_u32_le(buf + pos + body_len)) break;
             const uint8_t *key = buf + pos + NKV_HEADER_LEN;
-            const uint8_t *val = buf + pos + NKV_HEADER_LEN + klen;
             if (op == NKV_OP_PUT) {
-                (void)kv_mem_put(kv, key, klen, val, vlen);
+                KvPreparedPut p = {0};
+                if (!kv_prepare_put(kv, key, klen, key + klen, vlen, &p)) goto fail;
+                kv_publish_put(kv, &p);
             } else if (op == NKV_OP_DEL) {
                 (void)kv_mem_del(kv, key, klen);
             } else {
@@ -1208,28 +1189,26 @@ int64_t noesis_kv_open(int64_t path_h) {
             }
             pos += body_len + 4u;
         }
-        free(buf);
-
-        if (pos < got) {
-            (void)ftruncate(fd, (off_t)pos);
-            (void)fsync(fd);
-        }
-        (void)lseek(fd, (off_t)pos, SEEK_SET);
+        if (pos < extent && (ftruncate(fd, (off_t)pos) != 0 || fsync(fd) != 0)) goto fail;
     }
-
+    if (lseek(fd, (off_t)pos, SEEK_SET) != (off_t)pos) goto fail;
     int64_t h = handle_alloc(NOESIS_KIND_KV, kv);
-    if (h == 0) {
-        (void)close(fd);
-        for (size_t i = 0; i < kv->cap; i++) {
-            if (kv->entries[i].state == MAP_OCCUPIED) {
-                free(kv->entries[i].key);
-                free(kv->entries[i].val);
-            }
-        }
-        free(kv->entries);
-        free(kv);
-    }
+    if (!h) goto fail;
+    free(buf);
     return h;
+
+fail:
+    free(buf);
+    (void)close(fd);
+    for (size_t i = 0; i < kv->cap; i++) {
+        if (kv->entries[i].state == MAP_OCCUPIED) {
+            free(kv->entries[i].key);
+            free(kv->entries[i].val);
+        }
+    }
+    free(kv->entries);
+    free(kv);
+    return 0;
 #endif
 }
 
@@ -1246,12 +1225,14 @@ int64_t noesis_kv_put(int64_t kvh, int64_t key_h, int64_t val_h) {
     if (kv == NULL || k == NULL || v == NULL) {
         return -1;
     }
-    if (!kv_append_record(kv->fd, NKV_OP_PUT, k->data, k->len, v->data, v->len)) {
+    KvPreparedPut p = {0};
+    if (kv->write_poisoned || !kv_prepare_put(kv, k->data, k->len, v->data, v->len, &p)) return -1;
+    if (!kv_append_record(kv, NKV_OP_PUT, k->data, k->len, v->data, v->len)) {
+        free(p.entry.key);
+        free(p.entry.val);
         return -1;
     }
-    if (!kv_mem_put(kv, k->data, k->len, v->data, v->len)) {
-        return -1;
-    }
+    kv_publish_put(kv, &p);
     return 0;
 #endif
 }
@@ -1291,9 +1272,9 @@ int64_t noesis_kv_del(int64_t kvh, int64_t key_h) {
     if (kv == NULL || k == NULL) {
         return 0;
     }
-    int64_t existed = kv_mem_del(kv, k->data, k->len);
-    (void)kv_append_record(kv->fd, NKV_OP_DEL, k->data, k->len, NULL, 0u);
-    return existed;
+    if (kv->write_poisoned || !kv_find(kv, k->data, k->len, fnv1a_64(k->data, k->len))) return 0;
+    if (!kv_append_record(kv, NKV_OP_DEL, k->data, k->len, NULL, 0u)) return 0;
+    return kv_mem_del(kv, k->data, k->len);
 #endif
 }
 
