@@ -1170,18 +1170,22 @@ impl QueryDb {
         stack: &mut Vec<QueryKey>,
     ) -> Result<Revision, QueryError> {
         let current_rev = self.revision;
-        if let Some(memo) = self.obj_memos.get(module) {
-            if memo.verified_at == current_rev {
-                self.stats.cache_hits += 1;
-                return Ok(memo.changed_at);
-            }
-            let deps = memo.dependencies.clone();
-            let verified_at = memo.verified_at;
-            if self.deps_unchanged(&deps, verified_at, stack)? {
-                let memo = self.obj_memos.get_mut(module).unwrap();
-                memo.verified_at = current_rev;
-                self.stats.cache_hits += 1;
-                return Ok(memo.changed_at);
+        // External executable toolchain inputs can change without a new source revision.
+        // Never let a revision-only memo bypass the persistent executable recipe.
+        if self.build_options.value.crate_type != CrateType::Bin {
+            if let Some(memo) = self.obj_memos.get(module) {
+                if memo.verified_at == current_rev {
+                    self.stats.cache_hits += 1;
+                    return Ok(memo.changed_at);
+                }
+                let deps = memo.dependencies.clone();
+                let verified_at = memo.verified_at;
+                if self.deps_unchanged(&deps, verified_at, stack)? {
+                    let memo = self.obj_memos.get_mut(module).unwrap();
+                    memo.verified_at = current_rev;
+                    self.stats.cache_hits += 1;
+                    return Ok(memo.changed_at);
+                }
             }
         }
 
@@ -1262,7 +1266,16 @@ impl QueryDb {
             let suffix = if ext.is_empty() { "bin" } else { ext };
             let tmp_path = std::env::temp_dir()
                 .join(format!("noesis_qdb_{}_{seq}.{suffix}", std::process::id()));
-            let build_res = compile_nir_llvm(nir, &opts, &tmp_path).map_err(|e| {
+            let mut cache_key = artifact_key.cache_key_hex();
+            let build_res = if opts.crate_type == CrateType::Bin {
+                crate::nir::llvm::executable::Executable::prepare(nir, &opts).and_then(|r| {
+                    cache_key = r.cache_key(&cache_key);
+                    r.build(&opts, &tmp_path)
+                })
+            } else {
+                compile_nir_llvm(nir, &opts, &tmp_path)
+            }
+            .map_err(|e| {
                 let _ = fs::remove_file(&tmp_path);
                 QueryError::CompileFailed {
                     module: module.to_string(),
@@ -1282,7 +1295,7 @@ impl QueryDb {
             CompiledModuleArtifact {
                 module: module.to_string(),
                 semantic_hash,
-                cache_key: artifact_key.cache_key_hex(),
+                cache_key,
                 crate_type: build_res.crate_type,
                 target: build_res.target.triple.triple_str().to_string(),
                 compiler: build_res.compiler,

@@ -720,6 +720,14 @@ impl ContentCache {
     ///   truncated, or missing (incrementing `stats.corruptions_detected`).
     pub fn get(&mut self, key: &ArtifactKey) -> Result<Option<CachedArtifact>, CacheError> {
         let key_hex = key.cache_key_hex();
+        self.get_named(key, key_hex)
+    }
+
+    fn get_named(
+        &mut self,
+        key: &ArtifactKey,
+        key_hex: String,
+    ) -> Result<Option<CachedArtifact>, CacheError> {
         let dir = self.entry_dir(&key_hex)?;
         if !dir.exists() {
             self.stats.misses += 1;
@@ -784,7 +792,11 @@ impl ContentCache {
 
     /// Removes a cached entry from local disk, returning `true` if an entry existed.
     pub fn evict(&mut self, key: &ArtifactKey) -> Result<bool, CacheError> {
-        let dir = self.entry_dir(&key.cache_key_hex())?;
+        self.evict_named(&key.cache_key_hex())
+    }
+
+    fn evict_named(&mut self, key_hex: &str) -> Result<bool, CacheError> {
+        let dir = self.entry_dir(key_hex)?;
         if !dir.exists() {
             return Ok(false);
         }
@@ -834,11 +846,20 @@ impl ContentCache {
     ) -> Result<BuildCacheResult, CacheError> {
         let semantic_hash = nir.structural_hash_hex();
         let key = ArtifactKey::from_build_options(&semantic_hash, options);
-        let key_hex = key.cache_key_hex();
+        let recipe = if options.crate_type == CrateType::Bin {
+            Some(
+                crate::nir::llvm::executable::Executable::prepare(nir, options)
+                    .map_err(|e| CacheError::CompilationFailed(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let v1 = key.cache_key_hex();
+        let key_hex = recipe.as_ref().map(|r| r.cache_key(&v1)).unwrap_or(v1);
         let mut rebuilt_after_corruption = false;
 
         // 1. Try local disk cache first
-        match self.get(&key) {
+        match self.get_named(&key, key_hex.clone()) {
             Ok(Some(artifact)) => {
                 if let Some(dest) = out_path {
                     materialize_artifact(dest, &artifact.artifact_bytes, artifact.crate_type)?;
@@ -854,7 +875,7 @@ impl ContentCache {
             Ok(None) => {}
             Err(CacheError::CorruptedEntry { .. }) => {
                 rebuilt_after_corruption = true;
-                let _ = self.evict(&key);
+                let _ = self.evict_named(&key_hex);
             }
             Err(e) => return Err(e),
         }
@@ -865,7 +886,10 @@ impl ContentCache {
                 match RemoteCacheEnvelope::decode(&envelope) {
                     Ok(artifact)
                         if artifact.cache_key == key_hex
-                            && artifact.semantic_hash == semantic_hash =>
+                            && artifact.semantic_hash == semantic_hash
+                            && artifact.crate_type == key.crate_type
+                            && artifact.target == key.target_triple.triple_str()
+                            && artifact.opt_level == key.opt_level =>
                     {
                         self.put(&artifact)?;
                         // Adjust miss counter from step 1 into a remote hit when not recovering.
@@ -911,7 +935,11 @@ impl ContentCache {
         );
         let tmp_path = self.root_dir.join(tmp_name);
 
-        let build_res = compile_nir_llvm(nir, options, &tmp_path).map_err(|e| {
+        let build_res = match recipe {
+            Some(r) => r.build(options, &tmp_path),
+            None => compile_nir_llvm(nir, options, &tmp_path),
+        }
+        .map_err(|e| {
             let _ = fs::remove_file(&tmp_path);
             CacheError::CompilationFailed(e.to_string())
         })?;
@@ -924,13 +952,14 @@ impl ContentCache {
         })?;
         let _ = fs::remove_file(&tmp_path);
 
-        let artifact = CachedArtifact::new(
+        let mut artifact = CachedArtifact::new(
             &key,
             build_res.compiler,
             noeb_v2_bytes,
             build_res.llvm_ir,
             artifact_bytes,
         );
+        artifact.cache_key = key_hex.clone();
 
         self.put(&artifact)?;
 

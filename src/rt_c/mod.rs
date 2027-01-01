@@ -3,24 +3,24 @@
 //! Zero external Cargo dependencies: [`LIBNOESIS_RT_C`] embeds `libnoesis_rt.c`
 //! directly into the `noesis` binary via `include_str!` and compiles it on demand
 //! via the host `clang` driver into a content-addressed `.o` object file cached
-//! in `std::env::temp_dir()` (keyed by BLAKE3-256 of `libnoesis_rt.c` + target triple).
+//! in `std::env::temp_dir()` (keyed by the source and resolved C compilation recipe).
 
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::nir::hash::{blake3_256, digest_to_hex};
 use crate::nir::llvm::emit::LlvmError;
+use crate::nir::llvm::provenance::{field, Tool};
 use crate::nir::llvm::target::TargetSpec;
+use crate::nir::Blake3Hasher;
 
 /// Embedded strict C11 source of `libnoesis_rt.c`.
 pub const LIBNOESIS_RT_C: &str = include_str!("libnoesis_rt.c");
 
 static RT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Computes the deterministic BLAKE3-256 cache key hex for `libnoesis_rt.c` + target triple.
+/// Historical source/triple digest. Not sufficient to identify a compiled object.
 pub fn rt_object_cache_key(target: &TargetSpec) -> String {
     let mut input = Vec::with_capacity(LIBNOESIS_RT_C.len() + 64);
     input.extend_from_slice(b"noesis-rt-c-v1\0");
@@ -33,8 +33,43 @@ pub fn rt_object_cache_key(target: &TargetSpec) -> String {
 /// Returns the cached object path for `libnoesis_rt` targeting `target`, compiling it
 /// on demand via `compiler` (`clang-18`/`clang`) if not yet present in the cache.
 pub fn compile_cached_rt_object(compiler: &str, target: &TargetSpec) -> Result<PathBuf, LlvmError> {
-    let key = rt_object_cache_key(target);
-    let short_key = &key[..24];
+    let (path, _) = runtime_object(&Tool::resolve(compiler)?, target)?;
+    Ok(path)
+}
+
+pub(crate) fn runtime_object(
+    tool: &Tool,
+    target: &TargetSpec,
+) -> Result<(PathBuf, String), LlvmError> {
+    const OUTPUT: &str = "noesis-runtime-output.o";
+    let mut args: Vec<_> = ["-x", "c", "-", "-std=c11", "-O2", "-Wall", "-Wextra", "-c"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    args.extend([
+        format!("--target={}", target.triple.triple_str()),
+        "-o".into(),
+        OUTPUT.into(),
+    ]);
+    let mut jobs = tool.jobs(&args)?;
+    if jobs.len() != 1
+        || jobs[0].args.first().map(String::as_str) != Some("-cc1")
+        || jobs[0].output_arg()? != OUTPUT
+    {
+        return Err(LlvmError::Unsupported(
+            "cannot establish embedded C compilation recipe".into(),
+        ));
+    }
+    let job = jobs.remove(0);
+    let mut h = Blake3Hasher::new();
+    field(&mut h, b"noesis-runtime-object-v2");
+    field(&mut h, LIBNOESIS_RT_C.as_bytes());
+    tool.identify(&mut h);
+    for arg in &args {
+        field(&mut h, arg.as_bytes());
+    }
+    job.identify(&mut h, &[(OUTPUT, 1)]);
+    let key = digest_to_hex(&h.finalize());
     let cache_dir = std::env::temp_dir().join("noesis_rt_cache");
     fs::create_dir_all(&cache_dir).map_err(|e| {
         LlvmError::Io(format!(
@@ -44,72 +79,32 @@ pub fn compile_cached_rt_object(compiler: &str, target: &TargetSpec) -> Result<P
     })?;
 
     let obj_path = cache_dir.join(format!(
-        "libnoesis_rt_{}_{short_key}.o",
+        "libnoesis_rt_{}_{key}.o",
         target.triple.triple_str().replace('-', "_")
     ));
 
     if let Ok(meta) = fs::metadata(&obj_path) {
         if meta.is_file() && meta.len() > 0 {
-            return Ok(obj_path);
+            return Ok((obj_path, key));
         }
     }
 
     let seq = RT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_obj = cache_dir.join(format!(
-        "libnoesis_rt_{short_key}.tmp.{}.{seq}.o",
+        "libnoesis_rt_{key}.tmp.{}.{seq}.o",
         std::process::id()
     ));
 
-    let mut cmd = Command::new(compiler);
-    cmd.arg("-x")
-        .arg("c")
-        .arg("-")
-        .arg("-std=c11")
-        .arg("-O2")
-        .arg("-Wall")
-        .arg("-Wextra")
-        .arg("-c")
-        .arg(format!("--target={}", target.triple.triple_str()))
-        .arg("-o")
-        .arg(&tmp_obj)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().map_err(|e| {
-        LlvmError::Io(format!(
-            "failed to spawn `{compiler}` to build libnoesis_rt: {e}"
-        ))
-    })?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(LIBNOESIS_RT_C.as_bytes()).map_err(|e| {
-            LlvmError::Io(format!(
-                "failed to feed libnoesis_rt.c to `{compiler}` stdin: {e}"
-            ))
-        })?;
-    }
-
-    let output = child.wait_with_output().map_err(|e| {
+    if let Err(err) = job.run(&[(OUTPUT, &tmp_obj)], Some(LIBNOESIS_RT_C.as_bytes())) {
         let _ = fs::remove_file(&tmp_obj);
-        LlvmError::Io(format!(
-            "failed waiting on `{compiler}` while building libnoesis_rt: {e}"
-        ))
-    })?;
-
-    if !output.status.success() {
-        let _ = fs::remove_file(&tmp_obj);
-        return Err(LlvmError::CompilationFailed {
-            tool: compiler.to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        });
+        return Err(err);
     }
 
     if let Err(rename_err) = fs::rename(&tmp_obj, &obj_path) {
         if let Ok(meta) = fs::metadata(&obj_path) {
             if meta.is_file() && meta.len() > 0 {
                 let _ = fs::remove_file(&tmp_obj);
-                return Ok(obj_path);
+                return Ok((obj_path, key));
             }
         }
         let _ = fs::remove_file(&tmp_obj);
@@ -119,5 +114,5 @@ pub fn compile_cached_rt_object(compiler: &str, target: &TargetSpec) -> Result<P
         )));
     }
 
-    Ok(obj_path)
+    Ok((obj_path, key))
 }

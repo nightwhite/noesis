@@ -8,7 +8,9 @@
 pub mod abi;
 pub mod driver;
 pub mod emit;
+pub(crate) mod executable;
 pub mod helpers;
+pub(crate) mod provenance;
 pub mod target;
 
 pub use driver::{compile_nir_llvm, detect_archiver, detect_llvm_clang, LlvmBuildOutput};
