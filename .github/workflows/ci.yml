@@ -87,6 +87,31 @@ jobs:
           "$guest/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" --version
           readelf -n "$guest/usr/lib/x86_64-linux-gnu/libc.so.6"
           echo "NOESIS_TEST_GUEST_SYSROOT=$guest" >> "$GITHUB_ENV"
+      - name: Verify isolated cold/warm and parallel N3 selfhost execution
+        env:
+          NOESIS_TEST_QEMU_X86_64: qemu-x86_64
+        run: |
+          set -euo pipefail
+          # Separate processes reproduce the original CI signal-4 topology.
+          # The same compiled test binary is reused across all invocations.
+          for name in n3_selfhost_fixed_point_bootstrap_bit_exact n3_selfhost_stage2_compiles_and_executes_real_user_kernels; do
+            export NOESIS_CACHE_DIR="$(mktemp -d "$RUNNER_TEMP/noesis-n3-cache.XXXXXXXX")"
+            test -z "$(find "$NOESIS_CACHE_DIR" -mindepth 1 -print -quit)"
+            export NOESIS_TEST_N3_ARTIFACT_CACHE=cold
+            echo "COLD: $name"
+            cargo test --locked --test n3_selfhost "$name" -- --exact --test-threads=1 --nocapture
+            test -n "$(find "$NOESIS_CACHE_DIR/native_stage2" -type f -name 'stage2_*.so' -print -quit)"
+            manifest="$NOESIS_CACHE_DIR/stage2-shas.txt"
+            find "$NOESIS_CACHE_DIR/native_stage2" -type f -print0 | sort -z | xargs -0 sha256sum > "$manifest"
+            export NOESIS_TEST_N3_ARTIFACT_CACHE=warm
+            echo "WARM: $name"
+            cargo test --locked --test n3_selfhost "$name" -- --exact --test-threads=1 --nocapture
+            sha256sum --check "$manifest"
+          done
+          unset NOESIS_TEST_N3_ARTIFACT_CACHE
+          export NOESIS_CACHE_DIR="$(mktemp -d "$RUNNER_TEMP/noesis-n3-parallel.XXXXXXXX")"
+          echo "COLD PARALLEL: both original tests"
+          cargo test --locked --test n3_selfhost -- --test-threads=2 --nocapture
       - name: Run !N1 parity & !N2 native AOT prover tests
         env:
           NOESIS_TEST_QEMU_X86_64: qemu-x86_64
