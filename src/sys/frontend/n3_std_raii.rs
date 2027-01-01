@@ -106,6 +106,9 @@ pub fn desugar_n3_std_raii(src: &str) -> Result<String, FrontendError> {
 pub(super) struct RaiiRewrite {
     pub(super) text: String,
     pub(super) input_lines: Vec<Option<usize>>,
+    // Rewritten declaration line -> actual catalog entry. Never mark a user declaration,
+    // even when it suppressed an auto declaration of exactly the same signature.
+    pub(super) generated_externs: BTreeMap<usize, &'static str>,
 }
 
 impl RaiiRewrite {
@@ -116,6 +119,13 @@ impl RaiiRewrite {
     }
 
     fn append(&mut self, section: Self) {
+        let offset = self.input_lines.len();
+        self.generated_externs.extend(
+            section
+                .generated_externs
+                .into_iter()
+                .map(|(line, decl)| (line + offset, decl)),
+        );
         self.text.push_str(&section.text);
         self.input_lines.extend(section.input_lines);
     }
@@ -2417,6 +2427,9 @@ impl ModuleLowerer {
             }
             if let Some(decl) = runtime_extern_decl(sym) {
                 final_out.push(decl, Some(*line));
+                final_out
+                    .generated_externs
+                    .insert(final_out.input_lines.len(), decl);
             }
         }
         for sec in body_sections {

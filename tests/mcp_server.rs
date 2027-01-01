@@ -2219,6 +2219,101 @@ fn check_m13_async_probe(src: &str, linked: bool, line: usize, functions: usize,
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn m13_linked_raii_extern_entrypoints() {
+    let helper =
+        include_str!("fixtures/m13_raii_origins/solo.noe").replace("fn probe", "pub fn probe");
+    let main = "!N3\nuse helper probe\npub fn entry() -> u64 {\n ret 0\n}\n";
+    let mut client = McpClient::spawn();
+    client.initialize_newline();
+    let mut id = 10;
+    let mut call = |args| {
+        id += 1;
+        tool_json(&client.call_tool(id, "noesis_check", JsonValue::object(args)))
+    };
+    let mut failures = Vec::new();
+    for file in ["helper.noe", "helper/mod.noe"] {
+        let dir = unique_tmp_dir("m13_linked_raii");
+        let entry = dir.join("main.noe");
+        let dep = dir.join(file);
+        fs::create_dir_all(dep.parent().unwrap()).unwrap();
+        fs::write(&entry, main).unwrap();
+        let path = JsonValue::from(entry.to_str().unwrap());
+        // A display path is not file authority. Establish the inline-only result
+        // before the dependency exists, then compare it after every dependency edit.
+        let inline_args = vec![("source", main.into()), ("path", path.clone())];
+        let inline = call(inline_args.clone());
+        assert_eq!(inline.get("ok").unwrap().as_bool(), Some(false));
+        assert_eq!(inline.get("path").unwrap().as_str(), entry.to_str());
+        let ds = inline.get("diagnostics").unwrap().as_array().unwrap();
+        assert_eq!(ds.len(), 1);
+        assert_eq!(ds[0].get("code").unwrap().as_str(), Some("E1001"));
+        assert_eq!(ds[0].get("phase").unwrap().as_str(), Some("parse"));
+        assert_eq!(ds[0].get("line").unwrap().as_usize(), Some(2));
+        let message = ds[0].get("message").unwrap().as_str().unwrap();
+        let unresolved_import = "unexpected top-level token `use`";
+        assert!(message.contains(unresolved_import), "{message}");
+        for (extra, line) in [("", 8), ("// padding\n\n", 10)] {
+            for valid in [true, false] {
+                let stmt = if valid { "ret 0" } else { "ret a[i]" };
+                let src = helper.replace("    ret a[i]", &format!("{extra}    {stmt}"));
+                assert_eq!(src.lines().nth(line - 1).unwrap().trim(), stmt);
+                fs::write(&dep, &src).unwrap();
+                let human = cli_check(&entry, false);
+                let json = cli_check(&entry, true);
+                let r = report(&json);
+                let args = vec![("path", path.clone())];
+                assert_eq!(call(args.clone()), r);
+                assert_eq!(call(inline_args.clone()), inline);
+                let ds = r.get("diagnostics").unwrap().as_array().unwrap();
+                let matches_result = if valid {
+                    ds.is_empty()
+                        && r.get("path").unwrap().as_str() == entry.to_str()
+                        && r.get("functions_verified").unwrap().as_usize() == Some(4)
+                        && String::from_utf8_lossy(&human.stdout).contains("4 function(s) verified")
+                } else {
+                    let mut args = args;
+                    args.push(("apply_patch", true.into()));
+                    let checked = call(args);
+                    assert_eq!(checked.get("patch_applied").unwrap().as_bool(), Some(false));
+                    assert!(checked.get("patched_source").is_none());
+                    r.get("path").unwrap().as_str() == dep.to_str()
+                        && ds.len() == 1
+                        && ds[0].get("phase").unwrap().as_str() == Some("prover")
+                        && ds[0].get("code").unwrap().as_str() == Some("E3001")
+                        && ds[0].get("line").unwrap().as_usize() == Some(line)
+                        && ds[0]
+                            .get("message")
+                            .unwrap()
+                            .as_str()
+                            .unwrap()
+                            .contains("UNPROVEN BOUNDS on `ld ")
+                        && String::from_utf8_lossy(&human.stderr)
+                            .contains(&format!("{}:{line}: E3001", dep.display()))
+                };
+                let exit = Some(i32::from(!valid));
+                if !matches_result
+                    || (human.status.code(), json.status.code()) != (exit, exit)
+                    || r.get("dialect").unwrap().as_str() != Some("!N3")
+                    || r.get("ok").unwrap().as_bool() != Some(valid)
+                {
+                    failures.push(format!(
+                        "{file} line {line} valid={valid}: human={:?} json={:?} {}",
+                        human.status.code(),
+                        json.status.code(),
+                        String::from_utf8_lossy(&json.stdout)
+                    ));
+                }
+                assert_eq!(fs::read_to_string(&entry).unwrap(), main);
+                assert_eq!(fs::read_to_string(&dep).unwrap(), src);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+    client.shutdown();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[path = "fixtures/m13_scalar_match/cases.rs"]
 mod scalar_match_cases;
 

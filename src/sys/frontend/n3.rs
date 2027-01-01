@@ -14,7 +14,7 @@
 //! - **Zero-cost compile-time byte/slice intrinsics:** `buf.at(pos, "lit")`, `buf.at_ci(pos, "lit")`,
 //!   `out.put(pos, "lit")`, and `arr.swap(i, j)` expand directly into statically bounds-proven `!N2`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::n3_types::{
     desugar_n3_composite_types_with_map, desugar_n3_composite_types_without_stub_bodies,
@@ -47,6 +47,25 @@ pub fn is_n3_source(src: &str) -> bool {
 /// Lowers a `!N3` source string into canonical `!N2` IR and returns both the `!N2` source and
 /// its 1:1 `!N2 line -> !N3 line` source map.
 pub fn lower_n3_to_n2_with_map(src: &str) -> Result<N3LowerOutput, FrontendError> {
+    lower_n3(src, None)
+}
+
+/// Canonical N2 declaration line -> expected canonical declaration from the RAII catalog.
+/// This sidecar, unlike an original source location, distinguishes generated and user externs.
+pub(super) type GeneratedExterns = BTreeMap<usize, String>;
+
+pub(super) fn lower_n3_for_resolver(
+    src: &str,
+) -> Result<(N3LowerOutput, GeneratedExterns), FrontendError> {
+    let mut generated = GeneratedExterns::new();
+    let lowered = lower_n3(src, Some(&mut generated))?;
+    Ok((lowered, generated))
+}
+
+fn lower_n3(
+    src: &str,
+    generated: Option<&mut GeneratedExterns>,
+) -> Result<N3LowerOutput, FrontendError> {
     if !super::n3_std_raii::needs_std_raii_desugaring(src) {
         return lower_after_raii(src);
     }
@@ -63,11 +82,28 @@ pub fn lower_n3_to_n2_with_map(src: &str) -> Result<N3LowerOutput, FrontendError
     {
         return Err(inconsistent_raii_map());
     }
-    compose_raii_origins(
-        lower_after_raii(&rewritten.text),
-        &rewritten.input_lines,
-        count,
-    )
+    let result = lower_after_raii(&rewritten.text);
+    if let (Some(generated), Ok(out)) = (generated, &result) {
+        // Project the emission marks BEFORE composition. Several generated and user
+        // constructs may share an original location, but each catalog declaration
+        // occupied its own physical line in rewritten N3.
+        let mut marks = rewritten.generated_externs;
+        for (i, (n2, intermediate)) in out.n2_source.lines().zip(&out.line_map).enumerate() {
+            if let Some(catalog) = marks.remove(intermediate) {
+                let expected = Parser::new(tokenize(catalog)?)
+                    .parse_extern_fn()?
+                    .canonical_declaration();
+                if n2 != expected {
+                    return Err(inconsistent_raii_map());
+                }
+                generated.insert(i + 1, expected);
+            }
+        }
+        if !marks.is_empty() {
+            return Err(inconsistent_raii_map());
+        }
+    }
+    compose_raii_origins(result, &rewritten.input_lines, count)
 }
 
 fn inconsistent_raii_map() -> FrontendError {
@@ -189,17 +225,7 @@ fn lower_plain_n3(src: &str) -> Result<N3LowerOutput, FrontendError> {
     }
 
     for ef in &module.extern_fns {
-        let raw = if ef.params.is_empty() {
-            format!("extern fn {} -> {}", ef.name, ef.ret_ty)
-        } else {
-            format!(
-                "extern fn {} {} -> {}",
-                ef.name,
-                ef.params.join(" "),
-                ef.ret_ty
-            )
-        };
-        out_lines.push(raw);
+        out_lines.push(ef.canonical_declaration());
         line_map.push(ef.line);
     }
 
@@ -653,6 +679,15 @@ struct N3ExternFn {
     params: Vec<String>,
     ret_ty: String,
     line: usize,
+}
+
+impl N3ExternFn {
+    fn canonical_declaration(&self) -> String {
+        let mut tokens = vec!["extern", "fn", self.name.as_str()];
+        tokens.extend(self.params.iter().map(String::as_str));
+        tokens.extend(["->", self.ret_ty.as_str()]);
+        tokens.join(" ")
+    }
 }
 
 struct N3Fn {
