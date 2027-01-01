@@ -3,18 +3,14 @@
 use super::{
     driver::{detect_llvm_clang, LlvmBuildOutput},
     emit::{emit_llvm_ir_detailed, LlvmBuildOptions, LlvmEmitOutput, LlvmError},
-    provenance::{field, Job, Tool},
+    provenance::{field, Job, Scratch, Tool},
     target::CrateType,
 };
 use crate::nir::{blake3_256, digest_to_hex, Blake3Hasher, NirModule};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{fs, path::Path};
 
 const OUT: &str = "noesis-executable-output";
-static SEQ: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) struct Executable {
     emitted: LlvmEmitOutput,
     driver: Tool,
@@ -47,7 +43,7 @@ impl Executable {
         args.extend(opts.target.clang_args(CrateType::Bin, emitted.uses_libm));
         args.extend(["-o".into(), OUT.into()]);
         let jobs = driver.jobs(&args)?;
-        let [codegen, linker]: [Job; 2] = jobs.try_into().map_err(|_| {
+        let [codegen, mut linker]: [Job; 2] = jobs.try_into().map_err(|_| {
             LlvmError::Unsupported(
                 "unrecognized executable driver recipe (expected codegen and linker)".into(),
             )
@@ -82,6 +78,7 @@ impl Executable {
         // clang's expanded cc1 contains effective -target-cpu / -target-feature; the
         // linker command contains ordered startup objects, search paths and flags.
         codegen.identify(&mut h, &slots);
+        linker.bind_link_inputs(&mut h, &slots)?;
         linker.identify(&mut h, &slots);
         Ok(Self {
             emitted,
@@ -121,33 +118,5 @@ impl Executable {
             opt_report: self.emitted.opt_report,
             narrow_simd_loops_emitted: self.emitted.narrow_simd_loops_emitted,
         })
-    }
-}
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Result<Self, LlvmError> {
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        loop {
-            let path = std::env::temp_dir().join(format!(
-                "noesis-link-{}-{}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            match builder.create(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(LlvmError::Io(e.to_string())),
-            }
-        }
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }

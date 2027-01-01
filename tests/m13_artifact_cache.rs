@@ -270,6 +270,17 @@ fn runtime_object_uses_actual_c_compilation_recipe() {
             ("hit".into(), 29)
         ]
     );
+    // Only the contents at the existing -include path change, not args or tool bytes.
+    fs::write(
+        dir.join("marker.h"),
+        "long long noesis_m13_runtime_marker(void) { return M13_MARK + 12; }\n",
+    )
+    .unwrap();
+    let header = [run("17", false), run("17", false), run("17", true)];
+    assert_eq!(
+        header,
+        [("miss".into(), 29), ("hit".into(), 29), ("off".into(), 29)]
+    );
 }
 
 #[test]
@@ -291,4 +302,191 @@ fn executable_query_honors_effective_optimizer_options() {
     assert_eq!(a.semantic_hash, b.semantic_hash);
     assert_ne!(a.llvm_ir, b.llvm_ir, "ignored effective optimizer change");
     assert_ne!(a.cache_key, b.cache_key);
+}
+
+#[test]
+fn linker_runpath_environment_changes_executable() {
+    let tmp = Temp::new("runpath");
+    let dir = &tmp.0;
+    fs::write(dir.join("probe.noe"), SOURCE).unwrap();
+    let clang = path_tool(&noesis::nir::llvm::detect_llvm_clang().unwrap());
+    let ld = path_tool("ld.bfd");
+    wrapper(
+        &dir.join("clang-18"),
+        "#!/bin/sh\nexec \"$TEST_CLANG\" \"$@\" \"--ld-path=$TEST_LD\"\n",
+    );
+    let mut paths = vec![dir.clone()];
+    paths.extend(env::split_paths(&env::var_os("PATH").unwrap()));
+    let path = env::join_paths(paths).unwrap();
+    let run = |runpath: Option<&str>, off: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_noesis"));
+        cmd.current_dir(dir)
+            .args([
+                "build",
+                "probe.noe",
+                "--backend",
+                "llvm",
+                "--crate-type",
+                "bin",
+                "--cache-dir",
+                "cache",
+                "-o",
+                "out",
+            ])
+            .env("PATH", &path)
+            .env("TEST_CLANG", &clang)
+            .env("TEST_LD", &ld)
+            .env_remove("LD_RUN_PATH");
+        if let Some(v) = runpath {
+            cmd.env("LD_RUN_PATH", v);
+        }
+        if off {
+            cmd.arg("--no-cache");
+        }
+        let result = cmd.output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let key = String::from_utf8(result.stdout)
+            .unwrap()
+            .split("cache=")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap()
+            .to_owned();
+        let dynamic = Command::new("readelf")
+            .current_dir(dir)
+            .args(["-d", "out"])
+            .output()
+            .unwrap();
+        assert!(dynamic.status.success());
+        let runpath = String::from_utf8(dynamic.stdout)
+            .unwrap()
+            .lines()
+            .find(|s| s.contains("(RUNPATH)") || s.contains("(RPATH)"))
+            .and_then(|l| l.split_once('[')?.1.strip_suffix(']'))
+            .map(str::to_owned);
+        (key, runpath)
+    };
+    let a = "/noesis-fixture/a";
+    let b = "/noesis-fixture/b";
+    let actual = [
+        run(Some(a), false),
+        run(Some(a), false),
+        run(Some(b), false),
+        run(Some(b), false),
+        run(Some(b), true),
+        run(None, false),
+        run(Some(""), false),
+        run(Some(""), false),
+    ];
+    let expected = [
+        ("miss", Some(a)),
+        ("hit", Some(a)),
+        ("miss", Some(b)),
+        ("hit", Some(b)),
+        ("off", Some(b)),
+        ("miss", None),
+        ("miss", Some("")),
+        ("hit", Some("")),
+    ];
+    let got: Vec<_> = actual
+        .iter()
+        .map(|(k, p)| (k.as_str(), p.as_deref()))
+        .collect();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn explicit_link_input_changes_and_script_fails_closed() {
+    let tmp = Temp::new("obj");
+    let dir = &tmp.0;
+    let clang = path_tool(&noesis::nir::llvm::detect_llvm_clang().unwrap());
+    let driver = dir.join("clang-18");
+    wrapper(&driver,"#!/bin/sh\ncase \" $* \" in *' -x ir '*) if [ -n \"$TEST_SCRIPT\" ]; then set -- \"$@\" -Wl,-T,script.ld; fi; exec \"$TEST_CLANG\" \"$@\" -Xlinker marker.o;; *) exec \"$TEST_CLANG\" \"$@\";; esac\n");
+    fs::write(
+        dir.join("probe.noe"),
+        include_str!("fixtures/m13_artifact_cache/probe.noe")
+            .replace("noesis_m13_runtime_marker", "noesis_m13_object_marker"),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("script.ld"),
+        "SECTIONS { .m13 : { *(.m13) } } INSERT AFTER .text;\n",
+    )
+    .unwrap();
+    let mut paths = vec![dir.clone()];
+    paths.extend(env::split_paths(&env::var_os("PATH").unwrap()));
+    let path = env::join_paths(paths).unwrap();
+    let cc = |v: i32| {
+        fs::write(
+            dir.join("marker.c"),
+            format!("long long noesis_m13_object_marker(void) {{ return {v}; }}\n"),
+        )
+        .unwrap();
+        assert!(Command::new(&clang)
+            .current_dir(dir)
+            .args(["-c", "marker.c", "-o", "marker.o"])
+            .status()
+            .unwrap()
+            .success());
+    };
+    let cli = |script: bool| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_noesis"));
+        c.current_dir(dir)
+            .env("PATH", &path)
+            .env("TEST_CLANG", &clang)
+            .env("TMPDIR", dir)
+            .args([
+                "build",
+                "probe.noe",
+                "--backend",
+                "llvm",
+                "--crate-type",
+                "bin",
+                "--cache-dir",
+                "cache",
+                "-o",
+                "out",
+            ]);
+        if script {
+            c.env("TEST_SCRIPT", "1");
+        } else {
+            c.env_remove("TEST_SCRIPT");
+        }
+        c.output().unwrap()
+    };
+    let run = || {
+        let out = cli(false);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let log = String::from_utf8(out.stdout).unwrap();
+        let hit = log.contains("cache=hit");
+        (
+            hit,
+            Command::new(dir.join("out"))
+                .status()
+                .unwrap()
+                .code()
+                .unwrap(),
+        )
+    };
+    cc(17);
+    let a = [run(), run()];
+    cc(29);
+    let b = [run(), run()];
+    assert_eq!(
+        (a, b),
+        ([(false, 17), (true, 17)], [(false, 29), (true, 29)])
+    );
+    let result = cli(true);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("linker argument"));
 }

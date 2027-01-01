@@ -6,10 +6,13 @@
 use super::emit::LlvmError;
 use crate::nir::Blake3Hasher;
 use std::{
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 pub(crate) fn field(h: &mut Blake3Hasher, bytes: &[u8]) {
@@ -105,6 +108,7 @@ impl Tool {
             jobs.push(Job {
                 tool: Tool::resolve(&program)?,
                 args: words.collect(),
+                env: Vec::new(),
             });
         }
         Ok(jobs)
@@ -144,11 +148,86 @@ fn quoted_args(line: &str) -> Result<Vec<String>, LlvmError> {
     Ok(words)
 }
 
+#[derive(Clone)]
 pub(crate) struct Job {
     pub tool: Tool,
     pub args: Vec<String>,
+    env: Vec<(&'static str, Option<OsString>)>,
 }
 impl Job {
+    // GNU ld consumes these directly, not via clang's printed argv. Snapshot
+    // unset vs empty vs raw OS bytes, and restore that same value at execution.
+    pub fn bind_link_inputs(
+        &mut self,
+        h: &mut Blake3Hasher,
+        slots: &[(&str, u8)],
+    ) -> Result<(), LlvmError> {
+        for name in [
+            "LD_RUN_PATH",
+            "LD_LIBRARY_PATH",
+            "GNUTARGET",
+            "LDEMULATION",
+            "SOURCE_DATE_EPOCH",
+        ] {
+            let value = env::var_os(name);
+            field(h, name.as_bytes());
+            match &value {
+                Some(v) => {
+                    field(h, &[1]);
+                    field(h, v.as_encoded_bytes());
+                }
+                None => field(h, &[0]),
+            }
+            self.env.push((name, value));
+        }
+        let mut args = self.args.iter();
+        while let Some(arg) = args.next() {
+            if slots.iter().any(|(p, _)| p == arg) {
+                continue;
+            }
+            match arg.as_str(){
+                // These consume an argument but not a project file.
+                "-o"|"-m"|"-z"|"-dynamic-linker"|"--dynamic-linker"|"-L"|"-l"|"-rpath"|"--rpath"|"--hash-style" => {
+                    args.next().ok_or_else(||unavailable("missing linker argument value"))?; continue;
+                },
+                "-pie"|"-no-pie"|"--pie"|"--eh-frame-hdr"|"--build-id"|"--as-needed"|"--no-as-needed"|"-Bstatic"|"-Bdynamic"|"--start-group"|"--end-group"|"--push-state"|"--pop-state"|"-static"|"--gc-sections"|"--no-gc-sections"|"-s"|"-export-dynamic"|"--export-dynamic"|"-X" => continue,
+                _ if ["-L","-l","--hash-style=","--build-id=","--sysroot=","--rpath="].iter().any(|p|arg.starts_with(p))=>continue,
+                _ if arg.starts_with('-') || arg.starts_with('@')=>return Err(unavailable(format!("unsupported linker argument `{arg}` (file/script provenance not established)"))),
+                _=>{}
+            }
+            // Positional objects/ordinary archives are explicit inputs, not just
+            // paths. Scripts and thin archives may reference other files.
+            let b = fs::read(arg)
+                .map_err(|e| unavailable(format!("read linker input `{arg}`: {e}")))?;
+            if !(b.starts_with(b"\x7fELF")
+                || b.starts_with(b"!<arch>\n")
+                || b.starts_with(b"\0asm")
+                || b.starts_with(b"BC\xc0\xde"))
+            {
+                return Err(unavailable(format!("unsupported linker argument/input `{arg}` (not a self-contained object/archive)")));
+            }
+            field(h, arg.as_bytes());
+            field(h, &crate::nir::blake3_256(&b));
+        }
+        Ok(())
+    }
+
+    pub fn preprocessed_digest(&self, source: &[u8], output: &str) -> Result<[u8; 32], LlvmError> {
+        let mut preprocess = self.clone();
+        let emit = preprocess
+            .args
+            .iter_mut()
+            .find(|a| a.as_str() == "-emit-obj")
+            .ok_or_else(|| unavailable("C runtime job is not object emission"))?;
+        *emit = "-E".into();
+        let scratch = Scratch::new()?;
+        let path = scratch.0.join("runtime.i");
+        preprocess.run(&[(output, path.as_path())], Some(source))?;
+        let bytes = fs::read(path)
+            .map_err(|e| LlvmError::Io(format!("read preprocessed embedded C: {e}")))?;
+        Ok(crate::nir::blake3_256(&bytes))
+    }
+
     pub fn output_arg(&self) -> Result<&str, LlvmError> {
         let mut paths = self
             .args
@@ -177,6 +256,13 @@ impl Job {
     }
     pub fn run(&self, paths: &[(&str, &Path)], input: Option<&[u8]>) -> Result<(), LlvmError> {
         let mut cmd = Command::new(&self.tool.path);
+        for (k, v) in &self.env {
+            if let Some(value) = v {
+                cmd.env(k, value);
+            } else {
+                cmd.env_remove(k);
+            }
+        }
         for a in &self.args {
             if let Some((_, p)) = paths.iter().find(|(p, _)| p == a) {
                 cmd.arg(p);
@@ -216,5 +302,35 @@ impl Job {
         }
         sent.map_err(|e| LlvmError::Io(e.to_string()))?;
         Ok(())
+    }
+}
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+pub(crate) struct Scratch(pub PathBuf);
+impl Scratch {
+    pub fn new() -> Result<Self, LlvmError> {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "noesis-link-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(LlvmError::Io(e.to_string())),
+            }
+        }
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }

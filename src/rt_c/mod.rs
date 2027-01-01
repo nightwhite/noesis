@@ -69,6 +69,12 @@ pub(crate) fn runtime_object(
         field(&mut h, arg.as_bytes());
     }
     job.identify(&mut h, &[(OUTPUT, 1)]);
+    // Includes (including transitive -include paths), macro expansions and the
+    // effective SDK all contribute actual translation-unit bytes, not just filenames.
+    field(
+        &mut h,
+        &job.preprocessed_digest(LIBNOESIS_RT_C.as_bytes(), OUTPUT)?,
+    );
     let key = digest_to_hex(&h.finalize());
     let cache_dir = std::env::temp_dir().join("noesis_rt_cache");
     fs::create_dir_all(&cache_dir).map_err(|e| {
