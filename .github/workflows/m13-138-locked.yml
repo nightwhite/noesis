@@ -10,22 +10,46 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: eb459b2a0394799a638e3444dad7f97920fcf352
+          ref: b8ab3b40e017b44f1835c47bbebd20860796a5de
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - name: Exact tested SHA
         run: git rev-parse HEAD
-      - name: Targeted entrypoints
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Exact file entrypoint test
         run: cargo test --locked --test mcp_server m13_linked_raii_extern_entrypoints -- --exact --nocapture
-      - name: Typed resolver boundaries
-        if: always()
+      - name: Typed resolver, local scope and ABI invariants
         run: cargo test --locked --lib m13_linked_raii_extern_ -- --nocapture
-      - name: Formatting patch for maintainer review
-        if: always()
+      - name: Real CLI reports, both layouts and both source positions
         run: |
-          cargo fmt --all
-          git diff --no-color > /tmp/m13-138-format.patch
-          base64 -w 0 /tmp/m13-138-format.patch
-          echo
+          python3 - <<'PY'
+          import pathlib, subprocess, tempfile, json
+          template = pathlib.Path("tests/fixtures/m13_raii_origins/solo.noe").read_text().replace("fn probe", "pub fn probe")
+          for file in ("helper.noe","helper/mod.noe"):
+              with tempfile.TemporaryDirectory() as tmp:
+                  root = pathlib.Path(tmp,"main.noe")
+                  root.write_text("!N3\nuse helper probe\npub fn entry() -> u64 {\n ret 0\n}\n")
+                  dep=pathlib.Path(tmp,file)
+                  dep.parent.mkdir(parents=True,exist_ok=True)
+                  for pad,line in [("",8),("// padding\n\n",10)]:
+                      for valid in (True,False):
+                          dep.write_text(template.replace("    ret a[i]",pad+"    "+("ret 0" if valid else "ret a[i]")))
+                          cmd=["target/debug/noesis","check",str(root)]
+                          h=subprocess.run(cmd,capture_output=True,text=True)
+                          j=subprocess.run(cmd+["--diag","json"],capture_output=True,text=True)
+                          r=json.loads(j.stdout)
+                          print(file, line, valid, "exits", h.returncode,j.returncode,h.stdout.strip() or h.stderr.strip(), json.dumps(r,ensure_ascii=False), flush=True)
+                          assert h.returncode == j.returncode == int(not valid) and r["ok"] == valid
+                          assert (r["functions_verified"] == 4 and r["path"] == str(root)) if valid else (r["diagnostics"][0]["code"] == "E3001" and r["diagnostics"][0]["line"] == line and r["path"] == str(dep))
+          PY
+      - name: M13 MCP regressions
+        run: cargo test --locked --test mcp_server m13_
+      - name: Frontend and runtime regressions
+        run: cargo test --locked --test n3_frontend --test generics_enum_modules --test counterexample_diag --test m12_containers --test m12_async_n3
+      - name: Locked clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Full locked suite
+        run: cargo test --locked
