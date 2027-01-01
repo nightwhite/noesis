@@ -214,28 +214,9 @@ fn n3_arena_alloc_par_for_and_multifile_use() {
     let mut loader = MemoryModuleLoader::new();
     loader.insert(
         "math_util",
-        r#"!N3
-pub fn double_val(x: u64) -> u64 {
-    ret x * 2
-}
-"#,
+        include_str!("fixtures/m13_n3_check/math_util.noe"),
     );
-    let main_src = r#"!N3
-use math_util double_val
-
-fn arena_and_par(src: ro<u64>, dst: mut<u64>, ar: arena) -> usize {
-    let n = min(#src, #dst)
-    let tmp = arena_alloc<u64>(ar, n)
-    let m = min(n, #tmp)
-    for i in 0..m {
-        tmp[i] = double_val(src[i])
-    }
-    par for i in 0..m {
-        dst[i] = tmp[i] + 1
-    }
-    ret m
-}
-"#;
+    let main_src = include_str!("fixtures/m13_n3_check/main.noe");
     let lowered = lower_frontend_source_with_loader("main", main_src, &loader)
         .expect("resolve multi-file !N3");
     let (sys_mod, cert) = compile_frontend_to_sys(&lowered).expect("verify multi-file !N3");
@@ -616,4 +597,387 @@ fn bad_access(a: ro<u64>, idx: usize) -> u64 {
     assert!(sk_txt.contains("!N3") && sk_txt.contains("noesis lower"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m13_composite_map_externs_flattened_values_and_access() {
+    let src = r#"// Before the dialect header.
+!N3
+extern fn prior(u64) -> u64
+struct Pair {
+    x: u64,
+    y: u64,
+}
+extern fn after(u64) -> u64
+
+pub fn probe(a: ro<u64>, i: usize) -> u64 {
+    let pair = Pair { x: 7, y: 4 }
+    ret a[i] + pair.x
+}
+"#;
+    let out = lower_n3_to_n2_with_map(src).unwrap();
+    assert_eq!(
+        out.n2_source,
+        "!N2\nextern fn prior u64 -> u64\nextern fn after u64 -> u64\n\
+         pub fn probe %0:ro<u64> %1:usize -> u64\n  %2:u64 = add 7 0\n  %3:u64 = add 4 0\n  %4:u64 = ld %0 %1\n  %5:u64 = add %4 %2\n  ret %5\nend\n"
+    );
+    assert_eq!(out.line_map.len(), out.n2_source.lines().count());
+    assert!(out
+        .line_map
+        .iter()
+        .all(|n| (1..=src.lines().count()).contains(n)));
+    assert_eq!(out.line_map, [2, 3, 8, 10, 11, 11, 12, 12, 12, 10]);
+}
+
+#[test]
+fn m13_composite_map_frontend_errors() {
+    let prefix = "!N3\nstruct Pair { x: u64, y: u64 }\n\n// discarded comment\nfn probe() {\n";
+    // Malformed token is diagnosed by the composite parser in original coordinates;
+    // the well-formed guard reaches ordinary N3 lowering in rewritten coordinates.
+    for (statement, keyword) in [("ret )", "expression"), ("guard true", "comparison")] {
+        let err = lower_n3_to_n2_with_map(&format!("{prefix}{statement}\n}}\n")).unwrap_err();
+        assert!(err.message.contains(keyword), "{err:?}");
+        assert_eq!(err.line, Some(6), "{statement}: {err:?}");
+    }
+}
+
+#[test]
+fn m13_composite_map_physical_newlines_and_extern_stub_identity() {
+    let markers = [
+        (
+            "fn marker() -> u8 {\n ret '\n'\n}",
+            "fn marker -> u8\n  ret 10\nend\n",
+        ),
+        (
+            "fn marker(a: ro<u8>) -> bool {\n ret a.at(0, \"\\\n\")\n}",
+            concat!(
+                "fn marker %0:ro<u8> -> bool\n",
+                "  %1:usize = len %0\n",
+                "  var %2:bool = false\n",
+                "  %3:bool = le 1 %1\n",
+                "  if_cond %3\n",
+                "    %4:usize = sub %1 1\n",
+                "    %5:bool = le 0 %4\n",
+                "    if_cond %5\n",
+                "      var %6:bool = true\n",
+                "      %7:u8 = ld %0 0\n",
+                "      %8:bool = eq %7 10\n",
+                "      %9:bool = and %6 %8\n",
+                "      set %6 = %9\n",
+                "      set %2 = %6\n",
+                "    end\n",
+                "  end\n",
+                "  ret %2\n",
+                "end\n",
+            ),
+        ),
+    ];
+    for (marker, lowered_marker) in markers {
+        let prefix = format!("!N3\nstruct Pair {{ x: u64 }}\n{marker}\nextern fn foo() -> u64\n");
+        // Without a following function the old bug leaves the synthetic foo body
+        // in the canonical module. With one, it can strip the real header instead.
+        for following in ["", "fn following() -> u64 {\n ret 3\n}\n"] {
+            let src = format!("{prefix}{following}");
+            let out = lower_n3_to_n2_with_map(&src).unwrap();
+            let expected_suffix = if following.is_empty() {
+                ""
+            } else {
+                "fn following -> u64\n  ret 3\nend\n"
+            };
+            assert_eq!(
+                out.n2_source,
+                format!("!N2\nextern fn foo -> u64\n{lowered_marker}{expected_suffix}"),
+            );
+            let mut expected = vec![1, 7, 3];
+            expected.extend(std::iter::repeat_n(4, lowered_marker.lines().count() - 2));
+            expected.push(3);
+            if !following.is_empty() {
+                expected.extend([8, 9, 8]);
+            }
+            assert_eq!(out.line_map, expected);
+            let cert = verify_sys_module(&parse_sys_noe(&out.n2_source).unwrap()).unwrap();
+            assert_eq!(
+                cert.functions.len(),
+                if following.is_empty() { 1 } else { 2 }
+            );
+        }
+    }
+}
+
+#[test]
+fn m13_raii_map_minimal() {
+    let template = include_str!("fixtures/m13_raii_origins/solo.noe");
+    for (prefix, expected) in [("", 8), ("// leading comment\n\n", 10)] {
+        let src = format!("{prefix}{template}");
+        let out = lower_n3_to_n2_with_map(&src).unwrap();
+        assert_eq!(
+            out.n2_source,
+            include_str!("fixtures/m13_raii_origins/solo.n2")
+        );
+        let module = parse_sys_noe(&out.n2_source).unwrap();
+        let err = verify_sys_module(&module).unwrap_err();
+        assert!(err.to_string().contains("UNPROVEN BOUNDS"), "{err}");
+        let good = lower_n3_to_n2_with_map(&src.replace("ret a[i]", "ret 0")).unwrap();
+        let cert = verify_sys_module(&parse_sys_noe(&good.n2_source).unwrap()).unwrap();
+        assert_eq!(cert.functions.len(), 3);
+        let load = out
+            .n2_source
+            .lines()
+            .position(|s| s.contains(":u64 = ld "))
+            .unwrap();
+        assert_eq!(out.line_map[load], expected);
+        assert_eq!(out.line_map.len(), out.n2_source.lines().count());
+        assert!(out
+            .line_map
+            .iter()
+            .all(|n| (1..=src.lines().count()).contains(n)));
+    }
+}
+
+#[test]
+fn m13_raii_map_expansions() {
+    let src = include_str!("fixtures/m13_raii_origins/cleanup.noe");
+    let output = lower_n3_to_n2_with_map(src).unwrap();
+    assert_eq!(
+        output.n2_source,
+        include_str!("fixtures/m13_raii_origins/cleanup.n2")
+    );
+    let cert = verify_sys_module(&parse_sys_noe(&output.n2_source).unwrap()).unwrap();
+    assert_eq!(
+        (cert.functions.len(), cert.total_eliminated_bounds_checks()),
+        (2, 1)
+    );
+    // Exercise an explicit return snapshot, natural branch cleanup, first literal
+    // deduplication and each runtime declaration's first requiring construct.
+    let mut expected = vec![2, 3, 9, 10, 6, 5, 6, 7, 8, 9, 7, 10, 10, 10, 5];
+    expected.extend(std::iter::repeat_n(6, 9));
+    assert_eq!(output.line_map, expected);
+
+    // A use directive has a real origin even though this lowering-only fixture
+    // intentionally supplies no external module loader.
+    let imported = src.replace("extern fn", "use other symbol\n\nextern fn");
+    let out = lower_n3_to_n2_with_map(&imported).unwrap();
+    assert_eq!(out.n2_source.lines().nth(1), Some("use other symbol"));
+    assert_eq!(&out.line_map[..3], &[2, 3, 5]);
+}
+
+#[test]
+fn m13_raii_map_composite_and_errors() {
+    let src = include_str!("fixtures/m13_raii_origins/solo.noe");
+    let composite = src
+        .replace("fn label_len", "struct Pair { x: u64 }\nfn label_len")
+        .replace(
+            "    ret a[i]",
+            "    let pair = Pair { x: 7 }\n    ret a[i] + pair.x",
+        );
+    let physical = src.replace("\"x\"", "\"x\\\ny\"");
+    for (input, snapshot, expected, checks) in [
+        (
+            composite,
+            include_str!("fixtures/m13_raii_origins/composite.n2"),
+            10,
+            1,
+        ),
+        (
+            physical,
+            include_str!("fixtures/m13_raii_origins/physical.n2"),
+            9,
+            3,
+        ),
+    ] {
+        let out = lower_n3_to_n2_with_map(&input).unwrap();
+        assert_eq!(out.n2_source, snapshot);
+        let load = out
+            .n2_source
+            .lines()
+            .position(|s| s.contains(":u64 = ld "))
+            .unwrap();
+        assert_eq!(out.line_map[load], expected);
+        let err = verify_sys_module(&parse_sys_noe(&out.n2_source).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("UNPROVEN BOUNDS"));
+        let good = lower_n3_to_n2_with_map(&input.replace("ret a[i]", "ret 0")).unwrap();
+        let cert = verify_sys_module(&parse_sys_noe(&good.n2_source).unwrap()).unwrap();
+        assert_eq!(
+            (cert.functions.len(), cert.total_eliminated_bounds_checks()),
+            (3, checks)
+        );
+    }
+
+    for (statement, keyword) in [("ret )", "in expression"), ("guard true", "comparison")] {
+        let err = lower_n3_to_n2_with_map(&src.replace("ret a[i]", statement)).unwrap_err();
+        assert_eq!(err.line, Some(8), "{err:?}");
+        assert!(err.message.contains(keyword), "{err:?}");
+    }
+}
+
+#[test]
+fn m13_raii_headerless_public_api() {
+    let solo = include_str!("fixtures/m13_raii_origins/solo.noe");
+    let src = format!(
+        "// an implicit module\n\n{}",
+        solo.strip_prefix("!N3\n").unwrap()
+    );
+    let expected = include_str!("fixtures/m13_raii_origins/solo.n2");
+    let mapped = lower_n3_to_n2_with_map(&src).expect("headerless RAII previously lowered");
+    // This annotation is the start of the module, not a fictitious !N3 token.
+    assert_eq!(mapped.line_map.first(), Some(&3));
+    assert_eq!(mapped.n2_source, expected);
+    assert_eq!(lower_n3_to_n2(&src).unwrap(), expected);
+    let good = lower_n3_to_n2(&src.replace("ret a[i]", "ret 0")).unwrap();
+    let cert = verify_sys_module(&parse_sys_noe(&good).unwrap()).unwrap();
+    assert_eq!(cert.functions.len(), 3);
+}
+
+#[path = "fixtures/m13_scalar_match/cases.rs"]
+mod scalar_match_cases;
+
+#[test]
+fn m13_scalar_match_arm_origins() {
+    use noesis::sys::frontend::FrontendErrorKind;
+    use scalar_match_cases::{cases, Fault};
+
+    let mut wrong = Vec::new();
+    for case in cases() {
+        if case.name.starts_with("raii=true/") {
+            let public_text =
+                noesis::sys::frontend::n3_std_raii::desugar_n3_std_raii(&case.source).unwrap();
+            let golden = match (case.name.contains("Bounds"), case.fault) {
+                (true, Some(Fault::Bounds)) => {
+                    include_str!("fixtures/m13_scalar_match/raii_bounds_bad.desugared.n3")
+                }
+                (true, None) => {
+                    include_str!("fixtures/m13_scalar_match/raii_bounds_ok.desugared.n3")
+                }
+                (false, Some(Fault::Unreachable)) => {
+                    include_str!("fixtures/m13_scalar_match/raii_unreachable_bad.desugared.n3")
+                }
+                (false, None) => {
+                    include_str!("fixtures/m13_scalar_match/raii_unreachable_ok.desugared.n3")
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(public_text, golden);
+        }
+        let loc = match case.fault {
+            Some(Fault::Unreachable) => {
+                let err = lower_n3_to_n2_with_map(&case.source).unwrap_err();
+                assert_eq!(
+                    err.kind,
+                    FrontendErrorKind::DuplicateMatchArm,
+                    "{}",
+                    case.name
+                );
+                assert!(
+                    err.message.contains("unreachable match arm after wildcard"),
+                    "{err}"
+                );
+                err.line
+            }
+            _ => {
+                let mapped = lower_n3_to_n2_with_map(&case.source).unwrap();
+                assert_eq!(mapped.n2_source, case.snapshot.unwrap(), "{}", case.name);
+                assert_eq!(mapped.line_map.len(), mapped.n2_source.lines().count());
+                let module = parse_sys_noe(&mapped.n2_source).unwrap();
+                if let Some(Fault::Bounds) = case.fault {
+                    let err = verify_sys_module(&module).unwrap_err();
+                    assert!(err.to_string().contains("UNPROVEN BOUNDS"), "{err}");
+                    let ld = mapped
+                        .n2_source
+                        .lines()
+                        .enumerate()
+                        .skip_while(|(_, s)| !s.starts_with("fn probe "))
+                        .take_while(|(_, s)| *s != "end")
+                        .find(|(_, s)| s.contains(":u64 = ld "))
+                        .expect("the real probe bounds load")
+                        .0;
+                    Some(mapped.line_map[ld])
+                } else {
+                    let cert = verify_sys_module(&module).unwrap();
+                    assert_eq!(
+                        (cert.functions.len(), cert.total_eliminated_bounds_checks()),
+                        (case.functions, case.checks),
+                        "{}",
+                        case.name
+                    );
+                    continue;
+                }
+            }
+        };
+        assert_eq!(
+            case.source.lines().nth(case.line - 1).unwrap().trim(),
+            case.target.trim()
+        );
+        println!(
+            "{}: actual={loc:?} expected={} ({})",
+            case.name, case.line, case.target
+        );
+        if loc != Some(case.line) {
+            wrong.push((case.name, loc, case.line));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "incorrect original arm locations: {wrong:?}"
+    );
+}
+
+#[test]
+fn m13_scalar_match_recursive_origins() {
+    use scalar_match_cases::recursive_cases;
+    let mut wrong = Vec::new();
+    for case in recursive_cases() {
+        let out = lower_n3_to_n2_with_map(&case.source).unwrap();
+        assert_eq!(out.n2_source, case.snapshot.unwrap(), "{}", case.name);
+        let module = parse_sys_noe(&out.n2_source).unwrap();
+        if case.fault.is_some() {
+            let public_golden = match case.name.split_once('/').unwrap().0 {
+                "nested" => include_str!("fixtures/m13_scalar_match/nested.desugared.n3"),
+                "cleanup" => include_str!("fixtures/m13_scalar_match/cleanup.desugared.n3"),
+                "wrapped" => include_str!("fixtures/m13_scalar_match/wrapped.desugared.n3"),
+                _ => unreachable!(),
+            };
+            let public =
+                noesis::sys::frontend::n3_std_raii::desugar_n3_std_raii(&case.source).unwrap();
+            assert_eq!(public, public_golden, "{}", case.name);
+            assert_eq!(
+                case.source.lines().nth(case.line - 1).unwrap().trim(),
+                case.target
+            );
+            let err = verify_sys_module(&module).unwrap_err();
+            assert!(err.to_string().contains("UNPROVEN BOUNDS"));
+            let load = out
+                .n2_source
+                .lines()
+                .position(|s| s.contains(":u64 = ld "))
+                .unwrap();
+            let actual = out.line_map[load];
+            if case.name.starts_with("wrapped/") {
+                let all_load_origins = out
+                    .n2_source
+                    .lines()
+                    .enumerate()
+                    .filter_map(|(i, text)| text.contains(":u64 = ld ").then_some(out.line_map[i]))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    all_load_origins,
+                    [10, 11],
+                    "identical RHS spellings keep distinct origins"
+                );
+            }
+            println!("{} source line {actual} expected {}", case.name, case.line);
+            if actual != case.line {
+                wrong.push((case.name, actual, case.line));
+            }
+        } else {
+            let cert = verify_sys_module(&module).unwrap();
+            assert_eq!(
+                (cert.functions.len(), cert.total_eliminated_bounds_checks()),
+                (case.functions, case.checks)
+            );
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "wrong recursive scalar-arm coordinates: {wrong:?}"
+    );
 }

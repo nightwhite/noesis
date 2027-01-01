@@ -1,0 +1,11 @@
+!N2
+fn probe %0:ro<u64> %1:usize %2:bool -> u64
+  var %3:u64 = 0
+  %4:bool = eq %2 true
+  if_cond %4
+    set %3 = 0
+  else_br
+    set %3 = 0
+  end
+  ret %3
+end

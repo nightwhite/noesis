@@ -1,0 +1,45 @@
+!N2
+
+fn ringbuffer_batch_xchg %0:mut<u64> %1:ro<u64> %2:mut<u64> %3:usize %4:usize %5:usize -> u64
+  %6:usize = len %0
+  guard_pow2 %6
+  %7:usize = sub %6 1
+  %8:usize = len %1
+  %9:usize = len %2
+  %10:usize = min %8 %9
+  guard <= 1 %5
+  %11:usize = min %5 %6
+  var %12:usize = %3
+  var %13:usize = %4
+  var %14:usize = 0
+  var %15:u64 = 0x9e3779b97f4a7c15
+  while_lt %14 %10
+    %16:usize = sub %10 %14
+    %17:usize = min %16 %11
+    %18:usize = add %14 %17
+    %19:bool = le %18 %10
+    if_cond %19
+      for_range %20 %14 %18
+        %21:u64 = ld %1 %20
+        %22:usize = and %13 %7
+        st %0 %22 %21
+        %23:usize = add %13 1
+        set %13 = %23
+      end
+      for_range %24 %14 %18
+        %25:usize = and %12 %7
+        %26:u64 = ld %0 %25
+        st %2 %24 %26
+        %27:usize = add %12 1
+        set %12 = %27
+        %28:u64 = rotl %15 7
+        %29:u64 = xor %28 %26
+        set %15 = %29
+      end
+      set %14 = %18
+    else_br
+      break_loop
+    end
+  end
+  ret %15
+end

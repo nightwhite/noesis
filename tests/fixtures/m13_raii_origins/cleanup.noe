@@ -1,0 +1,11 @@
+// RAII cleanup origins
+!N3
+extern fn prior(i64) -> i64
+
+fn exercise(flag: bool) -> i64 {
+    let outer = "x"
+    if flag {
+        let inner = "x"
+    }
+    ret outer.len()
+}

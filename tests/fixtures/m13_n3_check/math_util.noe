@@ -1,0 +1,4 @@
+!N3
+pub fn double_val(x: u64) -> u64 {
+    ret x * 2
+}

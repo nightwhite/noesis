@@ -1,0 +1,309 @@
+{
+  "cases": [
+    {
+      "backends": {
+        "execute": {
+          "noesis": "noesis-llvm",
+          "rust": "rustc-llvm"
+        }
+      },
+      "build": {
+        "noesis": [
+          "./noesis",
+          "build",
+          "ring.noe",
+          "--backend",
+          "llvm",
+          "--crate-type",
+          "cdylib",
+          "--no-cache",
+          "-o",
+          "noesis-ring.so"
+        ],
+        "rust": [
+          "rustc",
+          "--edition=2021",
+          "--crate-type",
+          "cdylib",
+          "-C",
+          "opt-level=3",
+          "-C",
+          "target-cpu=native",
+          "-C",
+          "panic=abort",
+          "-C",
+          "linker=clang-19",
+          "-C",
+          "linker-features=-lld",
+          "-C",
+          "link-arg=-fuse-ld=bfd",
+          "ring.rs",
+          "-o",
+          "rust-ring.so"
+        ]
+      },
+      "class": "same-algorithm-layout",
+      "commands": {
+        "execute": {
+          "noesis": [
+            "./driver",
+            "ring",
+            "./noesis-ring.so",
+            "ring.input",
+            "result.bin"
+          ],
+          "rust": [
+            "./driver",
+            "ring",
+            "./rust-ring.so",
+            "ring.input",
+            "result.bin"
+          ]
+        }
+      },
+      "id": "ring",
+      "input_bytes": 8388608,
+      "input_sha256": "dfb5006c1279ed96955e70fa9241256c288b7ee9bb23aa0b894e6d4656932552",
+      "layout": {
+        "burst": 64,
+        "cursor": 1000,
+        "dst_bytes": 8388608,
+        "ring_bytes": 8192,
+        "ring_init": "zero"
+      },
+      "modes": [
+        "execute"
+      ],
+      "oracles": {
+        "execute": "ba1b7e9a6e7099a5452ef09b52f035b5ff805c9e2e47fb956226360a4d1a55bc"
+      },
+      "output_bytes": 8396808,
+      "work_units": {
+        "count": 1048576,
+        "unit": "messages"
+      }
+    },
+    {
+      "backends": {
+        "execute": {
+          "noesis": "noesis-llvm",
+          "rust": "rustc-llvm"
+        }
+      },
+      "build": {
+        "noesis": [
+          "./noesis",
+          "build",
+          "lz4.noe",
+          "--backend",
+          "llvm",
+          "--crate-type",
+          "cdylib",
+          "--no-cache",
+          "-o",
+          "noesis-lz4.so"
+        ],
+        "rust": [
+          "rustc",
+          "--edition=2021",
+          "--crate-type",
+          "cdylib",
+          "-C",
+          "opt-level=3",
+          "-C",
+          "target-cpu=native",
+          "-C",
+          "panic=abort",
+          "-C",
+          "linker=clang-19",
+          "-C",
+          "linker-features=-lld",
+          "-C",
+          "link-arg=-fuse-ld=bfd",
+          "lz4.rs",
+          "-o",
+          "rust-lz4.so"
+        ]
+      },
+      "class": "same-algorithm-layout",
+      "commands": {
+        "execute": {
+          "noesis": [
+            "./driver",
+            "lz4",
+            "./noesis-lz4.so",
+            "lz4.input",
+            "result.bin"
+          ],
+          "rust": [
+            "./driver",
+            "lz4",
+            "./rust-lz4.so",
+            "lz4.input",
+            "result.bin"
+          ]
+        }
+      },
+      "id": "lz4",
+      "input_bytes": 1048576,
+      "input_sha256": "18610069450f92463c91f7cdc977dfba9b4d0ca93ffff7992a462ba12b7e531c",
+      "layout": {
+        "dst_bytes": 2097168,
+        "scratch_bytes": 16384,
+        "scratch_init": "poisoned; 4096 u32 zeros inside call"
+      },
+      "modes": [
+        "execute"
+      ],
+      "oracles": {
+        "execute": "154a8ef6ff432df740f9f450814544653e75858b1d6d11ddd3a740be5d0ab02c"
+      },
+      "output_bytes": 73578,
+      "work_units": {
+        "count": 1048576,
+        "unit": "input_bytes"
+      }
+    },
+    {
+      "backends": {
+        "execute": {
+          "noesis": "noesis-llvm",
+          "rust": "rustc-llvm"
+        }
+      },
+      "build": {
+        "noesis": [
+          "./noesis",
+          "build",
+          "csv.noe",
+          "--backend",
+          "llvm",
+          "--crate-type",
+          "cdylib",
+          "--no-cache",
+          "-o",
+          "noesis-csv.so"
+        ],
+        "rust": [
+          "rustc",
+          "--edition=2021",
+          "--crate-type",
+          "cdylib",
+          "-C",
+          "opt-level=3",
+          "-C",
+          "target-cpu=native",
+          "-C",
+          "panic=abort",
+          "-C",
+          "linker=clang-19",
+          "-C",
+          "linker-features=-lld",
+          "-C",
+          "link-arg=-fuse-ld=bfd",
+          "csv.rs",
+          "-o",
+          "rust-csv.so"
+        ]
+      },
+      "class": "optimized-file-system",
+      "commands": {
+        "execute": {
+          "noesis": [
+            "./driver",
+            "csv",
+            "./noesis-csv.so",
+            "csv.input",
+            "result.bin"
+          ],
+          "rust": [
+            "./driver",
+            "csv",
+            "./rust-csv.so",
+            "csv.input",
+            "result.bin"
+          ]
+        }
+      },
+      "id": "csv",
+      "input_bytes": 4194304,
+      "input_sha256": "f076a504ad6ddaea8065bc48a0c2241961387bf804b18db130be8705c1febdcc",
+      "layout": {
+        "dst_bytes": 16777216,
+        "dst_init": "zero"
+      },
+      "modes": [
+        "execute"
+      ],
+      "oracles": {
+        "execute": "253e7be0d4cc580654b44501d1e5291a111f5b5eccbe06423f4f4b679d6a2a74"
+      },
+      "output_bytes": 479352,
+      "work_units": {
+        "count": 4194304,
+        "unit": "input_bytes"
+      }
+    }
+  ],
+  "origin": {
+    "csv": "NOESIS_SRC_CSV_SCANNER verbatim; RUST_SRC_CSV_SCANNER + slice ABI wrapper",
+    "file": "bench/noesis_bench/tasks.rs",
+    "lz4": "NOESIS_SRC_LZ4_COMPRESS and RUST_SRC_LZ4_COMPRESS with caller-owned u32[4096] scratch (instead of arena/stack); reset inside both calls; Rust slice ABI wrapper",
+    "revision": "f355b280d8d1e2618ce0884a8791224009fdbb82",
+    "ring": "NOESIS_SRC_RINGBUFFER verbatim; RUST_SRC_RINGBUFFER safe workload + audited slice ABI wrapper"
+  },
+  "policy": {
+    "buffers": "64-byte aligned; 64-byte canaries each end; destinations zeroed, LZ4 scratch poisoned outside call; no overlapping slices",
+    "cache": "read all input bytes before each side; no system cache flush; fresh worker process and destination each time; no fsync/durability claim",
+    "counts": "ring 1048576 messages, LZ4 1048576 bytes, CSV 4194304 bytes, same full corpus in smoke and full",
+    "csv": "quote parity scanner; unquoted comma offsets and LF offsets | 0x80000000, CR ignored; little-endian u64 packed row_count/count then u32 tape; not a general CSV parser",
+    "endianness": "little",
+    "endpoint": "ring/LZ4 CLOCK_MONOTONIC interval around identical C ABI call only; CSV monotonic wall time from fresh same driver launch to exit through read/scan/write/close; excludes full post-run oracle",
+    "limits": {
+      "address_space_bytes": 2147483648,
+      "seconds": 30
+    },
+    "lz4": "greedy in-repository block format (not standard LZ4 interchange), canonical bytes and entire decoded payload; preallocated scratch/dst, scratch zeroing included",
+    "optimization": "native -O3 with compiler-specific vector tuning, not isolated language effect",
+    "ring": "one process sequential enqueue/dequeue batch, equal initial head/tail 1000, cap 1024, burst 64; verify checksum + messages + entire final ring; not concurrency",
+    "rss": "Linux /proc/self/status VmHWM for the post-exec driver address space; not inherited parent high-water RSS",
+    "scope": "smoke never headline; full only on isolated preregistered host; no cross-host aggregate"
+  },
+  "protocol_sha256": "60b625432959b252acf999e687c1bc11a23fc3a33135b9c42f5be4ebff7a9218",
+  "schema": "noesis.runtime-corpus/1",
+  "small_goldens": {
+    "csv": {
+      "input_hex": "612c22622c63220a",
+      "output_bytes": 16,
+      "output_hex": "02000000010000000100000007000080",
+      "output_sha256": "ed0c0ef6fcfe0a41be96ac26ac937693fe34f01648407dd13d2e0b41a91ab34c"
+    },
+    "lz4": {
+      "input_hex": "616263616263616263616263616263616263616263",
+      "output_bytes": 7,
+      "output_hex": "026162638e0300",
+      "output_sha256": "17598ef25b8224d12befdde1f54a0463da82c96d38d98764ec3725195bf31480"
+    },
+    "ring": {
+      "input_hex": "01000000000000000200000000000000",
+      "output_bytes": 8216,
+      "output_sha256": "2a3ab914938c447f54a01b389e3cee2ca483d3f96c83bf9011c30648970c0a7c"
+    }
+  },
+  "source_hashes": {
+    "build_reference.py": "162c8dff9ef9d7e10dda6e81946645fd49053424e7d50dc91fd0391ffd535633",
+    "csv.noe": "5e88e0cd4b60884a43200983c02afb70e3b42e5e30f09cb83aa1df33bb9a9b7e",
+    "csv.rs": "0ce133ac0a6b6ece88d75192c1f28a18c63f197b59fd10f7e4ab94a65630a33f",
+    "driver.c": "e02d30cea561b00b91882afe8ca695d4df0acb1d2e67413af1ac1316b8dbcad4",
+    "lz4.noe": "c38d1d347f23847ba75974ddfb1d31395593cd0d66c9c67d95e419abdfa9e344",
+    "lz4.rs": "31f7a4c576b5fb9534f2857086452d32f1f4cb0e39e7375ceadbbf348c74a5bc",
+    "pairing.py": "92e4f061e23b2fcc00350ee8fa8903168e8d63f00318921e391b5e0fe6a56509",
+    "preregister_runtime.py": "076c945049dd51e3b464ea1106a93d5a0b53bf87fc8ba989555fadbbe98c3f4d",
+    "replay.py": "e379a1ad6da869150a7e1bc5b5fccdeaa35890bf63659198107b407777b7638a",
+    "ring.noe": "89ff30bda3e92a881e1b2f5ceec49996f88188bb02d14f9ec744c3a708f4c844",
+    "ring.rs": "feafe8b42823eb94f65efae6b7a1892dfa4da999729df7fb0355b2601355e758",
+    "runtime.py": "f5ea0abc6f044b9a07802da58cd3688c9b37974e78594c2972872130d8df435f",
+    "runtime_oracles.py": "b40bc1f3c54770d6a3801bfa90dd44cd7c4406f2256be5c98b067abaf6d887ff",
+    "validation.py": "df83110896f8be2e9fa6b6b41d97c6a078fb2ee10bc08f695334d285105b1578"
+  }
+}

@@ -790,3 +790,37 @@ fn test_19_checked_in_leaderboard_artifacts_exist_and_parse() {
     assert!(md.contains("offline-deterministic-simulation"));
     assert!(md.contains("10 / 10 (100% Exact)"));
 }
+
+#[test]
+fn legacy_live_requires_behavior_protocol() {
+    // Run in a child so the test never mutates credentials/PATH for parallel tests.
+    // A moved guard that tries a benchmark cannot build its temporary LLVM artifact.
+    if std::env::var_os("NOESIS_TEST_LEGACY_LIVE_CHILD").is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "legacy_live_requires_behavior_protocol",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("NOESIS_TEST_LEGACY_LIVE_CHILD", "1")
+            .env("PATH", "/dev/null")
+            .env("TMPDIR", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let config = HarnessConfig {
+        quick: true,
+        live_api: true,
+        task_filter: Some(TaskId::RaySphere),
+    };
+    let err = run_full_harness(&config).expect_err("must reject --live");
+    assert!(err.contains("paired behavioral"), "{err}");
+}

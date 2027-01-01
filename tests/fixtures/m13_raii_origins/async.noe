@@ -1,0 +1,21 @@
+!N3
+fn double_plus(v: i64, inc: i64) -> i64 {
+    ret v * 2 + inc
+}
+
+async fn main() -> i64 {
+    var cleanup: i64 = 0
+    defer {
+        cleanup = cleanup * 10 + 1
+    }
+    let a = await double_plus(5, 1)
+    defer {
+        cleanup = cleanup * 10 + 2
+    }
+    let b = await double_plus(a, 3)
+    defer {
+        cleanup = cleanup * 10 + 3
+    }
+    let c = await (b + 4)
+    ret a + b + c
+}

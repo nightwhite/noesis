@@ -1,0 +1,121 @@
+!N2
+
+fn csv_scan_delims %0:ro<u8> %1:mut<u32> -> u64
+  %2:usize = len %0
+  %3:usize = len %1
+  guard <= %2 %3
+  %4:usize = shr %2 6
+  %5:usize = mul_checked %4 64
+  guard <= %5 %2
+  var %6:usize = 0
+  var %7:u64 = 0
+  var %8:u64 = 0
+  for_range %9 0 %4
+    %10:usize = mul %9 64
+    %11:usize = add %10 512
+    prefetch %0 %11
+    var %12:u64 = 0
+    var %13:u64 = 0
+    var %14:u64 = 0
+    for_range %15 0 64
+      %16:usize = add %10 %15
+      %17:u8 = ld %0 %16
+      %18:bool = eq %17 34
+      %19:bool = eq %17 44
+      %20:bool = eq %17 10
+      %21:u64 = cast u64 %15
+      %22:u64 = cast u64 %18
+      %23:u64 = cast u64 %19
+      %24:u64 = cast u64 %20
+      %25:u64 = shl %22 %21
+      %26:u64 = shl %23 %21
+      %27:u64 = shl %24 %21
+      %28:u64 = or %12 %25
+      %29:u64 = or %13 %26
+      %30:u64 = or %14 %27
+      set %12 = %28
+      set %13 = %29
+      set %14 = %30
+    end
+    %31:u64 = shl %12 1
+    %32:u64 = xor %12 %31
+    %33:u64 = shl %32 2
+    %34:u64 = xor %32 %33
+    %35:u64 = shl %34 4
+    %36:u64 = xor %34 %35
+    %37:u64 = shl %36 8
+    %38:u64 = xor %36 %37
+    %39:u64 = shl %38 16
+    %40:u64 = xor %38 %39
+    %41:u64 = shl %40 32
+    %42:u64 = xor %40 %41
+    %43:u64 = xor %42 %7
+    %44:u64 = shr %43 63
+    %45:u64 = sub 0 %44
+    set %7 = %45
+    %46:u64 = not %43
+    %47:u64 = and %14 %46
+    %48:u64 = or %13 %14
+    %49:u64 = and %48 %46
+    %50:u64 = popcnt %47
+    %51:u64 = add %8 %50
+    set %8 = %51
+    %52:u64 = popcnt %49
+    %53:usize = cast usize %52
+    %54:usize = add %6 %53
+    %55:bool = le %54 %3
+    if_cond %55
+      %56:u32 = cast u32 %10
+      var %57:u64 = %49
+      for_range %58 %6 %54
+        %59:u64 = sub 0 %57
+        %60:u64 = and %57 %59
+        %61:u64 = sub %60 1
+        %62:u32 = popcnt %61
+        %63:u32 = add %56 %62
+        %64:u64 = and %47 %60
+        %65:bool = ne %64 0
+        %66:u32 = or %63 0x80000000
+        %67:u32 = sel %65 %66 %63
+        st %1 %58 %67
+        %68:u64 = sub %57 1
+        %69:u64 = and %57 %68
+        set %57 = %69
+      end
+      set %6 = %54
+    end
+  end
+  guard <= %6 %5
+  %70:bool = ne %7 0
+  var %71:bool = %70
+  for_range %72 %5 %2
+    %73:u8 = ld %0 %72
+    %74:bool = eq %73 34
+    if_cond %74
+      %75:bool = not %71
+      set %71 = %75
+    else_br
+      %76:bool = not %71
+      if_cond %76
+        %77:bool = eq %73 44
+        %78:bool = eq %73 10
+        %79:bool = or %77 %78
+        if_cond %79
+          %80:u32 = cast u32 %72
+          %81:u32 = or %80 0x80000000
+          %82:u32 = sel %78 %81 %80
+          st %1 %6 %82
+          %83:usize = add %6 1
+          set %6 = %83
+          %84:u64 = sel %78 1 0
+          %85:u64 = add %8 %84
+          set %8 = %85
+        end
+      end
+    end
+  end
+  %86:u64 = shl %8 32
+  %87:u64 = cast u64 %6
+  %88:u64 = or %86 %87
+  ret %88
+end
