@@ -1,0 +1,110 @@
+name: GNU/Linux x64 release package
+
+on:
+  pull_request:
+  workflow_call:
+    inputs:
+      tag:
+        description: Validated release tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    # Ubuntu Official Image, amd64 manifest (2026-12-16).
+    container: ubuntu:24.04@sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a
+    env:
+      TAG: ${{ inputs.tag || 'v0.0.0-smoke' }}
+    steps:
+      - name: Install build tools in the baseline userspace
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git
+          test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.39'
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - name: Build and stage the GNU/Linux x64 release archive once
+        run: |
+          sh scripts/package-linux-x64.sh "$TAG" mirror
+          cp scripts/install.sh mirror/
+      - name: Retrieve the four other release archives for the final manifest
+        if: inputs.tag != ''
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: other-targets
+      - name: Freeze the manifest consumed by the installer and publisher
+        env:
+          TAGGED_RELEASE: ${{ inputs.tag != '' }}
+        run: |
+          cd mirror
+          sha256sum noesis-*.tar.gz install.sh > SHA256SUMS.txt
+          if [ "$TAGGED_RELEASE" = true ]; then
+            (cd ../other-targets && sha256sum \
+              "noesis-$TAG-aarch64-unknown-linux-gnu.tar.gz" \
+              "noesis-$TAG-aarch64-apple-darwin.tar.gz" \
+              "noesis-$TAG-x86_64-apple-darwin.tar.gz" \
+              "noesis-$TAG-x86_64-pc-windows-msvc.zip") >> SHA256SUMS.txt
+          fi
+          cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gated-linux-x64-mirror
+          path: mirror/
+          if-no-files-found: error
+
+  smoke:
+    needs: package
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Docker Official Images, amd64 manifests (Debian 2026-12-19, Ubuntu 2026-12-16).
+          - distro: debian-13
+            image: debian:13-slim@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+            glibc: 'glibc 2.41'
+          - distro: ubuntu-24.04
+            image: ubuntu:24.04@sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a
+            glibc: 'glibc 2.39'
+    name: Install and execute on ${{ matrix.distro }}
+    env:
+      IMAGE: ${{ matrix.image }}
+      EXPECTED_GLIBC: ${{ matrix.glibc }}
+      TAG: ${{ inputs.tag || 'v0.0.0-smoke' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/smoke-linux-release.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: gated-linux-x64-mirror
+          path: mirror
+      - name: Prepare clean runtime with inspection tools only
+        run: |
+          docker build --build-arg "BASE=$IMAGE" -t noesis-consumer - <<'DOCKERFILE'
+          ARG BASE
+          FROM ${BASE}
+          RUN apt-get update && apt-get install -y --no-install-recommends curl tar coreutils binutils && rm -rf /var/lib/apt/lists/*
+          DOCKERFILE
+      - name: Smoke the immutable mirror outside the checkout, offline
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp:exec,mode=1777 \
+            -e "NOESIS_SMOKE_IMAGE=$IMAGE" -e EXPECTED_GLIBC \
+            -v "$PWD/mirror:/mirror:ro" \
+            -v "$PWD/scripts/smoke-linux-release.sh:/smoke-linux-release.sh:ro" \
+            noesis-consumer sh -ec '
+              test "$(getconf GNU_LIBC_VERSION)" = "$EXPECTED_GLIBC"
+              exec sh /smoke-linux-release.sh /mirror "$1"
+            ' sh "$TAG"

@@ -22,6 +22,7 @@ NOESIS_DRY_RUN=0
 NOESIS_VERIFY_CHECKSUM=1
 NOESIS_QUIET=0
 NOESIS_TMPDIR=""
+NOESIS_STAGE_FILE=""
 
 # ---------------------------------------------------------------------------
 # Logging & Cleanup Helpers
@@ -48,12 +49,16 @@ die() {
 }
 
 cleanup() {
+    if [ -n "$NOESIS_STAGE_FILE" ]; then
+        rm -f "$NOESIS_STAGE_FILE"
+    fi
     if [ -n "${NOESIS_TMPDIR:-}" ] && [ -d "$NOESIS_TMPDIR" ]; then
         rm -rf "$NOESIS_TMPDIR"
     fi
 }
 
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
 
 # ---------------------------------------------------------------------------
 # Help
@@ -486,15 +491,19 @@ main() {
     [ -n "$found_bin" ] || die "expected binary '${BIN_NAME}' not found inside ${ARCHIVE_NAME}"
 
     mkdir -p "$INSTALL_BIN_DIR"
-    chmod 755 "$found_bin"
-    cp "$found_bin" "${INSTALL_BIN_PATH}.tmp"
-    chmod 755 "${INSTALL_BIN_PATH}.tmp"
-    mv "${INSTALL_BIN_PATH}.tmp" "$INSTALL_BIN_PATH"
-
-    info "Successfully installed Noesis ${RESOLVED_VERSION} to ${INSTALL_BIN_PATH}"
-    if [ "$IS_WINDOWS" -eq 0 ] && [ -x "$INSTALL_BIN_PATH" ]; then
-        "$INSTALL_BIN_PATH" --help >/dev/null 2>&1 || true
+    # Probe a private candidate on the destination filesystem. Keep a working
+    # installation untouched on loader/permission errors (including noexec).
+    NOESIS_STAGE_FILE="$(mktemp "${INSTALL_BIN_DIR}/.noesis-install.XXXXXX")"
+    cp "$found_bin" "$NOESIS_STAGE_FILE"
+    chmod 755 "$NOESIS_STAGE_FILE"
+    if [ "$IS_WINDOWS" -eq 0 ]; then
+        "$NOESIS_STAGE_FILE" --help >/dev/null ||
+            die "Noesis ${RESOLVED_VERSION} for ${TARGET_TRIPLE} failed its --help startup check (exit $?). Not installed."
     fi
+    [ ! -d "$INSTALL_BIN_PATH" ] || die "installation target is a directory: ${INSTALL_BIN_PATH}"
+    mv -f "$NOESIS_STAGE_FILE" "$INSTALL_BIN_PATH"
+    NOESIS_STAGE_FILE=""
+    info "Successfully installed Noesis ${RESOLVED_VERSION} to ${INSTALL_BIN_PATH}"
     print_post_install_guide
 }
 
