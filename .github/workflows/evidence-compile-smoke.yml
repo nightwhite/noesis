@@ -1,0 +1,87 @@
+name: M13 paired compile smoke (no performance claims)
+
+on:
+  pull_request:
+    paths:
+      - 'bench/evidence/compile_*.py'
+      - 'bench/evidence/v1/compile.json'
+      - 'bench/evidence/tests/test_compile_*.py'
+      - '.github/workflows/evidence-compile-smoke.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    container: debian:13
+    timeout-minutes: 40
+    env:
+      BASE: f355b280d8d1e2618ce0884a8791224009fdbb82
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Install host tools
+        run: |
+          apt-get update
+          apt-get install --no-install-recommends -y ca-certificates git curl build-essential clang-19 binutils python3
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.101.0'
+      - name: Unit tests and clean release receipt
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s bench/evidence/tests -v
+          E="$RUNNER_TEMP/compile-evidence"; mkdir "$E"
+          git worktree add --detach "$RUNNER_TEMP/compile-base" "$BASE"
+          python3 -m bench.evidence.build_reference --source "$RUNNER_TEMP/compile-base" --out "$E/reference"
+      - name: Commit smoke-only host registration; run and replay without retries
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/compile-evidence"; M=bench/evidence/v1/compile-host.json
+          NOESIS="$E/reference/target/release/noesis"; RUSTC=$(command -v rustc)
+          CPU=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
+          START=$(git rev-parse HEAD)
+          python3 -m bench.evidence.compile_registration --receipt "$E/reference/receipt.json" \
+            --noesis "$NOESIS" --rustc "$RUSTC" --cpu "$CPU" --kind smoke --out "$M"
+          git add "$M"
+          git -c user.name=Noesis-CI -c user.email=no-reply@github.com commit -m 'CI-only compile smoke registration'
+          git bundle create "$E/registration.bundle" HEAD "^$START"
+          cp "$M" bench/evidence/v1/{compile,protocol}.json "$E/"
+          set +e
+          python3 -m bench.evidence.compile_runner --manifest "$M" --mode smoke \
+            --noesis "$NOESIS" --rustc "$RUSTC" --out "$E/run"
+          capture=$?
+          python3 -m bench.evidence.replay --manifest "$M" --raw "$E/run/samples.jsonl" \
+            --out "$E/replay.json"
+          replay=$?
+          set -e
+          test "$capture" -eq 0 && test "$replay" -eq 0
+          python3 - "$E" <<'PY'
+          import json, pathlib, sys
+          e=pathlib.Path(sys.argv[1]); s=json.loads((e/'replay.json').read_text())
+          assert s == json.loads((e/'run/summary.json').read_text())
+          assert s['complete'] and not s['headline_eligible'] and len(s['cases'])==12 and len(s['classes'])==4
+          assert all(c['rows']=={'warmup':2,'measured':4} for c in s['cases'])
+          controls=json.loads((e/'run/controls.json').read_text())
+          assert len(controls)==18 and all(c['ok'] for c in controls)
+          PY
+      - name: Keep successful and failed evidence (never publish a speed ratio)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compile-evidence-smoke-not-headline
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/compile-evidence/*.json
+            ${{ runner.temp }}/compile-evidence/registration.bundle
+            ${{ runner.temp }}/compile-evidence/reference/*.log
+            ${{ runner.temp }}/compile-evidence/reference/receipt.json
+            ${{ runner.temp }}/compile-evidence/run/*.json
+            ${{ runner.temp }}/compile-evidence/run/samples.jsonl
+

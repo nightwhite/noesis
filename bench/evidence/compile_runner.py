@@ -207,3 +207,157 @@ def negative_control(case_id, language, workspace, timeout_s, *, tool=None):
         d["reason"] = str(exc)
     return d
 
+def collect(manifest, header, scratch, tools, worker=measure_build):
+    from tempfile import TemporaryDirectory
+    context = replay.digest(header)
+    for case,mode,phase,pair,order,lang in replay.keys(manifest,header):
+        with TemporaryDirectory(prefix=f"{case['id']}-{mode}-{phase}-{pair}-{lang}-",dir=scratch) as tmp:
+            work=Path(tmp)/"member"
+            profile=header.get("profile") or {}
+            expected=case["oracles"][mode]
+            row={"type":"observation","run":header["run"],"context_sha256":context,"case":case["id"],
+                 "class":case["class"],"mode":mode,"phase":phase,"pair":pair,"order":order,"language":lang,
+                 "backend":case["backends"][mode][lang],"work_units":case["work_units"],
+                 "tool_sha256":profile.get("tools",{}).get("rustc" if lang=="rust" else "noesis",{}).get("sha256"),
+                 "command":command(lang,tools[lang],work),"elapsed_ns":None,"status":"not_run",
+                 "reason":header["preflight"]["reason"],"details":{},
+                 "metrics":{k:{"value":None,"reason":"per-member compiler tree counters not collected",
+                               "unit":unit,"scope":"build and descendants"}
+                            for k,unit in (("io","bytes"),("peak_rss","KiB"))},
+                 "oracle":{"status":"not_run","expected_sha256":expected,"actual_sha256":None}}
+            if header["preflight"]["ok"]:
+                measured=worker(case["id"],lang,mode,work,120,tool=tools[lang])
+                row.update(measured)
+                actual=row["details"].get("actual_sha256")
+                ok=row["status"]=="ok" and actual==expected
+                if not ok and row["status"]=="ok":
+                    row.update(status="wrong_output",reason="registered oracle mismatch",elapsed_ns=None)
+                row["oracle"].update(status="ok" if ok else "failed",actual_sha256=actual)
+            yield row
+
+
+def git(*args):
+    return subprocess.run(["git",*args],cwd=fx.MANIFEST.parent,check=True,capture_output=True).stdout
+
+
+def commit_for(manifest):
+    root=Path(git("rev-parse","--show-toplevel").decode().strip())
+    path=manifest.resolve().relative_to(root).as_posix()
+    if git("status","--porcelain","--untracked-files=normal","--",str(root/"bench/evidence")):
+        raise ValueError("evidence tools/registration must be clean and committed")
+    if git("show","HEAD:"+path)!=manifest.read_bytes():
+        raise ValueError("registration must match committed file")
+    return git("log","-1","--format=%H","--",str(manifest.resolve())).decode().strip()
+
+
+def untimed(record):
+    """Preflight records cannot be mistaken for scored timing samples."""
+    return {k:(untimed(v) if isinstance(v,dict) else v) for k,v in record.items() if not k.endswith("_ns")}
+
+
+def preflights(cases, tools, scratch):
+    from tempfile import TemporaryDirectory
+    log=[]
+    for case in cases:
+        for lang in ("rust","noesis"):
+            for check in ("base","edited","invalid_after_valid"):
+                with TemporaryDirectory(dir=scratch) as tmp:
+                    work=Path(tmp)/"probe"
+                    if check=="invalid_after_valid":
+                        d=negative_control(case["id"],lang,work,120,tool=tools[lang])
+                        ok=d["ok"]
+                    else:
+                        d=measure_build(case["id"],lang,"clean" if check=="base" else "cold_edit",
+                                        work,120,tool=tools[lang])
+                        ok=d["status"]=="ok"
+                    log.append({"case":case["id"],"language":lang,"check":check,"ok":ok,"result":untimed(d)})
+    return log
+
+
+def run(args):
+    from datetime import datetime, timezone
+    import json
+    import uuid
+    from . import compile_registration as reg
+    from .validation import equal, profile_errors
+    args.out.mkdir(parents=True,exist_ok=False)
+    manifest=strict_json(args.manifest.read_bytes())
+    corpus=fx.corpus()
+    scratch=args.out/"work"
+    scratch.mkdir()
+    paths={"rust":str(args.rustc.absolute()),"noesis":str(args.noesis.absolute())}
+    observed=None
+    controls=[]
+    prereg=None
+    check={"ok":False,"reason":"registration not verified"}
+    try:
+        if (manifest.get("schema")!="noesis.compile-registration/1" or
+                not equal(manifest["registration_required"],False)):
+            raise ValueError("unregistered host: freeze and commit an approved compile host registration first")
+        if (not equal(strict_json(fx.MANIFEST.read_bytes()),corpus) or
+                not equal(manifest.get("corpus_sha256"),fingerprint(fx.MANIFEST)) or
+                not all(equal(manifest.get(k),v) for k,v in corpus.items() if k not in ("schema","profile","registration_required"))):
+            raise ValueError("registered corpus or protocol differs")
+        prereg=commit_for(args.manifest)
+        profile=manifest["profile"]
+        errors=profile_errors(profile,106)
+        if errors:
+            raise ValueError("; ".join(errors))
+        if profile["permitted_run_kind"]!=args.mode:
+            raise ValueError("requested mode differs from committed host registration")
+        cpu,=profile["host"]["affinity"]
+        os.sched_setaffinity(0,{cpu})
+        def current():
+            return reg.host_profile(args.noesis,args.rustc,manifest["receipt"],cpu,args.mode)
+        observed=current()
+        if not equal(profile,observed):
+            raise ValueError("host, compiler, source or build receipt differs from registration")
+        paths["rust"]=observed["tools"]["rustc"]["path"]
+        paths["noesis"]=observed["tools"]["noesis"]["path"]
+        controls=preflights(corpus["cases"],paths,scratch)
+        failed=[f"{x['case']}/{x['language']}/{x['check']}" for x in controls if not x["ok"]]
+        if failed:
+            raise ValueError("failed untimed controls: "+", ".join(failed))
+        check={"ok":True,"reason":None}
+    except (OSError,ValueError,TypeError,KeyError,ImportError,subprocess.SubprocessError) as exc:
+        check={"ok":False,"reason":str(exc)}
+    header={"type":"header","schema":replay.SCHEMA,"track":"compile","kind":args.mode,"run":str(uuid.uuid4()),
+            "timestamp":datetime.now(timezone.utc).isoformat(),"runner_revision":git("rev-parse","HEAD").decode().strip(),
+            "manifest_sha256":fingerprint(args.manifest),"manifest_revision":prereg,"protocol_sha256":replay.PROTOCOL_DIGEST,
+            "profile":manifest.get("profile"),"preflight":check}
+    (args.out/"controls.json").write_text(json.dumps(controls,indent=2)+"\n")
+    (args.out/"provenance.json").write_text(json.dumps({"header":header,"observed_profile":observed},indent=2)+"\n")
+    (args.out/"manifest.json").write_bytes(args.manifest.read_bytes())
+    raw=args.out/"samples.jsonl"
+    with raw.open("x") as f:
+        def emit(record):
+            print(json.dumps(record,allow_nan=False,separators=(",",":")),file=f,flush=True)
+        emit(header)
+        for row in collect(corpus,header,scratch,paths):
+            emit(row)
+        if check["ok"]:
+            try:
+                if not equal(observed,current()):
+                    raise ValueError("host/tool/receipt changed during collection")
+            except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError) as exc:
+                # The common replay treats unexpected records as global failures,
+                # retaining every raw member without replacing or relabeling it.
+                emit({"type":"run_error","status":"profile_drift","reason":str(exc)})
+    summary=replay.reduce_run(manifest,header["manifest_sha256"],replay.read_jsonl(raw))
+    (args.out/"summary.json").write_text(json.dumps(summary,indent=2)+"\n")
+    print(json.dumps({"complete":summary["complete"],"preflight":check,"kind":args.mode}))
+    return 0 if summary["complete"] else 1
+
+
+def main():
+    import argparse
+    p=argparse.ArgumentParser(description=__doc__)
+    for key in ("manifest","noesis","rustc","out"):
+        p.add_argument("--"+key,required=True,type=Path)
+    p.add_argument("--mode",choices=["smoke","full"],required=True)
+    return run(p.parse_args())
+
+
+if __name__=="__main__":
+    raise SystemExit(main())
+
