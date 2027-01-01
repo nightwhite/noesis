@@ -296,11 +296,12 @@ impl CoroExecutor {
 /// Lowers `!N3` source containing an `async fn` into a formally verified `!N2` state machine
 /// and NIR v2 module with a flat Zero-`Pin` [`CoroFrameLayout`].
 pub fn lower_async_n3(src: &str) -> Result<LoweredCoroutine, CoroLowerError> {
+    let empty_callees = HashMap::new();
     let tokens = tokenize(src)?;
     let ast = Parser::new(&tokens).parse_async_fn()?;
-    let cfg = build_cfg(&ast)?;
+    let cfg = build_cfg_with_callees(&ast, &empty_callees)?;
     let layout = compute_frame_layout(&ast, &cfg);
-    let n2_source = emit_n2(&ast, &cfg, &layout)?;
+    let n2_source = emit_n2_with_callees(&ast, &cfg, &layout, &empty_callees, true)?;
 
     // Formally verify the emitted !N2 with the Octagon prover (0 unsafe, 0 trusted).
     let sys_mod = parse_sys_noe(&n2_source).map_err(|e| {
@@ -325,6 +326,45 @@ pub fn lower_async_n3(src: &str) -> Result<LoweredCoroutine, CoroLowerError> {
         n2_source,
         nir,
         eliminated_bounds_checks: cert.total_eliminated_bounds_checks(),
+    })
+}
+
+/// Signature of a sibling function in the same `!N3` module that an `async fn` may invoke.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CalleeKind {
+    /// Regular synchronous `!N3` function.
+    Sync { params: Vec<String>, ret_ty: String },
+    /// Another `async fn` in the same module, driven via its generated `__noesis_block_on_<name>`.
+    Async {
+        driver_name: String,
+        param_count: usize,
+    },
+}
+
+/// Unbundled lowered `!N2` fragment for a single `async fn` inside a multi-function `!N3` module.
+#[derive(Debug, Clone)]
+pub(crate) struct LoweredAsyncFnFragment {
+    pub poll_fn_name: String,
+    pub layout: CoroFrameLayout,
+    pub poll_n2_body: String,
+}
+
+/// Lowers a single `async fn` from a multi-function `!N3` module with visibility into sibling
+/// sync and async functions in `callees`. Returns the `fn poll_<name> ... end` `!N2` fragment
+/// without a leading `!N2` header so [`super::n3_bridge`] can compose the full module.
+pub(crate) fn lower_async_fn_in_module(
+    src: &str,
+    callees: &HashMap<String, CalleeKind>,
+) -> Result<LoweredAsyncFnFragment, CoroLowerError> {
+    let tokens = tokenize(src)?;
+    let ast = Parser::new(&tokens).parse_async_fn()?;
+    let cfg = build_cfg_with_callees(&ast, callees)?;
+    let layout = compute_frame_layout(&ast, &cfg);
+    let poll_n2_body = emit_n2_with_callees(&ast, &cfg, &layout, callees, false)?;
+    Ok(LoweredAsyncFnFragment {
+        poll_fn_name: format!("poll_{}", ast.name),
+        layout,
+        poll_n2_body,
     })
 }
 
@@ -680,6 +720,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_async_fn(&mut self) -> Result<AsyncFnAst, CoroLowerError> {
+        let _ = self.eat_kw("pub");
         if !self.eat_kw("async") {
             return Err(CoroLowerError::new(
                 "expected `async fn` declaration in !N3 coroutine source",
@@ -1096,7 +1137,7 @@ struct CoroCfg {
     all_vars: BTreeSet<String>,
 }
 
-struct CfgBuilder {
+struct CfgBuilder<'a> {
     blocks: Vec<CfgBlock>,
     defers: Vec<Vec<AsyncStmt>>,
     await_points: Vec<CoroAwaitPoint>,
@@ -1104,10 +1145,11 @@ struct CfgBuilder {
     loop_stack: Vec<(usize, usize)>, // (continue_bb, break_bb)
     cur_bb: usize,
     for_counter: usize,
+    callees: &'a HashMap<String, CalleeKind>,
 }
 
-impl CfgBuilder {
-    fn new(params: &[String]) -> Self {
+impl<'a> CfgBuilder<'a> {
+    fn new(params: &[String], callees: &'a HashMap<String, CalleeKind>) -> Self {
         let mut all_vars = BTreeSet::new();
         for p in params {
             all_vars.insert(p.clone());
@@ -1124,6 +1166,7 @@ impl CfgBuilder {
             loop_stack: Vec::new(),
             cur_bb: 0,
             for_counter: 0,
+            callees,
         }
     }
 
@@ -1209,11 +1252,26 @@ impl CfgBuilder {
                 let resume_bb = self.alloc_block(target.clone());
                 let static_id = (self.await_points.len() + 1) as i64;
                 let (callee, is_dynamic_id, yield_expr) = match expr {
-                    AsyncExpr::Call { name, .. } => (
-                        Some(name.clone()),
-                        false,
-                        AwaitYieldExpr::ConstId(static_id),
-                    ),
+                    AsyncExpr::Call { name, args } => match self.callees.get(name) {
+                        Some(CalleeKind::Sync { .. }) => (
+                            Some(name.clone()),
+                            true,
+                            AwaitYieldExpr::Dynamic(expr.clone()),
+                        ),
+                        Some(CalleeKind::Async { driver_name, .. }) => (
+                            Some(name.clone()),
+                            true,
+                            AwaitYieldExpr::Dynamic(AsyncExpr::Call {
+                                name: driver_name.clone(),
+                                args: args.clone(),
+                            }),
+                        ),
+                        None => (
+                            Some(name.clone()),
+                            false,
+                            AwaitYieldExpr::ConstId(static_id),
+                        ),
+                    },
                     other => (None, true, AwaitYieldExpr::Dynamic(other.clone())),
                 };
                 self.await_points.push(CoroAwaitPoint {
@@ -1400,8 +1458,11 @@ fn validate_defer_body(stmts: &[AsyncStmt]) -> Result<(), CoroLowerError> {
     Ok(())
 }
 
-fn build_cfg(ast: &AsyncFnAst) -> Result<CoroCfg, CoroLowerError> {
-    let mut builder = CfgBuilder::new(&ast.params);
+fn build_cfg_with_callees(
+    ast: &AsyncFnAst,
+    callees: &HashMap<String, CalleeKind>,
+) -> Result<CoroCfg, CoroLowerError> {
+    let mut builder = CfgBuilder::new(&ast.params, callees);
     builder.lower_stmts(&ast.body)?;
     if !builder.is_terminated() {
         builder.terminate(CfgTerm::Return(None));
@@ -1693,15 +1754,17 @@ struct N2Emitter<'a> {
     out: String,
     next_reg: u32,
     layout: &'a CoroFrameLayout,
+    callees: &'a HashMap<String, CalleeKind>,
     indent: usize,
 }
 
 impl<'a> N2Emitter<'a> {
-    fn new(layout: &'a CoroFrameLayout) -> Self {
+    fn new(layout: &'a CoroFrameLayout, callees: &'a HashMap<String, CalleeKind>) -> Self {
         Self {
             out: String::new(),
             next_reg: 5, // %0=frame, %1=resume_val, %2=out_status, %3=len(frame), %4=len(out_status)
             layout,
+            callees,
             indent: 1,
         }
     }
@@ -1897,7 +1960,186 @@ impl<'a> N2Emitter<'a> {
                     }
                 }
             }
-            AsyncExpr::Call { name, .. } => Err(CoroLowerError::new(format!(
+            AsyncExpr::Call { name, args } => self.emit_call(name, args, local_env, false),
+        }
+    }
+
+    fn emit_call(
+        &mut self,
+        name: &str,
+        args: &[AsyncExpr],
+        local_env: &HashMap<String, u32>,
+        void_ctx: bool,
+    ) -> Result<TypedReg, CoroLowerError> {
+        // Support `block_on(other_async(...))` even if written inside an `async fn`.
+        if name == "block_on" && args.len() == 1 {
+            if let AsyncExpr::Call {
+                name: target,
+                args: inner_args,
+            } = &args[0]
+            {
+                if let Some(CalleeKind::Async {
+                    driver_name,
+                    param_count,
+                }) = self.callees.get(target)
+                {
+                    if inner_args.len() != *param_count {
+                        return Err(CoroLowerError::new(format!(
+                            "`block_on({target}(...))` expects {param_count} argument(s), got {}",
+                            inner_args.len()
+                        )));
+                    }
+                    let mut arg_regs = Vec::with_capacity(inner_args.len());
+                    for a in inner_args {
+                        let v = self.emit_expr(a, local_env)?;
+                        arg_regs.push(format!("%{}", self.coerce_i64(v)));
+                    }
+                    let r = self.alloc_reg();
+                    if arg_regs.is_empty() {
+                        self.line(&format!("%{r}:i64 = call {driver_name}"));
+                    } else {
+                        self.line(&format!(
+                            "%{r}:i64 = call {driver_name} {}",
+                            arg_regs.join(" ")
+                        ));
+                    }
+                    return Ok(TypedReg {
+                        reg: r,
+                        kind: ValKind::I64,
+                    });
+                }
+            }
+        }
+
+        // Check generated `__noesis_block_on_<async_fn>` drivers lowered from `await other_async(...)`.
+        if let Some(param_count) = self.callees.values().find_map(|c| match c {
+            CalleeKind::Async {
+                driver_name,
+                param_count,
+            } if driver_name == name => Some(*param_count),
+            _ => None,
+        }) {
+            if args.len() != param_count {
+                return Err(CoroLowerError::new(format!(
+                    "awaited async call `{name}` expects {param_count} argument(s), got {}",
+                    args.len()
+                )));
+            }
+            let mut arg_regs = Vec::with_capacity(args.len());
+            for a in args {
+                let v = self.emit_expr(a, local_env)?;
+                arg_regs.push(format!("%{}", self.coerce_i64(v)));
+            }
+            let r = self.alloc_reg();
+            if arg_regs.is_empty() {
+                self.line(&format!("%{r}:i64 = call {name}"));
+            } else {
+                self.line(&format!("%{r}:i64 = call {name} {}", arg_regs.join(" ")));
+            }
+            return Ok(TypedReg {
+                reg: r,
+                kind: ValKind::I64,
+            });
+        }
+
+        match self.callees.get(name) {
+            Some(CalleeKind::Sync { params, ret_ty }) => {
+                if args.len() != params.len() {
+                    return Err(CoroLowerError::new(format!(
+                        "call to `{name}` expects {} argument(s), got {}",
+                        params.len(),
+                        args.len()
+                    )));
+                }
+                let mut arg_regs = Vec::with_capacity(args.len());
+                for (a, pty) in args.iter().zip(params.iter()) {
+                    let v = self.emit_expr(a, local_env)?;
+                    let r_arg = match pty.as_str() {
+                        "i64" => self.coerce_i64(v),
+                        "bool" => self.coerce_bool(v),
+                        other if is_coro_int_scalar(other) => {
+                            let vi = self.coerce_i64(v);
+                            let rc = self.alloc_reg();
+                            self.line(&format!("%{rc}:{other} = cast {other} %{vi}"));
+                            rc
+                        }
+                        other => {
+                            return Err(CoroLowerError::new(format!(
+                                "call to `{name}` passes unsupported parameter type `{other}` from `async fn`"
+                            )));
+                        }
+                    };
+                    arg_regs.push(format!("%{r_arg}"));
+                }
+                let arg_str = arg_regs.join(" ");
+                match ret_ty.as_str() {
+                    "void" => {
+                        if arg_str.is_empty() {
+                            self.line(&format!("call {name}"));
+                        } else {
+                            self.line(&format!("call {name} {arg_str}"));
+                        }
+                        if void_ctx {
+                            Ok(TypedReg {
+                                reg: 0,
+                                kind: ValKind::I64,
+                            })
+                        } else {
+                            let r = self.alloc_reg();
+                            self.line(&format!("%{r}:i64 = const 0"));
+                            Ok(TypedReg {
+                                reg: r,
+                                kind: ValKind::I64,
+                            })
+                        }
+                    }
+                    "i64" => {
+                        let r = self.alloc_reg();
+                        if arg_str.is_empty() {
+                            self.line(&format!("%{r}:i64 = call {name}"));
+                        } else {
+                            self.line(&format!("%{r}:i64 = call {name} {arg_str}"));
+                        }
+                        Ok(TypedReg {
+                            reg: r,
+                            kind: ValKind::I64,
+                        })
+                    }
+                    "bool" => {
+                        let r = self.alloc_reg();
+                        if arg_str.is_empty() {
+                            self.line(&format!("%{r}:bool = call {name}"));
+                        } else {
+                            self.line(&format!("%{r}:bool = call {name} {arg_str}"));
+                        }
+                        Ok(TypedReg {
+                            reg: r,
+                            kind: ValKind::Bool,
+                        })
+                    }
+                    other if is_coro_int_scalar(other) => {
+                        let r = self.alloc_reg();
+                        if arg_str.is_empty() {
+                            self.line(&format!("%{r}:{other} = call {name}"));
+                        } else {
+                            self.line(&format!("%{r}:{other} = call {name} {arg_str}"));
+                        }
+                        let r64 = self.alloc_reg();
+                        self.line(&format!("%{r64}:i64 = cast i64 %{r}"));
+                        Ok(TypedReg {
+                            reg: r64,
+                            kind: ValKind::I64,
+                        })
+                    }
+                    other => Err(CoroLowerError::new(format!(
+                        "call to `{name}` returns unsupported type `{other}` inside `async fn`"
+                    ))),
+                }
+            }
+            Some(CalleeKind::Async { .. }) => Err(CoroLowerError::new(format!(
+                "cannot call async fn `{name}` directly without `await` or `block_on`"
+            ))),
+            None => Err(CoroLowerError::new(format!(
                 "direct non-awaited call `{name}(...)` is not supported inside coroutine expression"
             ))),
         }
@@ -1962,6 +2204,9 @@ impl<'a> N2Emitter<'a> {
                     }
                     self.line("end");
                 }
+                AsyncStmt::ExprStmt(AsyncExpr::Call { name, args }) => {
+                    let _ = self.emit_call(name, args, local_env, true)?;
+                }
                 AsyncStmt::ExprStmt(expr) => {
                     let _ = self.emit_expr(expr, local_env)?;
                 }
@@ -1976,15 +2221,26 @@ impl<'a> N2Emitter<'a> {
     }
 }
 
-fn emit_n2(
+fn is_coro_int_scalar(ty: &str) -> bool {
+    matches!(
+        ty,
+        "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "usize"
+    )
+}
+
+fn emit_n2_with_callees(
     ast: &AsyncFnAst,
     cfg: &CoroCfg,
     layout: &CoroFrameLayout,
+    callees: &HashMap<String, CalleeKind>,
+    include_header: bool,
 ) -> Result<String, CoroLowerError> {
-    let mut e = N2Emitter::new(layout);
+    let mut e = N2Emitter::new(layout, callees);
     let unwind_state = cfg.blocks.len() as i64;
 
-    e.out.push_str("!N2\n");
+    if include_header {
+        e.out.push_str("!N2\n");
+    }
     e.out.push_str(&format!(
         "fn poll_{} %0:mut<i64> %1:i64 %2:mut<i64> -> i64\n",
         ast.name
@@ -2070,6 +2326,9 @@ fn emit_n2(
                     e.line(&format!("%{r_m}:i64 = ld %0 {FRAME_SLOT_DEFER_MASK}"));
                     e.line(&format!("%{r_m2}:i64 = or %{r_m} {bit}"));
                     e.line(&format!("st %0 {FRAME_SLOT_DEFER_MASK} %{r_m2}"));
+                }
+                CfgInst::Eval(AsyncExpr::Call { name, args }) => {
+                    let _ = e.emit_call(name, args, &local_env, true)?;
                 }
                 CfgInst::Eval(expr) => {
                     let _ = e.emit_expr(expr, &local_env)?;
