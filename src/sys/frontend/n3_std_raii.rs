@@ -650,7 +650,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, FrontendError> {
 // ============================================================================
 
 struct Module {
-    header_line: Option<usize>,
+    module_start_line: Option<usize>,
     uses: Vec<(usize, String)>,
     extern_fns: Vec<ExternFnDef>,
     structs: Vec<StructDef>,
@@ -965,7 +965,11 @@ impl Parser {
 
     fn parse_module(&mut self) -> Result<Module, FrontendError> {
         self.skip_nl();
-        let header_line = self.is_op("!").then_some(self.cur().line);
+        // Like the ordinary parser, this direct API accepts implicit modules.
+        // The emitted dialect marker represents the start of the compilation
+        // unit, not a claim that the user wrote a header token. Capture that
+        // structural origin before items and runtime declarations are reordered.
+        let module_start_line = (!matches!(self.cur().kind, TokKind::Eof)).then_some(self.cur().line);
         if self.match_op("!") {
             let (hdr, line) = self.eat_ident()?;
             if hdr != "N3" {
@@ -1013,7 +1017,7 @@ impl Parser {
         }
 
         Ok(Module {
-            header_line,
+            module_start_line,
             uses,
             extern_fns,
             structs,
@@ -2383,7 +2387,7 @@ impl ModuleLowerer {
 
         // Assemble final `!N3` output: header, uses, user externs, auto externs, items, lit helpers.
         let mut final_out = RaiiRewrite::default();
-        final_out.push("!N3", module.header_line);
+        final_out.push("!N3", module.module_start_line);
         for (line, u) in &module.uses {
             final_out.push(u, Some(*line));
         }

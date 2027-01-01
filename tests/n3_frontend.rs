@@ -819,6 +819,8 @@ fn m13_raii_headerless_public_api() {
     );
     let expected = include_str!("fixtures/m13_raii_origins/solo.n2");
     let mapped = lower_n3_to_n2_with_map(&src).expect("headerless RAII previously lowered");
+    // This annotation is the start of the module, not a fictitious !N3 token.
+    assert_eq!(mapped.line_map.first(), Some(&3));
     assert_eq!(mapped.n2_source, expected);
     assert_eq!(lower_n3_to_n2(&src).unwrap(), expected);
     let good = lower_n3_to_n2(&src.replace("ret a[i]", "ret 0")).unwrap();
