@@ -1780,3 +1780,76 @@ fn mcp_in_process_bad_content_length_returns_parse_error() {
         Some(ERR_PARSE_ERROR)
     );
 }
+
+fn cli_check(p: &std::path::Path, json: bool) -> std::process::Output {
+    let mut cmd = Command::new(noesis_bin());
+    cmd.arg("check").arg(p);
+    if json { cmd.args(["--diag", "json"]); }
+    cmd.output().expect("run noesis check")
+}
+
+fn report(o: &std::process::Output) -> JsonValue {
+    parse_json(std::str::from_utf8(&o.stdout).unwrap()).unwrap()
+}
+
+fn valid_n3_project() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/m13_n3_check/main.noe")
+}
+
+#[test]
+fn m13_cli_accepts_existing_n3_project() {
+    let p = valid_n3_project();
+    let h = cli_check(&p, false);
+    let j = cli_check(&p, true);
+    assert_eq!(h.status.code(), Some(0));
+    assert_eq!(j.status.code(), Some(0), "{}", String::from_utf8_lossy(&j.stdout));
+    let r = report(&j);
+    assert_eq!(r.get("ok").unwrap().as_bool(), Some(true));
+    assert_eq!(r.get("dialect").unwrap().as_str(), Some("!N3"));
+    assert_eq!(r.get("functions_verified").unwrap().as_usize(), Some(2));
+    assert!(r.get("eliminated_bounds_checks").unwrap().as_usize().unwrap() >= 2);
+    assert!(r.get("diagnostics").unwrap().as_array().unwrap().is_empty());
+}
+
+fn bad_projects() -> Vec<(PathBuf, PathBuf, usize, &'static str)> {
+    let cases = [
+        (None, "main.noe", 3, "not found"),
+        (Some(("helper.noe", "!N3\nfn probe() -> u64 {\n ret 0\n}\n")), "main.noe", 3, "private"),
+        (Some(("helper.noe", "!N3\n// edge\nuse main entry\npub fn probe() -> u64 {\n ret 0\n}\n")), "helper.noe", 3, "cyclic"),
+        (Some(("helper.noe", "!N3\n// malformed expression\npub fn probe() -> u64 {\n ret )\n}\n")), "helper.noe", 4, ""),
+        (Some(("helper/mod.noe", "!N3\n// extra source line\npub fn probe(a: ro<u64>, i: usize) -> u64 {\n ret a[i]\n}\n")), "helper/mod.noe", 4, "bounds"),
+    ];
+    cases.into_iter().map(|(dep, error_file, line, keyword)| {
+        let dir = unique_tmp_dir("m13_bad_project");
+        let entry = dir.join("main.noe");
+        fs::write(&entry, "!N3\n// spacer\nuse helper probe\npub fn entry() -> u64 {\n ret 0\n}\n").unwrap();
+        if let Some((file, contents)) = dep {
+            let path = dir.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, contents).unwrap();
+        }
+        (entry, dir.join(error_file), line, keyword)
+    }).collect()
+}
+
+#[test]
+fn m13_cli_reports_original_import_locations() {
+    for (entry, expected, line, keyword) in bad_projects() {
+        let h = cli_check(&entry, false);
+        let j = cli_check(&entry, true);
+        assert_eq!((h.status.code(), j.status.code()), (Some(1), Some(1)));
+        let r = report(&j);
+        assert_eq!(r.get("ok").unwrap().as_bool(), Some(false));
+        assert_eq!(r.get("path").unwrap().as_str(), expected.to_str());
+        let ds = r.get("diagnostics").unwrap().as_array().unwrap();
+        assert_eq!(ds.len(), 1);
+        assert_eq!(ds[0].get("line").unwrap().as_usize(), Some(line), "{r:?}");
+        assert!(ds[0].get("message").unwrap().as_str().unwrap().to_lowercase().contains(keyword), "{r:?}");
+        if keyword == "bounds" || keyword.is_empty() {
+            let code = if keyword == "bounds" { "E3001" } else { "E1001" };
+            assert_eq!(ds[0].get("code").unwrap().as_str(), Some(code));
+        }
+        assert!(String::from_utf8_lossy(&h.stderr).contains(&format!("{}:{}", expected.display(), line)));
+        fs::remove_dir_all(entry.parent().unwrap()).unwrap();
+    }
+}

@@ -214,28 +214,9 @@ fn n3_arena_alloc_par_for_and_multifile_use() {
     let mut loader = MemoryModuleLoader::new();
     loader.insert(
         "math_util",
-        r#"!N3
-pub fn double_val(x: u64) -> u64 {
-    ret x * 2
-}
-"#,
+        include_str!("fixtures/m13_n3_check/math_util.noe"),
     );
-    let main_src = r#"!N3
-use math_util double_val
-
-fn arena_and_par(src: ro<u64>, dst: mut<u64>, ar: arena) -> usize {
-    let n = min(#src, #dst)
-    let tmp = arena_alloc<u64>(ar, n)
-    let m = min(n, #tmp)
-    for i in 0..m {
-        tmp[i] = double_val(src[i])
-    }
-    par for i in 0..m {
-        dst[i] = tmp[i] + 1
-    }
-    ret m
-}
-"#;
+    let main_src = include_str!("fixtures/m13_n3_check/main.noe");
     let lowered = lower_frontend_source_with_loader("main", main_src, &loader)
         .expect("resolve multi-file !N3");
     let (sys_mod, cert) = compile_frontend_to_sys(&lowered).expect("verify multi-file !N3");

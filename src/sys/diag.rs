@@ -3145,69 +3145,67 @@ impl CheckReport {
     }
 }
 
-/// Parses and verifies a `!N3` high-density module, `!N2` systems module, or `!N1` reflex capsule,
-/// returning a machine-readable [`CheckReport`] (`--diag json v2`).
+fn check_n2_text(path: String, src: &str) -> CheckReport {
+    match parse_sys_noe(src) {
+        Ok(module) => match verify_sys_module(&module) {
+            Ok(cert) => CheckReport::ok_n2(path, &cert),
+            Err(err) => CheckReport::err(
+                "!N2", path, Diagnostic::from_proof_error_with_source(&err, src, &module),
+            ),
+        },
+        Err(err) => CheckReport::err("!N2", path, Diagnostic::from_sys_parse_error(&err)),
+    }
+}
+
+fn n3_frontend_error(path: String, error: crate::sys::frontend::FrontendError) -> CheckReport {
+    let err = SysParseError { line: error.line.unwrap_or(1), message: error.message };
+    CheckReport::err("!N3", path, Diagnostic::from_sys_parse_error(&err))
+}
+
+fn check_n3_text(path: String, src: &str, entry: Option<&std::path::Path>) -> CheckReport {
+    use crate::sys::frontend::{n3, modules::{FsModuleLoader, resolve_modules}};
+    let lowered = match n3::lower_n3_to_n2_with_map(src) {
+        Ok(out) => out,
+        Err(err) => return n3_frontend_error(path, err),
+    };
+    if let Some(entry) = entry.filter(|_| lowered.n2_source.lines().any(|l| l.starts_with("use "))) {
+        let root = entry.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let name = entry.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
+        let linked = match resolve_modules(name, &lowered.n2_source, &FsModuleLoader::new(root)) {
+            Ok(linked) => linked,
+            Err(err) => return n3_frontend_error(path, err),
+        };
+        let mut report = check_n2_text(path, &linked);
+        report.dialect = "!N3";
+        for d in &mut report.diagnostics {
+            // A patch in linked IR cannot be applied to the caller's entry source.
+            d.patch = None;
+        }
+        return report;
+    }
+    let mut report = check_n2_text(path, &lowered.n2_source);
+    report.dialect = "!N3";
+    for d in &mut report.diagnostics {
+        if let Some(line) = d.line.and_then(|l| l.checked_sub(1)).and_then(|i| lowered.line_map.get(i)) {
+            d.line = Some(*line);
+        }
+        d.message = n3::remap_n2_error_line(&d.message, &lowered.line_map);
+    }
+    report
+}
+
+/// Checks an already-read N3 entry file. Its imports resolve relative to the entry's parent.
+pub fn check_n3_file_report(entry: &std::path::Path, src: &str) -> CheckReport {
+    check_n3_text(entry.display().to_string(), src, Some(entry))
+}
+
+/// Parses and verifies inline N3, N2 or N1. The display path does not authorize file reads.
 pub fn check_source_report(path: impl Into<String>, src: &str) -> CheckReport {
     let path = path.into();
     if crate::sys::frontend::n3::is_n3_source(src) {
-        match crate::sys::frontend::n3::lower_n3_to_n2_with_map(src) {
-            Ok(out) => match parse_sys_noe(&out.n2_source) {
-                Ok(sys_mod) => match verify_sys_module(&sys_mod) {
-                    Ok(cert) => {
-                        let mut rep = CheckReport::ok_n2(path, &cert);
-                        rep.dialect = "!N3";
-                        rep
-                    }
-                    Err(err) => {
-                        let mut diag = Diagnostic::from_proof_error_with_source(
-                            &err,
-                            &out.n2_source,
-                            &sys_mod,
-                        );
-                        if let Some(l) = diag.line {
-                            if l >= 1 && l <= out.line_map.len() {
-                                diag.line = Some(out.line_map[l - 1]);
-                            }
-                        }
-                        diag.message = crate::sys::frontend::n3::remap_n2_error_line(
-                            &diag.message,
-                            &out.line_map,
-                        );
-                        CheckReport::err("!N3", path, diag)
-                    }
-                },
-                Err(err) => {
-                    let mut diag = Diagnostic::from_sys_parse_error(&err);
-                    if let Some(l) = diag.line {
-                        if l >= 1 && l <= out.line_map.len() {
-                            diag.line = Some(out.line_map[l - 1]);
-                        }
-                    }
-                    diag.message =
-                        crate::sys::frontend::n3::remap_n2_error_line(&diag.message, &out.line_map);
-                    CheckReport::err("!N3", path, diag)
-                }
-            },
-            Err(fe) => {
-                let parse_err = SysParseError {
-                    line: fe.line.unwrap_or(1),
-                    message: fe.message,
-                };
-                CheckReport::err("!N3", path, Diagnostic::from_sys_parse_error(&parse_err))
-            }
-        }
+        check_n3_text(path, src, None)
     } else if is_sys_dialect(src) {
-        match parse_sys_noe(src) {
-            Ok(sys_mod) => match verify_sys_module(&sys_mod) {
-                Ok(cert) => CheckReport::ok_n2(path, &cert),
-                Err(err) => CheckReport::err(
-                    "!N2",
-                    path,
-                    Diagnostic::from_proof_error_with_source(&err, src, &sys_mod),
-                ),
-            },
-            Err(err) => CheckReport::err("!N2", path, Diagnostic::from_sys_parse_error(&err)),
-        }
+        check_n2_text(path, src)
     } else {
         match parse_noe(src) {
             Ok(_) => CheckReport::ok_n1(path),
