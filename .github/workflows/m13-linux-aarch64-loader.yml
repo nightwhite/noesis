@@ -1,8 +1,28 @@
 name: Linux AArch64 native shared-library loader
 
+# Pin the QEMU/glibc ABI exercised by the RED and GREEN receipts. Update
+# versions/digests together when changing this reference environment.
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/m13-linux-aarch64-loader.yml'
+      - 'src/native_multi/**'
+      - 'src/selfhost/**'
+      - 'src/main.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'tests/m13_native_artifacts.rs'
+      - 'tests/multi_arch_native.rs'
+      - 'tests/zero_llvm_native.rs'
   push:
-    branches: [dot/m13-143]
+    branches: [main]
+    paths:
+      - '.github/workflows/m13-linux-aarch64-loader.yml'
+      - 'src/native_multi/**'
+      - 'src/selfhost/**'
+      - 'src/main.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
 
 permissions:
   contents: read
@@ -12,6 +32,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       RUSTUP_TOOLCHAIN: '1.101.0'
       GUEST_GLIBC_VERSION: '2.39-0ubuntu8cross1'
       GUEST_QEMU_VERSION: '1:8.2.2+ds-0ubuntu1.20'
@@ -20,15 +41,16 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Verify host, install authenticated cross sysroot and compiler
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           test "$(uname -m)" = x86_64
           grep -Fx 'VERSION_ID="24.04"' /etc/os-release
-          printf 'ImageVersion=%s SHA=%s\n' "${ImageVersion:-unreported}" "$GITHUB_SHA"
+          printf 'ImageVersion=%s SHA=%s\n' "${ImageVersion:-unreported}" "$EXPECTED_SHA"
           uname -srm
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           rustc --version
@@ -40,6 +62,8 @@ jobs:
           dpkg-query -W qemu-user gcc-aarch64-linux-gnu gcc-13-aarch64-linux-gnu libc6-arm64-cross libc6-dev-arm64-cross
           aarch64-linux-gnu-gcc --version
           qemu-aarch64 --version
+          if ! command -v strace >/dev/null; then sudo apt-get install --no-install-recommends -y strace; fi
+          strace --version
           # Pin the exact guest loader and libc from the authenticated RED receipt.
           printf '%s\n' \
             '142f02374792bf5f62293efc3500d472dbbe280dc658cc60480eff73ad46f33c  /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1' \
@@ -119,7 +143,20 @@ jobs:
           grep -F 'cache=cold-populated' cold.txt
           native_build --target aarch64 --crate-type cdylib -o warm-arm.so | tee warm.txt
           grep -F 'cache=artifact-hit' warm.txt
-          native_build --target aarch64 --crate-type cdylib --no-cache -o uncached-arm.so | tee uncached.txt
+          # Trace the actual independent-native shared build, without relying on
+          # empty PATH or the CLI's summary to rule out compiler/linker fallback.
+          strace -f -qq -s 4096 -e trace=execve,execveat -e signal=none -o producer.trace \
+            "$cli" build tiny.noe --backend native --target aarch64 --crate-type cdylib \
+            --cache-dir "$dir/cache" --no-cache -o uncached-arm.so | tee uncached.txt
+          cat producer.trace
+          python3 - "$cli" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+          lines = Path("producer.trace").read_text().splitlines()
+          entry = r'\s*(?:\d+\s+)?execve\("' + re.escape(sys.argv[1]) + r'", \[.*\], .*\)\s+= 0'
+          assert len(lines) == 1 and re.fullmatch(entry, lines[0]), "expected exactly the initial Noesis exec"
+          PY
           grep -F 'cache=off' uncached.txt
           sha256sum cold-arm.so warm-arm.so uncached-arm.so
           cmp cold-arm.so warm-arm.so
@@ -131,33 +168,7 @@ jobs:
               failed=1
             fi
           done
-          # Diagnostic only: on failure, capture guest syscall/mapping trace and
-          # test a single metadata-bit change on a COPY (never on a candidate).
-          if test "$failed" = 1; then
-            trace_status=0
-            qemu-aarch64 -strace -L "$guest" ./consumer-arm "$dir/cold-arm.so" noesis_main > qemu.trace 2>&1 || trace_status=$?
-            tail -100 qemu.trace
-            printf 'trace status=%s\n' "$trace_status"
-            python3 - <<'PY'
-          import struct
-          from pathlib import Path
-          b = bytearray(Path("cold-arm.so").read_bytes())
-          phoff = struct.unpack_from("<Q", b, 32)[0]
-          phentsize, phnum = struct.unpack_from("<HH", b, 54)
-          rows = [struct.unpack_from("<IIQQQQQQ", b, phoff + i * phentsize) for i in range(phnum)]
-          for i, row in enumerate(rows):
-              print(f"PH[{i}]={row}")
-              if row[0] == 2 and row[1] & 2:
-                  struct.pack_into("<I", b, phoff + i * phentsize + 4, row[1] & ~2)
-                  Path("diagnostic-dynamic-readonly.so").write_bytes(b)
-                  print("Copied artifact; cleared PF_W only in PT_DYNAMIC; PT_LOAD unchanged")
-          PY
-            if test -f diagnostic-dynamic-readonly.so; then
-              diag_status=0
-              qemu-aarch64 -L "$guest" ./consumer-arm "$dir/diagnostic-dynamic-readonly.so" noesis_main || diag_status=$?
-              printf 'diagnostic-only PT_DYNAMIC flags status=%s\n' "$diag_status"
-            fi
-          fi
+          # Fail on the original artifact itself; never patch an artifact to pass.
           # Producer invariant: PT_DYNAMIC must not advertise writable memory
           # unless its entire virtual range is backed by a writable PT_LOAD.
           layout_status=0
@@ -226,3 +237,7 @@ jobs:
           test "$failed" = 0
           test "$layout_status" = 0
           test "$upgrade_failed" = 0
+      - name: Locked artifact contracts and direct portable ELF emitter tests
+        run: |
+          cargo test --locked --lib shared_elf_dynamic_metadata_matches_load_for_both_arches -- --nocapture
+          cargo test --locked --test m13_native_artifacts --test multi_arch_native --test zero_llvm_native
