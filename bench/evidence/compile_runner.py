@@ -300,6 +300,7 @@ def run(args):
     paths={"rust":str(args.rustc.absolute()),"noesis":str(args.noesis.absolute())}
     observed=None
     controls=[]
+    registered_cases=corpus["cases"]
     prereg=None
     check={"ok":False,"reason":"registration not verified"}
     try:
@@ -308,10 +309,13 @@ def run(args):
             raise ValueError("unregistered host: freeze and commit an approved compile host registration first")
         if (not equal(strict_json(fx.MANIFEST.read_bytes()),corpus) or
                 not equal(manifest.get("corpus_sha256"),fingerprint(fx.MANIFEST)) or
-                not all(equal(manifest.get(k),v) for k,v in corpus.items() if k not in ("schema","profile","registration_required"))):
+                not all(equal(manifest.get(k),v) for k,v in corpus.items() if k not in ("schema","profile","registration_required","cases"))):
             raise ValueError("registered corpus or protocol differs")
         prereg=commit_for(args.manifest)
         profile=manifest["profile"]
+        if not equal(manifest["cases"],reg.bound_cases(corpus,profile)):
+            raise ValueError("registered cases or exact compiler paths differ")
+        registered_cases=manifest["cases"]
         errors=profile_errors(profile,106)
         if errors:
             raise ValueError("; ".join(errors))
@@ -345,7 +349,7 @@ def run(args):
         def emit(record):
             print(json.dumps(record,allow_nan=False,separators=(",",":")),file=f,flush=True)
         emit(header)
-        for row in collect(corpus,header,scratch,paths):
+        for row in collect({"cases":registered_cases},header,scratch,paths):
             emit(row)
         if check["ok"]:
             try:

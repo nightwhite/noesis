@@ -1,5 +1,6 @@
 """Untimed compile registration: bind the corpus, paired drivers, receipt and one actual host."""
 import argparse
+import copy
 import json
 import os
 from pathlib import Path
@@ -91,11 +92,13 @@ def link_profile(rust, clang):
 def host_profile(noesis, rustc, receipt, cpu, kind):
     # From the #108 common baseline build. A caller-supplied revision or hash is
     # not a build receipt; dirty/debug/foreign artifacts cannot be registered.
+    if kind not in ("smoke","full") or (kind=="full" and any(os.getenv(k) for k in ("CI","GITHUB_ACTIONS"))):
+        raise ValueError("full registration requires a dedicated non-CI host")
+    if any(not Path(p).is_absolute() for p in os.environ["PATH"].split(os.pathsep)):
+        raise ValueError("relative PATH entries would resolve differently in each member")
     from .build_reference import rustc_identity, verify_receipt
     rust=rustc_identity(Path(rustc))
     verify_receipt(receipt, Path(noesis), rust)
-    if kind not in ("smoke","full") or (kind=="full" and any(os.getenv(k) for k in ("CI","GITHUB_ACTIONS"))):
-        raise ValueError("full registration requires a dedicated non-CI host")
     if platform.system()!="Linux" or platform.machine()!="x86_64" or cpu not in os.sched_getaffinity(0):
         raise ValueError("requires registered Linux x86-64 CPU affinity")
     data=next((s for s in Path("/proc/cpuinfo").read_text().split("\n\n")
@@ -120,6 +123,19 @@ def host_profile(noesis, rustc, receipt, cpu, kind):
             "python":{"version":platform.python_version(),"sha256":fingerprint(Path(sys.executable))}}
 
 
+def bound_cases(corpus, profile):
+    """Fill exact compiler path into the frozen template; only fresh member paths vary."""
+    cases = copy.deepcopy(corpus["cases"])
+    for case in cases:
+        for mode in case["modes"]:
+            for lang, tool in (("rust","rustc"),("noesis","noesis")):
+                path = profile["tools"][tool]["path"]
+                if not Path(path).is_absolute() or "{path}" in path:
+                    raise ValueError("tool path must identify one actual executable")
+                case["commands"][mode][lang][0] = path
+    return cases
+
+
 def register(args):
     if args.out.exists():
         raise ValueError("never overwrite a registration")
@@ -132,7 +148,8 @@ def register(args):
     os.sched_setaffinity(0,{args.cpu})
     p=host_profile(args.noesis,args.rustc,receipt,args.cpu,args.kind)
     result={**frozen,"schema":"noesis.compile-registration/1","profile":p,
-            "registration_required":False,"corpus_sha256":fingerprint(fx.MANIFEST),"receipt":receipt}
+            "registration_required":False,"corpus_sha256":fingerprint(fx.MANIFEST),"receipt":receipt,
+            "cases":bound_cases(frozen,p)}
     with args.out.open("x") as f:
         json.dump(result,f,indent=2,sort_keys=True); f.write("\n")
 
