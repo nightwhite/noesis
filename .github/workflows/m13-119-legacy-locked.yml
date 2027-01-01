@@ -1,0 +1,50 @@
+name: M13-119 legacy WAL exact-head locked evidence
+on:
+  push:
+    branches: [ci/m13-119-legacy-locked]
+    paths: ['.github/workflows/m13-119-legacy-locked.yml']
+permissions:
+  contents: read
+jobs:
+  locked:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.101.0
+      CARGO_NET_OFFLINE: 'true'
+      CC: gcc-13
+    steps:
+      - name: Check out the exact delivery candidate (not this temporary wrapper)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: bb24d51c6a98d8dad2de417671970fa8cafaa564
+          persist-credentials: false
+      - name: Verify tree, tools and isolated native runtime cache
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = bb24d51c6a98d8dad2de417671970fa8cafaa564
+          test "$(git rev-parse 'HEAD^{tree}')" = d5261994a26bb8a4437235c38891a7c93e487866
+          git show -s --format='source=%H tree=%T parents=%P'
+          rustup toolchain install 1.101.0 --profile minimal --component clippy --component rustfmt
+          rustc -Vv; cargo --version; cargo clippy --version; cargo fmt --version
+          test -x /usr/bin/clang-18
+          test -x /usr/bin/gcc-13
+          toolbin="$(mktemp -d "$RUNNER_TEMP/wal-tools.XXXXXX")"
+          ln -s /usr/bin/clang-18 "$toolbin/clang"
+          ln -s /usr/bin/gcc-13 "$toolbin/cc"
+          echo "$toolbin" >> "$GITHUB_PATH"
+          /usr/bin/clang-18 --version; /usr/bin/gcc-13 --version; node --version
+          getconf GNU_LIBC_VERSION; uname -smr
+          cache="$(mktemp -d "$RUNNER_TEMP/wal-cache.XXXXXX")"
+          test -z "$(ls -A "$cache")"
+          echo "NOESIS_CACHE_DIR=$cache" >> "$GITHUB_ENV"
+      - name: Exercise Linux WAL ABI, native runtime, real HTTP faults and SIGKILL
+        run: cargo test --locked --test m13_wal --test m12_rt_link --test m12_pure_noe_e2e -- --nocapture
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Locked Clippy for every target
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Locked full repository suite
+        run: cargo test --locked
+      - name: Check the source remained unchanged
+        run: git diff --exit-code HEAD --
