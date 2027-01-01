@@ -1,0 +1,177 @@
+name: Linux AArch64 native shared-library loader
+
+on:
+  push:
+    branches: [dot/m13-143]
+
+permissions:
+  contents: read
+
+jobs:
+  guest-loader:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: '1.101.0'
+      GUEST_GLIBC_VERSION: '2.39-0ubuntu8cross1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Verify host, install authenticated cross sysroot and compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(uname -m)" = x86_64
+          grep -Fx 'VERSION_ID="24.04"' /etc/os-release
+          printf 'ImageVersion=%s SHA=%s\n' "${ImageVersion:-unreported}" "$GITHUB_SHA"
+          uname -srm
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustc --version
+          sudo apt-get update
+          qemu_version=$(apt-cache policy qemu-user | awk '/Candidate:/{print $2}')
+          test "$qemu_version" != '(none)'
+          sudo apt-get install --no-install-recommends -y \
+            "qemu-user=$qemu_version" gcc-aarch64-linux-gnu \
+            "libc6-arm64-cross=$GUEST_GLIBC_VERSION" "libc6-dev-arm64-cross=$GUEST_GLIBC_VERSION"
+          dpkg-query -W qemu-user gcc-aarch64-linux-gnu gcc-13-aarch64-linux-gnu libc6-arm64-cross libc6-dev-arm64-cross
+          aarch64-linux-gnu-gcc --version
+          qemu-aarch64 --version
+          sha256sum /usr/aarch64-linux-gnu/lib/{ld-linux-aarch64.so.1,libc.so.6}
+          qemu-aarch64 -L /usr/aarch64-linux-gnu /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 --version
+      - name: Build the exact CLI
+        run: cargo build --locked --bin noesis
+      - name: Controlled guest dlopen, lookup, call, and layout regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          cli="$GITHUB_WORKSPACE/target/debug/noesis"
+          dir=$(mktemp -d "$RUNNER_TEMP/m13-arm-loader.XXXXXX")
+          cd "$dir"
+          guest=/usr/aarch64-linux-gnu
+          printf '!N3\nfn main() -> i64 {\n    ret 7\n}\n' > tiny.noe
+          sha256sum tiny.noe
+          cat > consumer.c <<'C'
+          #include <dlfcn.h>
+          #include <inttypes.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <unistd.h>
+
+          int main(int argc, char **argv) {
+              if (argc != 3) return 90;
+              setvbuf(stdout, NULL, _IONBF, 0);
+              printf("page_size=%ld OPEN %s\n", sysconf(_SC_PAGESIZE), argv[1]);
+              void *handle = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+              if (!handle) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 10; }
+              puts("OPEN_OK");
+              dlerror();
+              int64_t (*function)(void) = (int64_t (*)(void))dlsym(handle, argv[2]);
+              const char *error = dlerror();
+              if (error || !function) { fprintf(stderr, "dlsym: %s\n", error ? error : "null"); return 11; }
+              puts("LOOKUP_OK");
+              int64_t result = function();
+              printf("CALL_RESULT=%" PRId64 "\n", result);
+              if (result != INT64_C(7)) return 12;
+              if (dlclose(handle)) return 13;
+              return 0;
+          }
+          C
+          printf '#include <stdint.h>\nint64_t noesis_main(void) { return 7; }\n' > good.c
+          printf '#include <stdint.h>\nint64_t noesis_main(void) { return 8; }\n' > wrong.c
+          aarch64-linux-gnu-gcc -Wall -Wextra -Werror -O2 consumer.c -ldl -o consumer-arm
+          aarch64-linux-gnu-gcc -shared -fPIC -O2 good.c -o good-arm.so
+          aarch64-linux-gnu-gcc -shared -fPIC -O2 wrong.c -o wrong-arm.so
+          cc -Wall -Wextra -Werror -O2 consumer.c -ldl -o consumer-x64
+          readelf -h -l -d -S -r --dyn-syms good-arm.so
+          readelf -l consumer-arm
+          run_expect() {
+            local expected=$1 label=$2 status=0
+            shift 2
+            "$@" || status=$?
+            printf '%s: status=%s expected=%s\n' "$label" "$status" "$expected"
+            test "$status" -eq "$expected"
+          }
+          run_expect 0 good_arm qemu-aarch64 -L "$guest" ./consumer-arm "$dir/good-arm.so" noesis_main
+          run_expect 11 missing_export qemu-aarch64 -L "$guest" ./consumer-arm "$dir/good-arm.so" not_exported
+          run_expect 12 wrong_value qemu-aarch64 -L "$guest" ./consumer-arm "$dir/wrong-arm.so" noesis_main
+
+          mkdir cache
+          test -z "$(find cache -mindepth 1 -print -quit)"
+          native_build() {
+            env PATH='' "$cli" build tiny.noe --backend native "$@" --cache-dir "$dir/cache"
+          }
+          native_build --target aarch64 --crate-type bin --no-cache -o app-arm
+          run_expect 7 arm_executable qemu-aarch64 -L "$guest" ./app-arm
+          native_build --target x86_64 --crate-type bin --no-cache -o app-x64
+          run_expect 7 x64_executable ./app-x64
+          native_build --target x86_64 --crate-type cdylib --no-cache -o noesis-x64.so
+          run_expect 0 x64_dlopen ./consumer-x64 "$dir/noesis-x64.so" noesis_main
+
+          native_build --target aarch64 --crate-type cdylib -o cold-arm.so | tee cold.txt
+          grep -F 'cache=cold-populated' cold.txt
+          native_build --target aarch64 --crate-type cdylib -o warm-arm.so | tee warm.txt
+          grep -F 'cache=artifact-hit' warm.txt
+          native_build --target aarch64 --crate-type cdylib --no-cache -o uncached-arm.so | tee uncached.txt
+          grep -F 'cache=off' uncached.txt
+          sha256sum cold-arm.so warm-arm.so uncached-arm.so
+          cmp cold-arm.so warm-arm.so
+          cmp cold-arm.so uncached-arm.so
+          readelf -h -l -d -S -r --dyn-syms cold-arm.so
+          failed=0
+          for artifact in cold-arm.so warm-arm.so uncached-arm.so; do
+            if ! run_expect 0 "$artifact" qemu-aarch64 -L "$guest" ./consumer-arm "$dir/$artifact" noesis_main; then
+              failed=1
+            fi
+          done
+          # Diagnostic only: on failure, capture guest syscall/mapping trace and
+          # test a single metadata-bit change on a COPY (never on a candidate).
+          if test "$failed" = 1; then
+            trace_status=0
+            qemu-aarch64 -strace -L "$guest" ./consumer-arm "$dir/cold-arm.so" noesis_main > qemu.trace 2>&1 || trace_status=$?
+            tail -100 qemu.trace
+            printf 'trace status=%s\n' "$trace_status"
+            python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          b = bytearray(Path("cold-arm.so").read_bytes())
+          phoff = struct.unpack_from("<Q", b, 32)[0]
+          phentsize, phnum = struct.unpack_from("<HH", b, 54)
+          rows = [struct.unpack_from("<IIQQQQQQ", b, phoff + i * phentsize) for i in range(phnum)]
+          for i, row in enumerate(rows):
+              print(f"PH[{i}]={row}")
+              if row[0] == 2 and row[1] & 2:
+                  struct.pack_into("<I", b, phoff + i * phentsize + 4, row[1] & ~2)
+                  Path("diagnostic-dynamic-readonly.so").write_bytes(b)
+                  print("Copied artifact; cleared PF_W only in PT_DYNAMIC; PT_LOAD unchanged")
+          PY
+            if test -f diagnostic-dynamic-readonly.so; then
+              diag_status=0
+              qemu-aarch64 -L "$guest" ./consumer-arm "$dir/diagnostic-dynamic-readonly.so" noesis_main || diag_status=$?
+              printf 'diagnostic-only PT_DYNAMIC flags status=%s\n' "$diag_status"
+            fi
+          fi
+          # Producer invariant: PT_DYNAMIC must not advertise writable memory
+          # unless its entire virtual range is backed by a writable PT_LOAD.
+          layout_status=0
+          python3 - <<'PY' || layout_status=$?
+          import struct
+          from pathlib import Path
+          b = Path("cold-arm.so").read_bytes()
+          assert b[:6] == b"\x7fELF\x02\x01"
+          assert struct.unpack_from("<HH", b, 16) == (3, 183)
+          phoff = struct.unpack_from("<Q", b, 32)[0]
+          phentsize, phnum = struct.unpack_from("<HH", b, 54)
+          rows = [struct.unpack_from("<IIQQQQQQ", b, phoff + i * phentsize) for i in range(phnum)]
+          dynamic, = [row for row in rows if row[0] == 2]
+          start, end = dynamic[3], dynamic[3] + dynamic[6]
+          loads = [row for row in rows if row[0] == 1 and row[3] <= start and end <= row[3] + row[6]]
+          assert loads, "PT_DYNAMIC isn't covered by a PT_LOAD"
+          assert not dynamic[1] & 2 or any(load[1] & 2 for load in loads), "PT_DYNAMIC PF_W contradicts its loaded range"
+          print("PT_DYNAMIC mapped-permission invariant holds")
+          PY
+          printf 'functional status=%s; layout status=%s\n' "$failed" "$layout_status"
+          test "$failed" = 0
+          test "$layout_status" = 0
