@@ -2891,3 +2891,23 @@ fn m13_source_native_dialect_and_guarded_controls() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn m13_source_linked_n2_wide_access_needs_more_than_its_first_index() {
+    let dir = unique_tmp_dir("source_mixed_bounds");
+    let entry = dir.join("main.noe");
+    let dep = dir.join("helper.noe");
+    fs::write(&entry, SOURCE_IMPORT).unwrap();
+    fs::write(&dep, "!N2\npub fn probe %0:ro<f32> %1:usize -> void\n  %2:vec<f32, 4> = v_load %0 %1\n  ret\nend\n").unwrap();
+    let (d, human) = source_error(&entry, &dep, 3, "E3001", false);
+    let advice = source_advice(&d, &human);
+    assert!(
+        advice.contains("range") || advice.contains("every element"),
+        "{advice}"
+    );
+    assert!(
+        !advice.contains("!N3"),
+        "imported source is not N3: {advice}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
