@@ -12,9 +12,15 @@ on:
 permissions:
   contents: read
 
+# The smoke label is exempt only for direct, untagged PR builds.
+env:
+  NOESIS_PR_SMOKE: ${{ github.event_name == 'pull_request' && inputs.tag == '' }}
+
 jobs:
   package:
     runs-on: ubuntu-24.04
+    outputs:
+      source_version: ${{ steps.version.outputs.version }}
     # Ubuntu Official Image, amd64 manifest (2026-12-16).
     container: ubuntu:24.04@sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a
     env:
@@ -31,6 +37,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-gnu
+      - name: Bind the candidate to the checked-out Cargo version
+        id: version
+        run: |
+          version=$(sh scripts/noesis-cargo-version.sh)
+          if [ "$NOESIS_PR_SMOKE" != true ] && [ "$TAG" != "v$version" ]; then
+            echo "release tag $TAG does not match source version v$version" >&2
+            exit 1
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
       - name: Build and stage the GNU/Linux x64 release archive once
         run: |
           sh scripts/package-linux-x64.sh "$TAG" mirror
@@ -80,6 +95,7 @@ jobs:
     env:
       IMAGE: ${{ matrix.image }}
       EXPECTED_GLIBC: ${{ matrix.glibc }}
+      EXPECTED_VERSION: ${{ needs.package.outputs.source_version }}
       TAG: ${{ inputs.tag || 'v0.0.0-smoke' }}
     steps:
       - uses: actions/checkout@v4
@@ -101,10 +117,10 @@ jobs:
       - name: Smoke the immutable mirror outside the checkout, offline
         run: |
           docker run --rm --network none --read-only --tmpfs /tmp:exec,mode=1777 \
-            -e "NOESIS_SMOKE_IMAGE=$IMAGE" -e EXPECTED_GLIBC \
+            -e "NOESIS_SMOKE_IMAGE=$IMAGE" -e EXPECTED_GLIBC -e NOESIS_PR_SMOKE \
             -v "$PWD/mirror:/mirror:ro" \
             -v "$PWD/scripts/smoke-linux-release.sh:/smoke-linux-release.sh:ro" \
             noesis-consumer sh -ec '
               test "$(getconf GNU_LIBC_VERSION)" = "$EXPECTED_GLIBC"
-              exec sh /smoke-linux-release.sh /mirror "$1"
-            ' sh "$TAG"
+              exec sh /smoke-linux-release.sh /mirror "$1" "$2"
+            ' sh "$TAG" "$EXPECTED_VERSION"

@@ -3,9 +3,21 @@
 # userspace. No source tree, compiler, or network needed.
 set -eu
 export LC_ALL=C
-[ "$#" = 2 ] || { echo "usage: $0 MIRROR_DIR TAG" >&2; exit 2; }
+[ "$#" = 3 ] || { echo "usage: $0 MIRROR_DIR TAG EXPECTED_SOURCE_VERSION" >&2; exit 2; }
 mirror=$(cd "$1" && pwd)
 tag=$2
+expected=$3
+case "$expected" in
+    ''|*[!A-Za-z0-9.+-]*) echo "invalid expected source version" >&2; exit 2 ;;
+esac
+# A real tag is never exempt merely because its spelling matches the PR
+# fixture. Only the private PR-mode mirror has a synthetic archive label.
+if [ "$tag" != "v$expected" ]; then
+    if [ "${NOESIS_PR_SMOKE:-false}" != true ] || [ "$tag" != v0.0.0-smoke ]; then
+        echo "release tag $tag does not match source version v$expected" >&2
+        exit 1
+    fi
+fi
 archive="noesis-$tag-x86_64-unknown-linux-gnu.tar.gz"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -31,8 +43,19 @@ cd "$tmp/work"
 NOESIS_BASE_URL="file://$mirror" sh "$mirror/install.sh" \
     --version "$tag" --verify-checksum --prefix "$HOME/prefix"
 bin="$HOME/prefix/bin/noesis"
-# Separately exercise startup: the historical installer ignored loader errors.
-"$bin" --help >/dev/null
+# The installed executable writes its usage banner to stderr. Do not use a
+# pipeline here: the process status and its first line must both be checked.
+if ! "$bin" --help > "$tmp/help" 2>&1; then
+    cat "$tmp/help" >&2
+    echo "installed CLI --help failed" >&2
+    exit 1
+fi
+banner=$(head -n 1 "$tmp/help")
+if [ "$banner" != "Noesis (Νόησις) v$expected — Post-Human General Systems Compiler & Runtime" ]; then
+    printf 'installed CLI version mismatch: expected v%s, first line: %s\n' "$expected" "$banner" >&2
+    exit 1
+fi
+printf 'source v%s; installed CLI: %s\n' "$expected" "$banner"
 "$bin" skills --format compact > compact.txt
 grep -q 'Noesis !N2' compact.txt
 "$bin" skills --format json > skills.json
