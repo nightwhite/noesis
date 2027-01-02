@@ -2934,6 +2934,8 @@ fn m13_source_lowered_parser_preserves_source_reasons() {
             "return type",
             "wobble",
         ),
+        ("!N3\nfn probe(x: void) -> i64 { ret 0 }\n", 2, "void", "parameter"),
+        ("!N3\nextern fn p(a:i64) -> i64\nextern fn p(a:i64) -> i64\nfn probe() -> i64 { ret 0 }\n", 3, "duplicate", "`p`"),
         ("!N3\n", 1, "at least one", "function"),
     ];
     let mut lost = Vec::new();
@@ -2947,4 +2949,52 @@ fn m13_source_lowered_parser_preserves_source_reasons() {
     }
     fs::remove_dir_all(dir).unwrap();
     assert!(lost.is_empty(), "lost source reasons:\n{}", lost.join("\n"));
+}
+
+#[test]
+fn m13_source_guard_relation_and_arity_are_not_confused() {
+    let dir = unique_tmp_dir("source_guard_arity");
+    let entry = dir.join("main.noe");
+    let dep = dir.join("helper.noe");
+    fs::write(
+        &entry,
+        "!N3\nfn probe(x: usize) -> i64 {\n guard x + 1\n ret 0\n}\n",
+    )
+    .unwrap();
+    let (n3, human) = source_error(&entry, &entry, 3, "E1001", true);
+    let advice = source_advice(&n3, &human);
+    fs::write(&entry, SOURCE_IMPORT).unwrap();
+    fs::write(
+        &dep,
+        "!N2\npub fn probe %0:usize -> void\n guard <= %0\n ret\nend\n",
+    )
+    .unwrap();
+    let (mixed, human) = source_error(&entry, &dep, 3, "E1001", false);
+    let mixed_advice = source_advice(&mixed, &human);
+    fs::remove_dir_all(dir).unwrap();
+    assert!(
+        advice.contains("comparison") && !advice.contains("`!=`") &&
+        mixed_advice.contains("guard") && mixed_advice.contains("operands") && !mixed_advice.contains("Unsupported comparison"),
+        "frontend guard advice: {advice}\nmixed guard has a valid relation but lacks its second operand: {mixed_advice}"
+    );
+}
+
+#[test]
+fn m13_source_linked_postcondition_preserves_return_requirement() {
+    let dir = unique_tmp_dir("source_contract");
+    let entry = dir.join("main.noe");
+    let dep = dir.join("helper.noe");
+    fs::write(&entry, SOURCE_IMPORT).unwrap();
+    fs::write(
+        &dep,
+        "!N2\npub fn probe %0:usize -> usize\n ensures <= %0 0\n ret 0\nend\n",
+    )
+    .unwrap();
+    let (d, human) = source_error(&entry, &dep, 3, "E1001", false);
+    let advice = source_advice(&d, &human);
+    assert!(
+        advice.contains("return") && advice.contains("length"),
+        "{advice}"
+    );
+    fs::remove_dir_all(dir).unwrap();
 }
