@@ -27,6 +27,16 @@ impl Fixture {
         }
     }
 
+    fn final_cache_entries(&self) -> std::collections::BTreeMap<std::ffi::OsString, Vec<u8>> {
+        fs::read_dir(self.0.join("cache/native_artifacts"))
+            .unwrap()
+            .map(|entry| {
+                let e = entry.unwrap();
+                (e.file_name(), fs::read(e.path()).unwrap())
+            })
+            .collect()
+    }
+
     fn build(&self, backend: &str, args: &[&str], out: &str) -> Output {
         Command::new(env!("CARGO_BIN_EXE_noesis"))
             .current_dir(&self.0)
@@ -206,6 +216,92 @@ fn allowed_artifacts_match_cpu_and_kind_cold_and_warm() {
 }
 
 #[test]
+fn linux_x64_cdylib_effective_prefix_scopes_only_the_final_cache() {
+    let f = Fixture::new();
+    let build = |prefix: Option<&str>, expected_cache: &str| {
+        let mut flags = vec!["--target=x86_64", "--crate-type=cdylib"];
+        if let Some(prefix) = prefix {
+            flags.extend(["--prefix", prefix]);
+        }
+        let result = f.build("native", &flags, "lib.so");
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            stdout.contains(&format!("cache={expected_cache},")),
+            "{prefix:?}: {stdout}"
+        );
+        fs::read(f.0.join("lib.so")).unwrap()
+    };
+    // Only matching hosts use Stage-2; a new portable x64 artifact is a cold compile.
+    let miss = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "stage2-hit"
+    } else {
+        "cold-populated"
+    };
+    let default = build(None, "cold-populated");
+    assert_eq!(build(Some("noesis"), "artifact-hit"), default);
+    let custom = build(Some("acme"), miss);
+    let bare = build(Some(""), miss);
+    assert_ne!(custom, default);
+    assert_ne!(bare, default);
+    assert_ne!(bare, custom);
+    assert_eq!(build(Some("acme"), "artifact-hit"), custom);
+    assert_eq!(build(Some(""), "artifact-hit"), bare);
+    assert_eq!(build(None, "artifact-hit"), default);
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use noesis::native_multi::compile_linux_x64_cdylib_with_prefix;
+        use noesis::selfhost::native::NATIVE_DEFAULT_OUTPUT_CAPACITY;
+        // Through the Rust API (not argv): this name alone fills Stage-2's ELF output buffer.
+        let prefix = "p".repeat(NATIVE_DEFAULT_OUTPUT_CAPACITY);
+        let out = f.0.join("lib.so");
+        let before = f.final_cache_entries();
+        fs::write(&out, b"previous output").unwrap();
+        compile_linux_x64_cdylib_with_prefix(SOURCE, &out, Some(&f.0.join("cache")), true, &prefix)
+            .expect_err("oversized name must not publish a partial or default artifact");
+        assert_eq!(fs::read(&out).unwrap(), b"previous output");
+        assert_eq!(f.final_cache_entries(), before);
+    }
+}
+
+#[test]
+fn linux_x64_cdylib_rejects_nul_without_publishing_an_artifact() {
+    use noesis::native_multi::compile_linux_x64_cdylib_with_prefix;
+
+    let f = Fixture::new();
+    let out = f.0.join("lib.so");
+    let cache = f.0.join("cache");
+    fs::write(&out, b"previous output").unwrap();
+    let error =
+        compile_linux_x64_cdylib_with_prefix(SOURCE, &out, Some(&cache), true, "a\0b").unwrap_err();
+    assert!(error.contains("NUL"), "{error}");
+    assert_eq!(fs::read(out).unwrap(), b"previous output");
+    assert!(!cache.exists());
+}
+
+#[test]
+fn other_native_outputs_do_not_key_on_ignored_prefix() {
+    let f = Fixture::new();
+    for (target, kind) in [("x86_64", "bin"), ("aarch64", "cdylib")] {
+        for (prefix, cache) in [("noesis", "cold-populated"), ("acme", "artifact-hit")] {
+            let r = f.build(
+                "native",
+                &["--target", target, "--crate-type", kind, "--prefix", prefix],
+                "out",
+            );
+            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+            let stdout = String::from_utf8(r.stdout).unwrap();
+            assert!(stdout.contains(&format!("cache={cache},")), "{stdout}");
+        }
+    }
+}
+
+#[test]
 fn infer_only_unspecified_fields() {
     let f = Fixture::new();
     for (name, flags, alias, kind) in [
@@ -248,20 +344,10 @@ fn warm_cli_and_direct_api_rejection_preserve_output_and_cache() {
     use noesis::native_multi::{
         compile_zero_llvm_target_with_cache, NativeOutputKind, NativeTarget,
     };
-    use std::collections::BTreeMap;
 
     let f = Fixture::new();
     let app = f.0.join("app");
     let cache_dir = f.0.join("cache");
-    let entries = || -> BTreeMap<_, _> {
-        fs::read_dir(cache_dir.join("native_artifacts"))
-            .unwrap()
-            .map(|entry| {
-                let e = entry.unwrap();
-                (e.file_name(), fs::read(e.path()).unwrap())
-            })
-            .collect()
-    };
     // Seed a legitimate cache and reuse the exact same source/output name.
     let r = f.build(
         "native",
@@ -269,7 +355,7 @@ fn warm_cli_and_direct_api_rejection_preserve_output_and_cache() {
         "app",
     );
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
-    let before = entries();
+    let before = f.final_cache_entries();
     assert!(!before.is_empty());
     fs::write(&app, b"keep me").unwrap();
     for target in [
@@ -289,7 +375,7 @@ fn warm_cli_and_direct_api_rejection_preserve_output_and_cache() {
         .unwrap_err();
         assert!(err.contains(target.name()) && err.contains("bin"), "{err}");
         assert_eq!(fs::read(&app).unwrap(), b"keep me");
-        assert_eq!(entries(), before);
+        assert_eq!(f.final_cache_entries(), before);
         rejected(
             &f.build(
                 "native",
@@ -300,7 +386,7 @@ fn warm_cli_and_direct_api_rejection_preserve_output_and_cache() {
             "bin",
         );
         assert_eq!(fs::read(&app).unwrap(), b"keep me");
-        assert_eq!(entries(), before);
+        assert_eq!(f.final_cache_entries(), before);
     }
 }
 
@@ -530,3 +616,7 @@ mod linux_x64_entry {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "native_entry_trace/mod.rs"]
 mod native_entry_trace;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "native_prefix/mod.rs"]
+mod native_prefix;

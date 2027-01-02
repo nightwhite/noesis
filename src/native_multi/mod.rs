@@ -194,7 +194,13 @@ fn serialize_multi_meta(meta: &CachedMultiMeta) -> String {
         meta.text_file_offset, meta.text_size, meta.neon_insts
     );
     for (name, off) in &meta.exported_symbols {
-        out.push_str(&format!("sym={off}:{name}\n"));
+        // Prefixes can contain LF/CR; don't let a symbol become another metadata line.
+        if name.contains(['\n', '\r']) {
+            let hex = crate::incremental::registry::encode_hex(name.as_bytes());
+            out.push_str(&format!("sym_hex={off}:{hex}\n"));
+        } else {
+            out.push_str(&format!("sym={off}:{name}\n"));
+        }
     }
     out
 }
@@ -215,6 +221,11 @@ fn parse_multi_meta(text: &str) -> Option<CachedMultiMeta> {
             let (off_str, name) = v.split_once(':')?;
             let off: usize = off_str.parse().ok()?;
             exported_symbols.push((name.to_string(), off));
+        } else if let Some(v) = line.strip_prefix("sym_hex=") {
+            let (off, hex) = v.split_once(':')?;
+            let name =
+                String::from_utf8(crate::incremental::registry::decode_hex(hex).ok()?).ok()?;
+            exported_symbols.push((name, off.parse().ok()?));
         } else if !line.is_empty() {
             return None;
         }
@@ -365,6 +376,36 @@ fn linux_x64_entry_status(module: &SysModule) -> Result<X64ExitStatus, String> {
     }
 }
 
+// Keep the portable emitter independently testable on Linux x86-64, where normal builds use Stage-2.
+fn emit_portable_linux_x64_cdylib(
+    code: &[u8],
+    rodata: &[u8],
+    symbols: &[CompiledSymbol],
+    prefix: &str,
+) -> Result<elf64_emit::EmittedBinary, String> {
+    check_elf_dynstr_size(prefix.len(), symbols.iter().map(|s| s.name.len()))?;
+    Ok(emit_elf64_shared_lib(
+        EM_X86_64, code, rodata, symbols, prefix,
+    ))
+}
+
+// ELF64 st_name is a 32-bit byte offset, even on 64-bit hosts.
+fn check_elf_dynstr_size(
+    prefix_len: usize,
+    mut name_lens: impl Iterator<Item = usize>,
+) -> Result<(), String> {
+    let overhead = u32::try_from(prefix_len)
+        .ok()
+        .and_then(|n| n.checked_add(if n == 0 { 1 } else { 2 })); // NUL and optional '_'
+    name_lens
+        .try_fold(1u32, |size, len| {
+            size.checked_add(overhead?)?
+                .checked_add(u32::try_from(len).ok()?)
+        })
+        .map(|_| ())
+        .ok_or_else(|| "ELF dynamic string table exceeds 32-bit offsets".to_string())
+}
+
 /// Compiles `!N3` or `!N2` source directly into a native OS binary (`ELF64`, `Mach-O 64`,
 /// or `PE32+`) on ANY host without LLVM, Clang, or external linkers, writing to `out_path`.
 ///
@@ -389,6 +430,44 @@ pub fn compile_zero_llvm_target_with_cache(
     cache_dir: Option<&Path>,
     use_cache: bool,
 ) -> Result<NativeBuildReport, String> {
+    compile_zero_llvm_target_with_cache_and_prefix(
+        src, target, kind, out_path, cache_dir, use_cache, "noesis",
+    )
+}
+
+/// Emits a Linux x86-64 ELF shared library with the requested export names:
+/// `<prefix>_<function>`, or bare function names for an empty prefix. Cache control
+/// is the same as in [`compile_zero_llvm_target_with_cache`].
+pub fn compile_linux_x64_cdylib_with_prefix(
+    src: &str,
+    out_path: &Path,
+    cache_dir: Option<&Path>,
+    use_cache: bool,
+    prefix: &str,
+) -> Result<NativeBuildReport, String> {
+    if prefix.as_bytes().contains(&0) {
+        return Err("ELF symbol prefixes cannot contain NUL".to_string());
+    }
+    compile_zero_llvm_target_with_cache_and_prefix(
+        src,
+        NativeTarget::LinuxX64,
+        NativeOutputKind::SharedLib,
+        out_path,
+        cache_dir,
+        use_cache,
+        prefix,
+    )
+}
+
+fn compile_zero_llvm_target_with_cache_and_prefix(
+    src: &str,
+    target: NativeTarget,
+    kind: NativeOutputKind,
+    out_path: &Path,
+    cache_dir: Option<&Path>,
+    use_cache: bool,
+    prefix: &str,
+) -> Result<NativeBuildReport, String> {
     target.validate_output(kind)?;
     let t0 = Instant::now();
     let n2_src = if is_n3_source(src) {
@@ -402,8 +481,8 @@ pub fn compile_zero_llvm_target_with_cache(
     if target == NativeTarget::LinuxX64 && kind == NativeOutputKind::SharedLib {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            let report = crate::selfhost::native::compile_n2_zero_llvm_so_with_cache(
-                &n2_src, out_path, cache_dir, use_cache,
+            let report = crate::selfhost::native::compile_n2_zero_llvm_so_with_cache_and_prefix(
+                &n2_src, out_path, cache_dir, use_cache, prefix,
             )
             .map_err(|e| e.to_string())?;
             return Ok(NativeBuildReport {
@@ -453,7 +532,8 @@ pub fn compile_zero_llvm_target_with_cache(
             }
             _ => "native-multi-v1",
         };
-        let art_key = native_artifact_cache_key(compiler_key, target, kind, embed_name, &canon_src);
+        let art_key =
+            native_artifact_cache_key(compiler_key, target, kind, embed_name, prefix, &canon_src);
         if let Some((cached_bytes, meta)) = read_cached_multi_verified(&art_dir, &art_key, target) {
             write_output_bytes(out_path, &cached_bytes, target, kind)?;
             return Ok(NativeBuildReport {
@@ -545,13 +625,12 @@ pub fn compile_zero_llvm_target_with_cache(
                         &syms,
                         exit_status,
                     )?,
-                    NativeOutputKind::SharedLib => emit_elf64_shared_lib(
-                        EM_X86_64,
+                    NativeOutputKind::SharedLib => emit_portable_linux_x64_cdylib(
                         &raw_x64.code,
                         &raw_x64.rodata,
                         &syms,
-                        "noesis",
-                    ),
+                        prefix,
+                    )?,
                 },
                 NativeTarget::MacOsX64 => {
                     let install_name = format!("@rpath/{file_name}");
@@ -602,4 +681,92 @@ pub fn compile_zero_llvm_target_with_cache(
         stage2_cache_hit: false,
         artifact_cache_hit: false,
     })
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+
+    #[test]
+    fn portable_x64_elf_dynamic_symbols_match_the_requested_prefix() {
+        use crate::release_matrix::inspect::inspect_object;
+        let symbols = ["answer", "other"].map(|name| CompiledSymbol {
+            name: name.to_owned(),
+            offset: 0,
+            size: 1,
+        });
+        // Literal SysV hash buckets from libelf's elf_hash(name) % 3. The default
+        // names collide; the other two cases exercise distinct buckets.
+        for (prefix, names, buckets) in [
+            ("noesis", ["noesis_answer", "noesis_other"], [2, 2]),
+            ("acme", ["acme_answer", "acme_other"], [2, 0]),
+            ("", ["answer", "other"], [2, 0]),
+        ] {
+            let bytes = emit_portable_linux_x64_cdylib(&[0xc3], &[], &symbols, prefix)
+                .unwrap()
+                .bytes;
+            // Inspect the actual ELF, not the emitter's exported_symbols report.
+            assert_eq!(inspect_object(&bytes).unwrap().defined_symbols, names);
+
+            // Follow PT_DYNAMIC, DT_HASH, DT_SYMTAB and DT_STRTAB as a loader
+            // would. This portable image has p_vaddr == p_offset in its load.
+            let u16_at =
+                |i: usize| u16::from_le_bytes(bytes[i..i + 2].try_into().unwrap()) as usize;
+            let u32_at =
+                |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+            let u64_at =
+                |i: usize| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap()) as usize;
+            let ph = (0..u16_at(56))
+                .map(|i| u64_at(32) + i * u16_at(54))
+                .find(|&ph| u32_at(ph) == 2)
+                .unwrap();
+            let dyn_off = u64_at(ph + 8);
+            let tag = |id| {
+                (dyn_off..dyn_off + u64_at(ph + 32))
+                    .step_by(16)
+                    .find(|&i| u64_at(i) == id)
+                    .map(|i| u64_at(i + 8))
+                    .unwrap()
+            };
+            let (hash, strings, syms, syment) = (tag(4), tag(5), tag(6), tag(11));
+            assert_eq!(u32_at(hash), 3);
+            assert_eq!(u32_at(hash + 4), 3);
+            for (name, bucket) in names.into_iter().zip(buckets) {
+                let mut idx = u32_at(hash + 8 + 4 * bucket);
+                let found = (0..3).any(|_| {
+                    if idx == 0 {
+                        return false;
+                    }
+                    assert!(idx < 3);
+                    let start = strings + u32_at(syms + idx * syment);
+                    let symbol = bytes[start..].split(|&b| b == 0).next().unwrap();
+                    idx = u32_at(hash + 8 + 4 * (3 + idx));
+                    symbol == name.as_bytes()
+                });
+                assert!(found, "{name} missing from SysV bucket {bucket}");
+            }
+        }
+    }
+
+    #[test]
+    fn portable_elf_prefix_accounts_for_every_name_before_allocating_dynstr() {
+        // Two one-byte names each add prefix + underscore + name + NUL.
+        let prefix = (u32::MAX as usize - 7) / 2;
+        assert!(check_elf_dynstr_size(prefix, [1, 1].into_iter()).is_ok());
+        assert!(check_elf_dynstr_size(prefix + 1, [1, 1].into_iter()).is_err());
+    }
+
+    #[test]
+    fn portable_elf_caches_export_names_containing_line_breaks_verbatim() {
+        let symbols = vec![("before\r\nafter_answer".to_owned(), 17)];
+        let meta = CachedMultiMeta {
+            text_file_offset: 4096,
+            text_size: 29,
+            neon_insts: 0,
+            exported_symbols: symbols.clone(),
+        };
+        let warm = parse_multi_meta(&serialize_multi_meta(&meta))
+            .expect("cache metadata must round-trip every representable prefix");
+        assert_eq!(warm.exported_symbols, symbols);
+    }
 }
