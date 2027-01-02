@@ -1,4 +1,5 @@
 """Offline CLI tests. All elapsed values and identities are synthetic."""
+from copy import deepcopy
 import hashlib
 import itertools
 import json
@@ -64,6 +65,19 @@ def recorded(plan, pair):
     return {"id": pid, "observations": arms if first == "left" else list(reversed(arms))}
 
 
+def control_receipts(plan):
+    controls = {}
+    for role in ("safe", "candidate"):
+        controls[role] = {}
+        for kernel in ("dot", "q8"):
+            controls[role][kernel] = {
+                "artifact": plan["variants"][role][kernel], "log_sha256": DIGEST(role + kernel),
+                "native_vector_witness" if kernel == "dot" else "native_output": True,
+                "guests": {g: {"no_library": True, "scalar_output": True}
+                           for g in ("Haswell", "Haswell,-xsave", "qemu64")}}
+    return controls
+
+
 def jsonline(value):
     return json.dumps(value, separators=(",", ":")) + "\n"
 
@@ -79,7 +93,7 @@ class ReceiptCLI(unittest.TestCase):
         cls.pfile.write_text(jsonline(cls.plan))
         cls.pin = hashlib.sha256(cls.pfile.read_bytes()).hexdigest()
         cls.header = {"schema": "simd-raw-v1", "plan_sha256": cls.pin,
-                      "provenance": cls.plan["provenance"]}
+                      "provenance": cls.plan["provenance"], "controls": control_receipts(cls.plan)}
         cls.raw = cls.dir / "raw"
         with cls.raw.open("w") as f:
             f.write(jsonline(cls.header))
@@ -148,6 +162,25 @@ class ReceiptCLI(unittest.TestCase):
             self.rejects(self.invoke(path), msg)
         path.write_text('{"schema":"x","schema":"y"}\n')
         self.rejects(self.invoke(path), "duplicate")
+
+    def test_failed_or_unbound_controls_are_not_evidence(self):
+        checks = [
+            (lambda c: c["safe"]["dot"].update(native_vector_witness=False), "native_vector_witness"),
+            (lambda c: c["candidate"]["q8"].update(native_output=1), "native_output"),
+            (lambda c: c["safe"]["q8"]["guests"]["Haswell"].update(no_library=False), "no_library"),
+            (lambda c: c["candidate"]["dot"]["guests"]["qemu64"].update(scalar_output=False),
+             "scalar_output"),
+            (lambda c: c["safe"]["dot"]["guests"].pop("Haswell,-xsave"), "guests"),
+            (lambda c: c["candidate"]["q8"].update(artifact=DIGEST("not the timed artifact")), "artifact"),
+            (lambda c: c["safe"]["dot"].update(log_sha256="missing"), "log_sha256"),
+        ]
+        for edit, reason in checks:
+            with self.subTest(reason=reason):
+                h = deepcopy(self.header)
+                edit(h["controls"])
+                path = self.dir / "bad-controls"
+                path.write_text(jsonline(h))
+                self.rejects(self.invoke(path), reason)
 
     def test_rejects_missing_extra_and_reordered_pairs(self):
         raw = self.dir / "bad"
