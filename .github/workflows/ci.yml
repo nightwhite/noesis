@@ -7,7 +7,7 @@ permissions:
 jobs:
   sealed-preflight:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 96
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -376,4 +376,46 @@ jobs:
           
           NOESIS_131_PY
           python3 -B "$root/verify.py" "$root" preflight
-          echo 'Capability preflight complete; no SDK acquisition in this run.'
+          # Source acquisition only after actual positive integrity AND isolated static probe.
+          gcc --version | head -1
+          g++ --version | head -1
+          getconf GNU_LIBC_VERSION
+          rustc -V
+          cargo -V
+          avail="$(df -PB1 "$root" | awk 'NR==2 {print $4}')"
+          echo "Post-preflight free bytes=$avail"
+          test "$avail" -ge 12884901888 || { echo "BLOCKED: less than 12 GiB free budget before LLVM acquisition"; exit 40; }
+          export GIT_TERMINAL_PROMPT=0
+          git init -q "$root/llvm-src"
+          git -C "$root/llvm-src" -c credential.helper= fetch --no-recurse-submodules --depth=1 https://github.com/llvm/llvm-project.git refs/tags/llvmorg-18.1.8:refs/tags/llvmorg-18.1.8
+          # This annotated tag and commit were independently read through the official GitHub API pre-run; signed tag verified there.
+          test "$(git -C "$root/llvm-src" rev-parse refs/tags/llvmorg-18.1.8)" = 76caf4176cd7877ad5952737d56da6f515ee4602
+          test "$(git -C "$root/llvm-src" rev-parse 'refs/tags/llvmorg-18.1.8^{commit}')" = 3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff
+          git -C "$root/llvm-src" -c advice.detachedHead=false checkout --detach 3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff
+          echo "LLVM official annotated tag and commit pinned exactly"
+          avail="$(df -PB1 "$root" | awk 'NR==2 {print $4}')"
+          test "$avail" -ge 8589934592 || { echo "BLOCKED: less than 8 GiB remaining after source checkout"; exit 41; }
+          cmake -S "$root/llvm-src/llvm" -B "$root/llvm-build" -G Ninja \
+           -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+           '-DLLVM_ENABLE_PROJECTS=clang;lld' -DLLVM_TARGETS_TO_BUILD=X86 \
+           -DBUILD_SHARED_LIBS=OFF -DLLVM_BUILD_LLVM_DYLIB=OFF -DLLVM_LINK_LLVM_DYLIB=OFF -DCLANG_LINK_CLANG_DYLIB=OFF \
+           '-DCMAKE_EXE_LINKER_FLAGS=-static' \
+           -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_TERMINFO=OFF -DLLVM_ENABLE_LIBXML2=OFF \
+           -DLLVM_ENABLE_LIBEDIT=OFF -DLLVM_ENABLE_BINDINGS=OFF -DLLVM_ENABLE_THREADS=OFF -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF \
+           -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_DOCS=OFF -DCLANG_INCLUDE_TESTS=OFF -DLLD_INCLUDE_TESTS=OFF \
+           -DLLVM_PARALLEL_LINK_JOBS=1 -DLLVM_PARALLEL_COMPILE_JOBS=3
+          echo "Static X86-only candidate build started; 70 minute cap, one attempt"
+          rc=0
+          timeout --signal=TERM --kill-after=30s 70m cmake --build "$root/llvm-build" --target clang lld --parallel 3 > "$root/llvm-build.log" 2>&1 || rc=$?
+          tail -n 35 "$root/llvm-build.log"
+          df -h "$root"
+          if [ "$rc" -ne 0 ]; then echo "BLOCKED: LLVM candidate build exit $rc"; exit "$rc"; fi
+          rustc -V
+          cargo -V
+          CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$root/noesis-target" CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --offline --lib --jobs 2
+          rustc --edition 2021 "$root/emit.rs" --extern "noesis=$root/noesis-target/debug/libnoesis.rlib" -L "dependency=$root/noesis-target/debug/deps" -o "$root/emit"
+          printf '!N2\nfn main -> i64\n  %%0:i64 = const 17\n  ret %%0\nend\n' >"$root/main.noe"
+          "$root/emit" "$root/main.noe" "$root/main.ll"
+          python3 -B "$root/verify.py" "$root" sdk
+          echo "Diagnostics complete. No product acceptance or performance claim."
+          
