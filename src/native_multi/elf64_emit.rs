@@ -101,14 +101,14 @@ pub fn emit_elf64_shared_lib(
 
     // 4. Layout inside a single RX+R PT_LOAD (file offset == vaddr) + PT_DYNAMIC:
     //    0x0000: ELF64 header (64B)
-    //    0x0040: Program headers (2 * 56B = 112B)
+    //    0x0040: Program headers (2 on AArch64; 3 on x86-64, ending at 0x00e8)
     //    0x0100: .hash, .dynsym, .dynstr, .dynamic
     //    0x1000: .text (page-aligned RX)
     //    aligned: .rodata
     //    aligned: .shstrtab
     //    aligned: Section Header Table (8 entries * 64B)
     let phoff = 64usize;
-    let phnum = 2u16;
+    let phnum = if e_machine == EM_X86_64 { 3 } else { 2 };
 
     let hash_off = 0x100usize;
     let dynsym_off = align_up(hash_off + hash_bytes.len(), 8);
@@ -171,6 +171,15 @@ pub fn emit_elf64_shared_lib(
     put_u64(&mut buf, ph1 + 32, dynamic_size as u64);
     put_u64(&mut buf, ph1 + 40, dynamic_size as u64);
     put_u64(&mut buf, ph1 + 48, 8);
+
+    // glibc on x86-64 treats a missing PT_GNU_STACK as requiring an executable
+    // stack. This marker occupies existing padding and maps no bytes.
+    if e_machine == EM_X86_64 {
+        let stack = ph1 + 56;
+        put_u32(&mut buf, stack, 0x6474_e551); // PT_GNU_STACK
+        put_u32(&mut buf, stack + 4, 6); // PF_R | PF_W
+        put_u64(&mut buf, stack + 48, 16); // p_align; addresses and sizes stay zero
+    }
 
     // Copy .hash, .dynsym, .dynstr, .dynamic, .text, .rodata, .shstrtab
     buf[hash_off..hash_off + hash_bytes.len()].copy_from_slice(&hash_bytes);
