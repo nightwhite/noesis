@@ -12,7 +12,8 @@ python3 -m unittest bench.evidence.tests.test_simd_preflight
 Obtain `PIN` (SHA-256 of the **original file bytes**) from an independent,
 pre-measurement registration, not from the receipt or a plan submitted alongside
 it. Exit 0 with `structurally_consistent_only` means all records matched that
-plan. Invalid inputs exit nonzero with a diagnostic and no success report.
+plan. The success summary identifies the exact plan and journal bytes by SHA-256.
+Invalid inputs exit nonzero with a diagnostic and no success report.
 The tests' `registration()`, `control_receipts()` and `recorded()` are executable
 examples using **invented** source/fixture identities and counts, not evidence.
 
@@ -28,7 +29,8 @@ below are lower-case SHA-256 hex. Source revisions are full lower-case Git SHAs.
   machine/OS profile, release toolchain/flag manifest, replay commands, and
   first-call/reload procedure. Archive these actual files separately.
 * `variants`: five roles, each with `revision` and separate `dot` and `q8`
-  digests of the actual kernel ELF files. Historical controls are pinned:
+  digests of the actual kernel ELF files. No dot digest may be used as a Q8
+  digest in any role. Historical controls are pinned:
   `reference=f355b28`, `first_guard=4cba722`, `memo=d800539` and
   `safe=42710cd` (exact SHAs in the reader). PR #128's tested integrated head
   `42710cd` and its eventual merge `b75bcda` have the same Git tree. A source

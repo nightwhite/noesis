@@ -64,8 +64,12 @@ def check_registration(plan):
         rev = variant["revision"]
         require(sha(rev, 40) and (role not in CONTROLS or rev == CONTROLS[role]),
                 f"{role}: invalid source revision or wrong control")
-        require(sha(variant["dot"]) and sha(variant["q8"]) and variant["dot"] != variant["q8"],
+        require(sha(variant["dot"]) and sha(variant["q8"]),
                 f"{role}: two distinct per-kernel artifact digests required")
+
+    dot = {v["dot"] for v in variants.values()}
+    require(dot.isdisjoint(v["q8"] for v in variants.values()),
+            "artifact reused across different kernels")
 
     cells = plan["cells"]
     keys(cells, CELL_ROWS, "cell matrix")
@@ -161,23 +165,30 @@ def preflight(plan_file, pin, raw_file, show_pair=None):
     plan = strict_json(data.decode("utf-8"))
     check_registration(plan)
     selected = None
-    with raw_file.open(encoding="utf-8") as stream:
-        header = strict_json(stream.readline())
+    raw_hash = hashlib.sha256()
+    with raw_file.open("rb") as stream:
+        def read_line():
+            line = stream.readline()
+            raw_hash.update(line)
+            return line.decode("utf-8")
+
+        header = strict_json(read_line())
         keys(header, ("schema", "plan_sha256", "provenance", "controls"), "receipt header")
         require(header["schema"] == "simd-raw-v1", "unknown receipt schema")
         require(equal(header["plan_sha256"], pin), "receipt plan digest mismatch")
         require(equal(header["provenance"], plan["provenance"]), "receipt provenance mismatch")
         check_controls(header["controls"], plan["variants"])
         for pair in plan["schedule"]:
-            line = stream.readline()
+            line = read_line()
             require(line, f"missing pair: {pair['id']}")
             example = check_pair(strict_json(line), pair, plan, pair["id"] == show_pair)
             if example is not None:
                 selected = example
-        require(not stream.readline(), "extra receipt after registered schedule")
+        require(not read_line(), "extra receipt after registered schedule")
     require(show_pair is None or selected is not None, "unknown --show-pair id")
     return {"status": "structurally_consistent_only", "performance_verdict": None,
-            "host_eligibility": None, "phase_cells": len(CELL_ROWS) * len(PHASES),
+            "host_eligibility": None, "plan_sha256": pin, "raw_sha256": raw_hash.hexdigest(),
+            "phase_cells": len(CELL_ROWS) * len(PHASES),
             "paired_receipts": len(plan["schedule"]), "artifact_aliases": aliases(plan["variants"]),
             "pair": selected}
 
