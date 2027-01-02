@@ -14,8 +14,7 @@ use std::{
     process::Command,
 };
 
-const SOURCE: &str = "!N2\nfn answer -> i64\n  %0:i64 = const 42\n  ret %0\nend\n\
-                      fn other_value -> i64\n  %0:i64 = const 73\n  ret %0\nend\n";
+use super::ELF_EXPORT_FIXTURE as SOURCE;
 const CLI: &str = env!("CARGO_BIN_EXE_noesis");
 // Literal spellings from frozen SPEC §7.1, independent of the compiler's name builder.
 const EXPORTS: &[(&str, [&str; 2])] = &[
@@ -38,7 +37,7 @@ unsafe extern "C" {
     fn dlclose(handle: *mut c_void) -> c_int;
 }
 
-fn check_exports(path: &Path, expected: &str) {
+pub(super) fn check_exports(path: &Path, expected: &str) {
     let path = CString::new(path.as_os_str().as_bytes()).unwrap();
     // SAFETY: we load our own compiler output with RTLD_NOW and keep its handle
     // live until all calls finish. Both fixture functions are () -> i64.

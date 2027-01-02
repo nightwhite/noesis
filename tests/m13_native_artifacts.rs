@@ -617,6 +617,72 @@ mod linux_x64_entry {
 #[path = "native_entry_trace/mod.rs"]
 mod native_entry_trace;
 
+const ELF_EXPORT_FIXTURE: &str = "!N2\nfn answer -> i64\n  %0:i64 = const 42\n  ret %0\nend\n\
+                      fn other_value -> i64\n  %0:i64 = const 73\n  ret %0\nend\n";
+
+#[test]
+fn portable_x64_cdylib_declares_nonexec_stack_and_loads() {
+    use noesis::{
+        jit::lower::compile_nir_to_raw_x86_64,
+        native_multi::{
+            aarch64::CompiledSymbol,
+            elf64_emit::{emit_elf64_shared_lib, EM_X86_64},
+        },
+        nir::lower_n2_module,
+        sys::{parse_sys_noe, verify_sys_module},
+    };
+
+    // Use the Rust codegen and writer directly: the Linux x64 CLI uses Stage-2.
+    let sys = parse_sys_noe(ELF_EXPORT_FIXTURE).unwrap();
+    verify_sys_module(&sys).unwrap();
+    let raw = compile_nir_to_raw_x86_64(&lower_n2_module(&sys).unwrap()).unwrap();
+    let symbols: Vec<_> = raw
+        .functions
+        .into_iter()
+        .map(|(name, offset, size)| CompiledSymbol { name, offset, size })
+        .collect();
+    for prefix in ["noesis", "acme", ""] {
+        let b = emit_elf64_shared_lib(EM_X86_64, &raw.code, &raw.rodata, &symbols, prefix).bytes;
+        let u16_at = |i: usize| u16::from_le_bytes(b[i..i + 2].try_into().unwrap()) as usize;
+        let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+        let u64_at = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap()) as usize;
+        let (phoff, entsize, phnum) = (u64_at(32), u16_at(54), u16_at(56));
+        const PT_GNU_STACK: u32 = 0x6474_e551;
+        let mut stacks = (0..phnum)
+            .map(|i| phoff + i * entsize)
+            .filter(|&i| u32_at(i) == PT_GNU_STACK);
+        // Never dlopen an artifact without exactly one explicit RW, zero-size stack marker.
+        let stack = stacks
+            .next()
+            .expect("portable x64 cdylib missing PT_GNU_STACK");
+        assert!(stacks.next().is_none(), "duplicate PT_GNU_STACK");
+        assert_eq!(
+            u32_at(stack + 4),
+            6,
+            "PT_GNU_STACK must be RW, not executable"
+        );
+        assert_eq!(
+            &b[stack + 8..stack + 48],
+            &[0; 40],
+            "stack marker must map no bytes"
+        );
+        let hash_off = u64_at(u64_at(40) + u16_at(58) + 24); // first non-null section: .hash
+        assert_eq!(
+            hash_off, 0x100,
+            "the program headers fit without moving .hash"
+        );
+        assert!(phoff + phnum * entsize <= hash_off);
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let fixture = Fixture::new();
+            let lib = fixture.0.join("portable.so");
+            fs::write(&lib, b).unwrap();
+            native_prefix::check_exports(&lib, prefix);
+        }
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "native_prefix/mod.rs"]
 mod native_prefix;

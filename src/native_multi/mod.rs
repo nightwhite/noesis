@@ -459,6 +459,26 @@ pub fn compile_linux_x64_cdylib_with_prefix(
     )
 }
 
+// The portable recipes are independent of the self-hosted Stage-2 compiler key.
+fn portable_native_artifact_cache_key(
+    target: NativeTarget,
+    kind: NativeOutputKind,
+    embed_name: &str,
+    prefix: &str,
+    canon_src: &str,
+) -> String {
+    let compiler_key = match (target, kind) {
+        // Artifacts from the old untyped x64 entry must not be reused.
+        (NativeTarget::LinuxX64, NativeOutputKind::Executable) => "native-multi-elf64-x64-bin-v2",
+        // Portable Linux x86-64 shared ELF explicitly declares a non-executable stack in v3.
+        (NativeTarget::LinuxX64, NativeOutputKind::SharedLib) => "native-multi-elf64-x64-shared-v3",
+        // Preserve v2 (read-only dynamic table) for the unchanged AArch64 recipe.
+        (NativeTarget::LinuxAarch64, NativeOutputKind::SharedLib) => "native-multi-elf64-shared-v2",
+        _ => "native-multi-v1",
+    };
+    native_artifact_cache_key(compiler_key, target, kind, embed_name, prefix, canon_src)
+}
+
 fn compile_zero_llvm_target_with_cache_and_prefix(
     src: &str,
     target: NativeTarget,
@@ -520,20 +540,8 @@ fn compile_zero_llvm_target_with_cache_and_prefix(
             .unwrap_or_else(default_cache_dir);
         let art_dir = resolved_root.join("native_artifacts");
         let canon_src = normalize_source_for_early_cutoff(&n2_src);
-        // Version only the changed recipe: artifacts from the untyped x64 entry
-        // cannot be reused, even for a valid void main (its old exit status was unspecified).
-        let compiler_key = match (target, kind) {
-            (NativeTarget::LinuxX64, NativeOutputKind::Executable) => {
-                "native-multi-elf64-x64-bin-v2"
-            }
-            // Portable shared ELF marks its dynamic table read-only in v2.
-            (NativeTarget::LinuxAarch64 | NativeTarget::LinuxX64, NativeOutputKind::SharedLib) => {
-                "native-multi-elf64-shared-v2"
-            }
-            _ => "native-multi-v1",
-        };
         let art_key =
-            native_artifact_cache_key(compiler_key, target, kind, embed_name, prefix, &canon_src);
+            portable_native_artifact_cache_key(target, kind, embed_name, prefix, &canon_src);
         if let Some((cached_bytes, meta)) = read_cached_multi_verified(&art_dir, &art_key, target) {
             write_output_bytes(out_path, &cached_bytes, target, kind)?;
             return Ok(NativeBuildReport {
@@ -768,5 +776,135 @@ mod prefix_tests {
         let warm = parse_multi_meta(&serialize_multi_meta(&meta))
             .expect("cache metadata must round-trip every representable prefix");
         assert_eq!(warm.exported_symbols, symbols);
+    }
+}
+
+#[cfg(test)]
+mod cache_recipe_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use NativeOutputKind::{Executable, SharedLib};
+    use NativeTarget::*;
+
+    const SOURCE: &str = "!N2\nfn answer -> i64\n  %0:i64 = const 42\n  ret %0\nend\n";
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    struct CacheDir(PathBuf);
+
+    impl CacheDir {
+        fn new() -> Self {
+            loop {
+                let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "noesis-portable-recipe-{}-{seq}",
+                    std::process::id()
+                ));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create cache fixture: {e}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for CacheDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn assert_shared_cache_upgrade(prefix: &str) {
+        let cache = CacheDir::new();
+        let canon_src = normalize_source_for_early_cutoff(SOURCE);
+        let old_key = native_artifact_cache_key(
+            "native-multi-elf64-shared-v2",
+            LinuxX64,
+            SharedLib,
+            "",
+            prefix,
+            &canon_src,
+        );
+        // Isolate recipe invalidation from ELF layout: seed a digest-valid portable
+        // artifact under the old recipe. The emitter's own tests check the new header.
+        let code = [0xb8, 42, 0, 0, 0, 0xc3];
+        let symbols = [CompiledSymbol {
+            name: "answer".to_owned(),
+            offset: 0,
+            size: code.len(),
+        }];
+        let artifact = emit_portable_linux_x64_cdylib(&code, &[], &symbols, prefix).unwrap();
+        let meta = CachedMultiMeta {
+            text_file_offset: artifact.text_file_offset,
+            text_size: artifact.text_size,
+            neon_insts: 0,
+            exported_symbols: artifact.exported_symbols,
+        };
+        write_cached_multi_atomic(&cache.0, &old_key, LinuxX64, &artifact.bytes, &meta);
+        let (old_bytes, _) = read_cached_multi_verified(&cache.0, &old_key, LinuxX64)
+            .expect("the old recipe must have a usable, verified cache entry");
+
+        let current_key =
+            portable_native_artifact_cache_key(LinuxX64, SharedLib, "", prefix, &canon_src);
+        assert!(
+            read_cached_multi_verified(&cache.0, &current_key, LinuxX64).is_none(),
+            "portable Linux x64 shared build with prefix {prefix:?} reused the retired recipe"
+        );
+        assert_ne!(current_key, old_key);
+
+        write_cached_multi_atomic(&cache.0, &current_key, LinuxX64, &artifact.bytes, &meta);
+        let (warm_bytes, warm_meta) =
+            read_cached_multi_verified(&cache.0, &current_key, LinuxX64).unwrap();
+        assert_eq!(warm_bytes, artifact.bytes);
+        assert_eq!(warm_meta.exported_symbols, meta.exported_symbols);
+        assert_eq!(
+            read_cached_multi_verified(&cache.0, &old_key, LinuxX64)
+                .unwrap()
+                .0,
+            old_bytes,
+            "upgrade should not modify or delete the old entry",
+        );
+    }
+
+    #[test]
+    fn portable_x64_shared_default_prefix_ignores_the_old_cache() {
+        assert_shared_cache_upgrade("noesis");
+    }
+
+    #[test]
+    fn portable_x64_shared_custom_prefix_ignores_the_old_cache() {
+        assert_shared_cache_upgrade("acme");
+    }
+
+    #[test]
+    fn portable_x64_shared_bare_prefix_ignores_the_old_cache() {
+        assert_shared_cache_upgrade("");
+    }
+
+    #[test]
+    fn unchanged_portable_artifact_recipes_retain_their_cache_keys() {
+        let canon_src = normalize_source_for_early_cutoff(SOURCE);
+        for (target, kind, embed_name, compiler_key) in [
+            (LinuxAarch64, SharedLib, "", "native-multi-elf64-shared-v2"),
+            (LinuxX64, Executable, "", "native-multi-elf64-x64-bin-v2"),
+            (LinuxAarch64, Executable, "", "native-multi-v1"),
+            (MacOsArm64, SharedLib, "answer.dylib", "native-multi-v1"),
+            (MacOsX64, SharedLib, "answer.dylib", "native-multi-v1"),
+            (WindowsArm64, SharedLib, "answer.dll", "native-multi-v1"),
+            (WindowsX64, SharedLib, "answer.dll", "native-multi-v1"),
+        ] {
+            assert_eq!(
+                portable_native_artifact_cache_key(target, kind, embed_name, "noesis", &canon_src),
+                native_artifact_cache_key(
+                    compiler_key,
+                    target,
+                    kind,
+                    embed_name,
+                    "noesis",
+                    &canon_src,
+                ),
+                "{target:?}/{kind:?} lost a compatible recipe",
+            );
+        }
     }
 }
