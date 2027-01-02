@@ -7,7 +7,7 @@ permissions:
 jobs:
   sealed-preflight:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -187,11 +187,13 @@ jobs:
           class Prog(ctypes.Structure):
               _fields_=[('len',ctypes.c_ushort),('filter',ctypes.POINTER(BPF))]
           def restrict(execfd,readfds,outdir,abi):
-              assert 4<=abi<=7, 'unreviewed Landlock ABI'
+              assert 4<=abi<=8, 'unreviewed Landlock ABI'
+              assert len(os.listdir('/proc/self/task'))==1,'launcher unexpectedly multithreaded'
               # Rights execute/write/read/read_dir/remove_dir/remove_file/make_char/dir/reg/sock/fifo/block/sym; refer, truncate, ioctl_dev if supported.
               fs=(1<<15)-1
               if abi>=5:fs|=1<<15
-              rr=struct.pack('=QQ',fs,3)  # TCP bind/connect additionally denied by Landlock
+              rr=struct.pack('=QQQ',fs,3,3) if abi>=6 else struct.pack('=QQ',fs,3)  # scopes 0/1 only >=6
+              # ABI8 introduces TSYNC but no new v7.0 FS/net rights. Reject unknown versions.
               raw=ctypes.create_string_buffer(rr)
               rs=sy(444,ctypes.byref(raw),ctypes.c_size_t(len(rr)),ctypes.c_uint(0))
               def rule(fd,rights):
@@ -201,7 +203,7 @@ jobs:
               for fd in readfds: rule(fd,4)
               rule(outdir,2|4|8|32|256|(1<<14))
               assert libc.prctl(38,1,0,0,0)==0, 'no_new_privs'
-              sy(446,ctypes.c_int(rs),ctypes.c_uint(0))
+              sy(446,ctypes.c_int(rs),ctypes.c_uint(1<<3 if abi==8 else 0))
               os.close(rs)
               # Default-deny syscall filter for trusted static compiler/probe x86-64 processes.
               # No sockets, io_uring, ptrace, arbitrary ioctl, namespace/mount, pidfd, or process_vm operations.
@@ -252,9 +254,14 @@ jobs:
                   log=private/'child.log'
                   if log.is_file(): print(log.read_text(errors='replace')[-4000:],flush=True)
               return rc
-          abi=sy(444,ctypes.c_void_p(0),ctypes.c_size_t(0),ctypes.c_uint(1))
-          assert 4<=abi<=7,'unreviewed Landlock ABI'
-          print('OBSERVED landlock ABI',abi,flush=True)
+          def reviewed_abi():
+              try:
+                  v=sy(444,ctypes.c_void_p(0),ctypes.c_size_t(0),ctypes.c_uint(1))
+              except OSError as e:
+                  print('OBSERVED Landlock query errno',e.errno,flush=True); raise
+              print('OBSERVED Landlock ABI',v,flush=True)
+              if not 4<=v<=8: raise RuntimeError(f'unsupported or unreviewed Landlock ABI {v}')
+              return v
           if mode=='preflight':
               # Local producer, fixed known fixture bytes, non-production executable.
               a=root/'known.a';b=root/'known.b'
@@ -269,6 +276,8 @@ jobs:
               new=os.open(p,O)
               try: assert measure(new)==otherexp and os.pread(new,7,0)==b'known B'
               finally:os.close(new)
+              print('VERITY_FD_PASS: independently measured both fixture digests, write denied, same-size/mtime replacement and retained FD distinguish A/B',flush=True)
+              abi=reviewed_abi()
               # Probe binary tests FD alias, denied unrelated actual readable file, denied socket, expected 17.
               marker=root/'ambient-marker';marker.write_bytes(b'known forbidden data');assert marker.read_bytes()==b'known forbidden data'
               cp=ck(['gcc','-O2','-static','-no-pie',str(root/'probe.c'),'-o',str(root/'probe')])
@@ -280,6 +289,7 @@ jobs:
               print('PREFLIGHT_PASS: real verity descriptor/negative and isolated static executable exit17; not SDK/Noesis proof',flush=True)
               for f in (fd,otherfd,exefd):os.close(f)
           elif mode=='sdk':
+              abi=reviewed_abi()
               sources={'clang':(root/'llvm-build/bin/clang').resolve(strict=True),'lld':(root/'llvm-build/bin/lld').resolve(strict=True)}
               for p in sources.values(): assert (root/'llvm-build/bin') in p.parents
               # Exact roles, deliberately no implicit link search; GNU roles from identified GCC toolchain.
@@ -293,6 +303,18 @@ jobs:
                   sources[x]=p.resolve()
               for t in ('clang','lld'):static_elf(sources[t])
               lock={'version':1,'target':'x86_64-pc-linux-gnu','llvm_tag':'76caf4176cd7877ad5952737d56da6f515ee4602','llvm_commit':'3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff','roles':[]}
+              # conservative 2 GiB fixed-volume qualification: source sizes plus tree overhead, per-role allocation and reserved room
+              role_bytes=sum(p.stat().st_size for p in sources.values())
+              def role_budget(p):
+                  size=p.stat().st_size; blocks=(size+4095)//4096; tree=0
+                  while blocks>1:
+                      blocks=(blocks+127)//128;tree+=blocks*4096
+                  return ((size+65535)//65536)*65536+tree+1048576
+              volume_needed=sum(role_budget(p) for p in sources.values())+134217728
+              sv=os.statvfs(vol);volume_available=sv.f_bavail*sv.f_frsize; host=os.statvfs(root)
+              print('SDK role bytes',role_bytes,'required with reserve',volume_needed,'available',volume_available,'inodes',sv.f_favail,flush=True)
+              assert volume_needed<=volume_available and sv.f_favail>=len(sources)+128,'2GiB image capacity insufficient; no enlargement'
+              assert host.f_bavail*host.f_frsize>=volume_needed+268435456,'backing host free-space reserve insufficient'
               fds={}
               for n,p in sources.items():
                   dst,exp,fd=fresh_seal(p,n,n in ('clang','lld'))
@@ -333,46 +355,4 @@ jobs:
           
           NOESIS_131_PY
           python3 -B "$root/verify.py" "$root" preflight
-          # Source acquisition only after actual positive integrity AND isolated static probe.
-          gcc --version | head -1
-          g++ --version | head -1
-          getconf GNU_LIBC_VERSION
-          rustc -V
-          cargo -V
-          avail="$(df -PB1 "$root" | awk 'NR==2 {print $4}')"
-          echo "Post-preflight free bytes=$avail"
-          test "$avail" -ge 12884901888 || { echo "BLOCKED: less than 12 GiB free budget before LLVM acquisition"; exit 40; }
-          export GIT_TERMINAL_PROMPT=0
-          git init -q "$root/llvm-src"
-          git -C "$root/llvm-src" -c credential.helper= fetch --no-recurse-submodules --depth=1 https://github.com/llvm/llvm-project.git refs/tags/llvmorg-18.1.8:refs/tags/llvmorg-18.1.8
-          # This annotated tag and commit were independently read through the official GitHub API pre-run; signed tag verified there.
-          test "$(git -C "$root/llvm-src" rev-parse refs/tags/llvmorg-18.1.8)" = 76caf4176cd7877ad5952737d56da6f515ee4602
-          test "$(git -C "$root/llvm-src" rev-parse 'refs/tags/llvmorg-18.1.8^{commit}')" = 3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff
-          git -C "$root/llvm-src" -c advice.detachedHead=false checkout --detach 3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff
-          echo "LLVM official annotated tag and commit pinned exactly"
-          avail="$(df -PB1 "$root" | awk 'NR==2 {print $4}')"
-          test "$avail" -ge 8589934592 || { echo "BLOCKED: less than 8 GiB remaining after source checkout"; exit 41; }
-          cmake -S "$root/llvm-src/llvm" -B "$root/llvm-build" -G Ninja \
-           -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
-           '-DLLVM_ENABLE_PROJECTS=clang;lld' -DLLVM_TARGETS_TO_BUILD=X86 \
-           -DBUILD_SHARED_LIBS=OFF -DLLVM_BUILD_LLVM_DYLIB=OFF -DLLVM_LINK_LLVM_DYLIB=OFF -DCLANG_LINK_CLANG_DYLIB=OFF \
-           '-DCMAKE_EXE_LINKER_FLAGS=-static' \
-           -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_TERMINFO=OFF -DLLVM_ENABLE_LIBXML2=OFF \
-           -DLLVM_ENABLE_LIBEDIT=OFF -DLLVM_ENABLE_BINDINGS=OFF -DLLVM_ENABLE_THREADS=OFF -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF \
-           -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_DOCS=OFF -DCLANG_INCLUDE_TESTS=OFF -DLLD_INCLUDE_TESTS=OFF \
-           -DLLVM_PARALLEL_LINK_JOBS=1 -DLLVM_PARALLEL_COMPILE_JOBS=3
-          echo "Static X86-only candidate build started; 90 minute cap, one attempt"
-          rc=0
-          timeout --signal=TERM --kill-after=30s 90m cmake --build "$root/llvm-build" --target clang lld --parallel 3 > "$root/llvm-build.log" 2>&1 || rc=$?
-          tail -n 35 "$root/llvm-build.log"
-          df -h "$root"
-          if [ "$rc" -ne 0 ]; then echo "BLOCKED: LLVM candidate build exit $rc"; exit "$rc"; fi
-          rustc -V
-          cargo -V
-          CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$root/noesis-target" CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --offline --lib --jobs 2
-          rustc --edition 2021 "$root/emit.rs" --extern "noesis=$root/noesis-target/debug/libnoesis.rlib" -L "dependency=$root/noesis-target/debug/deps" -o "$root/emit"
-          printf '!N2\nfn main -> i64\n  %%0:i64 = const 17\n  ret %%0\nend\n' >"$root/main.noe"
-          "$root/emit" "$root/main.noe" "$root/main.ll"
-          python3 -B "$root/verify.py" "$root" sdk
-          echo "Diagnostics complete. No product acceptance or performance claim."
-          
+          echo 'Capability preflight complete; no SDK acquisition in this run.'
