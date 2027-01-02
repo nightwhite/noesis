@@ -2998,3 +2998,24 @@ fn m13_source_linked_postcondition_preserves_return_requirement() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn m13_source_non_value_types_identify_the_original_binding() {
+    let dir = unique_tmp_dir("source_non_value_binding");
+    let entry = dir.join("main.noe");
+    let mut missing = Vec::new();
+    for binding in ["let", "var"] {
+        fs::write(
+            &entry,
+            format!("!N3\nfn probe() -> i64 {{\n {binding} x: void = 0\n ret 0\n}}\n"),
+        )
+        .unwrap();
+        let (d, human) = source_error(&entry, &entry, 3, "E1001", true);
+        source_advice(&d, &human);
+        if !human.contains("void") || !human.contains("binding") || human.contains("unknown") {
+            missing.push(format!("{binding}: {human}"));
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
