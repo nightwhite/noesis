@@ -176,7 +176,8 @@ jobs:
           def denied_write(p):
               try: fd=os.open(p,os.O_WRONLY|os.O_NOFOLLOW)
               except OSError as e:
-                  assert e.errno in (errno.EPERM,errno.EROFS,errno.EACCES)
+                  print('sealed fixture write denied errno',e.errno,flush=True)
+                  assert e.errno==errno.EPERM, 'not demonstrated verity EPERM'
               else:
                   os.close(fd); raise RuntimeError('verity inode unexpectedly writable')
           class LLRule(ctypes.Structure):
@@ -269,12 +270,31 @@ jobs:
               p,exp,fd=fresh_seal(a,'input')
               other,otherexp,otherfd=fresh_seal(b,'alternate')
               assert exp!=otherexp
-              denied_write(p)
+              print('VERITY_ENROLL_PASS: both independent SHA256 descriptor digests matched',exp.hex(),otherexp.hex(),flush=True)
+              def fields(f):
+                  s=os.fstat(f);return (s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns)
+              av,bv=fields(fd),fields(otherfd)
+              print('fixture enrolled dev,ino,size,mtime_ns A/B',av,bv,flush=True)
+              assert av[0]==bv[0], 'different filesystem'
+              assert av[1]!=bv[1], 'fixture inode unexpectedly aliases'
+              assert av[2]==bv[2]==9007, 'fixture length mismatch'
+              # ext4_enable_verity calls ext4_truncate, which may update mtime.
+              # Normalize only timestamps on these enrolled test FDs (not SDK inputs).
+              fixed=1234567890000000000
+              os.utime(fd,ns=(fixed,fixed));os.utime(otherfd,ns=(fixed,fixed))
+              av2,bv2=fields(fd),fields(otherfd)
+              print('fixture normalized dev,ino,size,mtime_ns A/B',av2,bv2,flush=True)
+              assert av2[:3]==av[:3] and bv2[:3]==bv[:3], 'fixture identity or size changed'
+              assert av2[3]==bv2[3]==fixed, 'same mtime not established'
+              assert measure(fd)==exp and measure(otherfd)==otherexp, 'digest changed after timestamp normalization'
+              denied_write(p);denied_write(other)
               old=vol/'renamed';p.rename(old);other.rename(p)
+              assert fields(fd)==av2 and fields(otherfd)==bv2, 'rename altered identity/size/mtime'
               assert measure(fd)==exp and measure(otherfd)==otherexp and os.pread(fd,7,0)==b'known A'
-              assert os.fstat(fd).st_ino!=os.fstat(otherfd).st_ino and os.fstat(fd).st_size==os.fstat(otherfd).st_size and os.fstat(fd).st_mtime_ns==os.fstat(otherfd).st_mtime_ns
               new=os.open(p,O)
-              try: assert measure(new)==otherexp and os.pread(new,7,0)==b'known B'
+              try:
+                  print('fixture replaced path fields',fields(new),flush=True)
+                  assert fields(new)==bv2 and measure(new)==otherexp and os.pread(new,7,0)==b'known B'
               finally:os.close(new)
               print('VERITY_FD_PASS: independently measured both fixture digests, write denied, same-size/mtime replacement and retained FD distinguish A/B',flush=True)
               abi=reviewed_abi()
@@ -285,6 +305,7 @@ jobs:
               exe,expex,exefd=fresh_seal(root/'probe','probe',True)
               static_elf(exe,exefd)
               rc=run(exefd,[fd],['probe',str(fd),str(marker)],abi)
+              print('isolated probe exit',rc,flush=True)
               assert rc==17, f'actual isolated static probe exit {rc}'
               print('PREFLIGHT_PASS: real verity descriptor/negative and isolated static executable exit17; not SDK/Noesis proof',flush=True)
               for f in (fd,otherfd,exefd):os.close(f)
