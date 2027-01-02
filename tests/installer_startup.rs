@@ -119,22 +119,40 @@ fn release_tag_gate_rejects_wrong_or_missing_remote_tag() {
     git(&["config", "user.email", "release-gate@example.invalid"]);
     git(&["config", "commit.gpgsign", "false"]);
     git(&["config", "tag.gpgsign", "false"]);
-    git(&["commit", "--allow-empty", "-qm", "older commit"]);
+    let manifest =
+        |version: &str| format!("[package]\nname = \"noesis\"\nversion = \"{version}\"\n");
+    let lock = |version: &str| {
+        format!("version = 3\n\n[[package]]\nname = \"noesis\"\nversion = \"{version}\"\n")
+    };
+    let write_versions = |version: &str| {
+        fs::write(work.0.join("Cargo.toml"), manifest(version)).unwrap();
+        fs::write(work.0.join("Cargo.lock"), lock(version)).unwrap();
+    };
+    fs::create_dir(work.0.join("src")).unwrap();
+    fs::write(work.0.join("src/lib.rs"), "").unwrap();
+    write_versions("0.0.1");
+    git(&["add", "Cargo.toml", "Cargo.lock", "src"]);
+    git(&["commit", "-qm", "older commit"]);
     git(&["tag", "v0.0.1"]);
-    git(&["commit", "--allow-empty", "-qm", "tested commit"]);
+    write_versions("0.0.2");
+    git(&["commit", "-qam", "tested stable commit"]);
     git(&["tag", "v0.0.2"]);
-    git(&["tag", "-a", "v0.0.3", "-m", "annotated tag"]);
+    git(&["tag", "v0.0.9"]); // Correct commit, wrong release identity.
+    write_versions("0.0.3-rc.1");
+    git(&["commit", "-qam", "tested prerelease commit"]);
+    git(&["tag", "-a", "v0.0.3-rc.1", "-m", "annotated tag"]);
     git(&["remote", "add", "origin", "./remote.git"]);
     git(&["push", "-q", "origin", "HEAD:refs/heads/test", "--tags"]);
     git(&["tag", "-f", "v0.0.1"]); // A stale/forged local tag cannot authorize publishing.
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workflow = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
-    // Copy the real helper if present; the baseline has no helper.
-    let helper = root.join("scripts/require-release-tag.sh");
-    if helper.exists() {
-        fs::create_dir(work.0.join("scripts")).unwrap();
-        fs::copy(&helper, work.0.join("scripts/require-release-tag.sh")).unwrap();
+    fs::create_dir(work.0.join("scripts")).unwrap();
+    for name in ["require-release-tag.sh", "noesis-cargo-version.sh"] {
+        let path = Path::new("scripts").join(name);
+        if root.join(&path).exists() {
+            fs::copy(root.join(&path), work.0.join(&path)).unwrap();
+        }
     }
     let step = workflow
         .split("      - name: Resolve release tag\n")
@@ -161,7 +179,8 @@ fn release_tag_gate_rejects_wrong_or_missing_remote_tag() {
             .output()
             .unwrap()
     };
-    for tag in ["v0.0.1", "v0.0.4", "", "v0.0..5"] {
+    git(&["checkout", "-q", "v0.0.2"]);
+    for tag in ["v0.0.9", "v0.0.1", "v0.0.4", "", "v0.0..5"] {
         let result = run(tag, "refs/heads/test");
         assert!(
             !result.status.success(),
@@ -169,7 +188,8 @@ fn release_tag_gate_rejects_wrong_or_missing_remote_tag() {
             String::from_utf8_lossy(&result.stdout)
         );
     }
-    for tag in ["v0.0.2", "v0.0.3"] {
+    for tag in ["v0.0.2", "v0.0.3-rc.1"] {
+        git(&["checkout", "-q", tag]);
         let out = run(tag, "refs/heads/test");
         assert!(
             out.status.success(),
@@ -183,8 +203,52 @@ fn release_tag_gate_rejects_wrong_or_missing_remote_tag() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    let tag = "v0.0.3-rc.1";
+    let valid = "0.0.3-rc.1";
+    for (file, invalid) in [
+        ("Cargo.toml", manifest("0.0.3")),
+        ("Cargo.toml", manifest("0.0.03-rc.1")),
+        ("Cargo.toml", manifest(valid) + "version = \"0.0.3\"\n"),
+        ("Cargo.toml", manifest(valid).replace("noesis", "other")),
+        ("Cargo.lock", lock("0.0.3")),
+        ("Cargo.lock", lock(valid).replace("noesis", "other")),
+        (
+            "Cargo.lock",
+            lock(valid) + "[[package]]\nname = \"noesis\"\nversion = \"0.0.3-rc.1\"\n",
+        ),
+        ("Cargo.lock", "not valid TOML!".into()),
+    ] {
+        write_versions(valid);
+        fs::write(work.0.join(file), invalid).unwrap();
+        assert!(!run(tag, "refs/heads/test").status.success(), "{file}");
+    }
+    for file in ["Cargo.toml", "Cargo.lock"] {
+        write_versions(valid);
+        fs::remove_file(work.0.join(file)).unwrap();
+        assert!(!run(tag, "refs/heads/test").status.success(), "{file}");
+    }
+    let source_version = || {
+        Command::new("sh")
+            .arg("scripts/noesis-cargo-version.sh")
+            .current_dir(&work.0)
+            .output()
+            .unwrap()
+    };
+    write_versions("0.0.0");
+    let zero = source_version();
+    assert!(zero.status.success());
+    assert_eq!(zero.stdout, b"0.0.0\n");
+    // Cargo normalizes absent package.version to 0.0.0. A metadata key, a
+    // comment, or text in a description must not authorize that implicit value.
+    fs::write(
+        work.0.join("Cargo.toml"),
+        "[package]\nname = \"noesis\"\n# version = \"0.0.0\"\ndescription = '''\nversion = \"0.0.0\"\n'''\n[package.metadata]\nversion = \"0.0.0\"\n",
+    )
+    .unwrap();
+    assert!(!source_version().status.success());
+    write_versions(valid);
     git(&["remote", "set-url", "origin", "./unavailable.git"]);
-    assert!(!run("v0.0.2", "refs/heads/test").status.success());
+    assert!(!run(tag, "refs/heads/test").status.success());
 }
 
 #[test]
