@@ -2910,3 +2910,41 @@ fn m13_source_linked_n2_wide_access_needs_more_than_its_first_index() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn m13_source_lowered_parser_preserves_source_reasons() {
+    let dir = unique_tmp_dir("source_parse_reasons");
+    let entry = dir.join("main.noe");
+    let cases = [
+        (
+            "!N3\nfn probe() -> i64 {\n let v: wobble = 1\n ret 0\n}\n",
+            3,
+            "value type",
+            "wobble",
+        ),
+        (
+            "!N3\nextern fn thing(x: wobble) -> i64\nfn probe() -> i64 { ret 0 }\n",
+            2,
+            "parameter type",
+            "wobble",
+        ),
+        (
+            "!N3\nextern fn thing() -> wobble\nfn probe() -> i64 { ret 0 }\n",
+            2,
+            "return type",
+            "wobble",
+        ),
+        ("!N3\n", 1, "at least one", "function"),
+    ];
+    let mut lost = Vec::new();
+    for (src, line, context, reason) in cases {
+        fs::write(&entry, src).unwrap();
+        let (d, human) = source_error(&entry, &entry, line, "E1001", true);
+        source_advice(&d, &human);
+        if !human.contains(context) || !human.contains(reason) {
+            lost.push(format!("{context} / {reason}: {human}"));
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+    assert!(lost.is_empty(), "lost source reasons:\n{}", lost.join("\n"));
+}
