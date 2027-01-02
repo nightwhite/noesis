@@ -3170,22 +3170,22 @@ enum N3Input {
 
 // SysParseError has no structured reason besides its text. Preserve facts
 // about source types, but never forward native grammar examples or SSA edits.
-fn lowered_parse_advice(message: &str, input: N3Input) -> (&str, &'static str) {
+fn lowered_parse_advice(message: &str, input: N3Input) -> (String, &'static str) {
     if matches!(input, N3Input::Inline) && message.starts_with("unexpected top-level token `use`") {
         return (
-            "unexpected top-level token `use`: inline checking does not resolve imports",
+            "unexpected top-level token `use`: inline checking does not resolve imports".into(),
             "Check the entry file by path instead of supplying inline source to resolve its imports.",
         );
     }
     if message.starts_with("syntax: `guard ") {
         return (
-            "The guard could not be checked. Review its comparison and both operands.",
+            "The guard could not be checked. Review its comparison and both operands.".into(),
             "Check the original guard without weakening its boundary condition.",
         );
     }
     if message == "`!N2` module must define at least one `fn`" {
         return (
-            "The module must define at least one function.",
+            "The module must define at least one function.".into(),
             "Add a function definition to the module.",
         );
     }
@@ -3195,8 +3195,24 @@ fn lowered_parse_advice(message: &str, input: N3Input) -> (&str, &'static str) {
             | "`ensures pow2` must constrain `ret` or `len(ret)`"
     ) {
         return (
-            "The postcondition must refer to the function's return value or its length.",
+            "The postcondition must refer to the function's return value or its length.".into(),
             "Review what the original postcondition constrains.",
+        );
+    }
+    // Both forms refer to a recognized type which the parser rejects for a
+    // value binding (as opposed to an actually unknown type name).
+    let non_value = message
+        .strip_prefix("non-value type ")
+        .and_then(|s| s.strip_suffix(" not valid in `var`"))
+        .or_else(|| {
+            message
+                .strip_prefix("unknown value type ")
+                .and_then(|s| s.strip_suffix(" in SSA binding"))
+        });
+    if let Some(ty) = non_value {
+        return (
+            format!("Type {ty} is not valid for this value binding."),
+            "Choose a type that can hold the assigned value.",
         );
     }
     // Preserve declaration diagnostics, not the native example following the
@@ -3204,9 +3220,11 @@ fn lowered_parse_advice(message: &str, input: N3Input) -> (&str, &'static str) {
     let reason = message
         .split_once(" (expected ")
         .map_or(message, |(reason, _)| reason);
-    let reason = reason.strip_suffix(" in SSA binding").unwrap_or(reason);
     if reason == "`void` is not valid as a parameter type" {
-        return (reason, "Check the type in the original declaration.");
+        return (
+            reason.to_owned(),
+            "Check the type in the original declaration.",
+        );
     }
     if let Some((kind, subject)) = reason.rsplit_once(" `") {
         if subject
@@ -3220,15 +3238,21 @@ fn lowered_parse_advice(message: &str, input: N3Input) -> (&str, &'static str) {
                         | "unsupported `extern fn` return type"
                 )
             {
-                return (reason, "Check the type in the original declaration.");
+                return (
+                    reason.to_owned(),
+                    "Check the type in the original declaration.",
+                );
             }
             if kind == "duplicate extern function declaration" {
-                return (reason, "Review the declarations of this external function.");
+                return (
+                    reason.to_owned(),
+                    "Review the declarations of this external function.",
+                );
             }
         }
     }
     (
-        "The checker could not parse the lowered form of this construct.",
+        "The checker could not parse the lowered form of this construct.".into(),
         "Review the original declaration or statement; no source edit can be inferred from this error.",
     )
 }
@@ -3251,7 +3275,7 @@ fn check_lowered_n3(path: String, lowered: &str, input: N3Input) -> CheckReport 
             }
             "E1001" => {
                 let (message, hint) = lowered_parse_advice(&d.message, input);
-                d.message = message.to_owned();
+                d.message = message;
                 d.hint = hint.into();
                 d.fix_template = None;
             }
