@@ -1,0 +1,70 @@
+{
+  "snapshot": "20261129T000000Z",
+  "suite": "noble-updates",
+  "arch": "amd64",
+  "signer_fingerprint": "F6ECB3762474EDA9D21B7022871920D1991BC93C",
+  "inrelease_sha256": "9cbda1d9f46930f08664421bf29ef4b9fa79fed0e6db6fe46c4ab4b067e6b322",
+  "main_binary_amd64_packages_xz_sha256": "9e6336a8322f908dbeddcd2de57f19d22756fb11f161458f04204914ba85e6ff",
+  "packages": {
+    "binutils-x86-64-linux-gnu": {
+      "version": "2.42-4ubuntu2.11",
+      "sha256": "693b6f0278e4627105579535c3ecb6d2594d7b89c25cd2946d499c575a319acb",
+      "file": "pool/main/b/binutils/binutils-x86-64-linux-gnu_2.42-4ubuntu2.11_amd64.deb",
+      "bytes": 2462858
+    },
+    "cpp-13-x86-64-linux-gnu": {
+      "version": "13.3.0-6ubuntu2~24.04.1",
+      "sha256": "2ca48bf0c2d6465bc39322899715a85d934b4d7442dd5586a7bebbe3ce0f806b",
+      "file": "pool/main/g/gcc-13/cpp-13-x86-64-linux-gnu_13.3.0-6ubuntu2~24.04.1_amd64.deb",
+      "bytes": 10714542
+    },
+    "g++-13": {
+      "version": "13.3.0-6ubuntu2~24.04.1",
+      "sha256": "0f3ef964b8a91a9cd7bebfd126839a21941c55547cadcf4aa00204bc8cc43985",
+      "file": "pool/main/g/gcc-13/g++-13_13.3.0-6ubuntu2~24.04.1_amd64.deb",
+      "bytes": 16048
+    },
+    "g++-13-x86-64-linux-gnu": {
+      "version": "13.3.0-6ubuntu2~24.04.1",
+      "sha256": "0bd6af6164252d4ea9170d201ee4c10a3120fe0fc04985a00be3bc9076353844",
+      "file": "pool/main/g/gcc-13/g++-13-x86-64-linux-gnu_13.3.0-6ubuntu2~24.04.1_amd64.deb",
+      "bytes": 12161938
+    },
+    "gcc-13": {
+      "version": "13.3.0-6ubuntu2~24.04.1",
+      "sha256": "7438ff160b020a74970672189ecae25d0ca650de6d7f543f12a3134192cffbd9",
+      "file": "pool/main/g/gcc-13/gcc-13_13.3.0-6ubuntu2~24.04.1_amd64.deb",
+      "bytes": 494262
+    },
+    "gcc-13-x86-64-linux-gnu": {
+      "version": "13.3.0-6ubuntu2~24.04.1",
+      "sha256": "a134b0319a82d14581b3a14820d2832af4ec9778ed8b9b4ddaeecfb0555ec325",
+      "file": "pool/main/g/gcc-13/gcc-13-x86-64-linux-gnu_13.3.0-6ubuntu2~24.04.1_amd64.deb",
+      "bytes": 21084546
+    },
+    "libc6": {
+      "version": "2.39-0ubuntu8.12",
+      "sha256": "d821b41fc59cb4978ecd53bc83e5c964ac15d305c8d2ac4c8a35aebe55010fb9",
+      "file": "pool/main/g/glibc/libc6_2.39-0ubuntu8.12_amd64.deb",
+      "bytes": 3264258
+    },
+    "libc6-dev": {
+      "version": "2.39-0ubuntu8.12",
+      "sha256": "d81dd6dc9d515762cc93f338efa6219252acf3e2e87b5b89dd7dc517741e6eed",
+      "file": "pool/main/g/glibc/libc6-dev_2.39-0ubuntu8.12_amd64.deb",
+      "bytes": 2124506
+    },
+    "libgcc-13-dev": {
+      "version": "13.3.0-6ubuntu2~24.04.1",
+      "sha256": "cd689db2691edaa10f37329307292796bb599e722e0505c79e14caaa1fe9a93a",
+      "file": "pool/main/g/gcc-13/libgcc-13-dev_13.3.0-6ubuntu2~24.04.1_amd64.deb",
+      "bytes": 2680642
+    },
+    "libstdc++-13-dev": {
+      "version": "13.3.0-6ubuntu2~24.04.1",
+      "sha256": "ee5633e863e19c3381ed97842ce35ed32ede96a3d1ae4e94c051d3036fe21347",
+      "file": "pool/main/g/gcc-13/libstdc++-13-dev_13.3.0-6ubuntu2~24.04.1_amd64.deb",
+      "bytes": 2419834
+    }
+  }
+}
