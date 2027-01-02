@@ -1,161 +1,378 @@
-name: CI
-
-on:
+name: Noesis 131 sealed environment feasibility
+'on':
   push:
-    branches: [main]
-  pull_request:
-
-env:
-  CARGO_TERM_COLOR: always
-
+    branches: ['dot/131-sealed-env']
+permissions:
+  contents: read
 jobs:
-  verify:
-    name: Build, Clippy, Formal Prover & Native Benchmark Smoke
-    runs-on: ubuntu-latest
+  sealed-preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          components: rustfmt, clippy
-      - name: Verify Clang native backend availability
-        run: clang --version
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Run Clippy lints
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Install x86-64 user emulator for the native ISA regression
-        run: sudo apt-get update && sudo apt-get install -y qemu-user
-      - name: Prepare baseline x86-64 guest runtime (not host amd64v3)
-        run: |
-          set -eu
-          guest="$RUNNER_TEMP/noesis-qemu-baseline"
-          mkdir -p "$guest"
-          # Ubuntu Archive Automatic Signing Key (2018), fingerprint
-          # F6ECB3762474EDA9D21B7022871920D1991BC93C. Signed resolute-updates
-          # InRelease 2027-01-01, binary-amd64 Packages.xz SHA256:
-          # ed1bd94c89b0fd9f1e978606d92fefd682cba79382663e619eeb32c7ad5c2411
-          # libc6 2.43-2ubuntu2.9, normal amd64 (not amd64v3).
-          curl --fail --silent --show-error --location --retry 3 --max-time 90 \
-            https://snapshot.ubuntu.com/ubuntu/20270101T033709Z/pool/main/g/glibc/libc6_2.43-2ubuntu2.9_amd64.deb \
-            -o "$guest/libc6.deb"
-          echo "7da449937f888e93ff88cdd94a0025b6093a635fe0ff3627a16cf76c1e907754  $guest/libc6.deb" | sha256sum --check
-          dpkg-deb --extract "$guest/libc6.deb" "$guest"
-          # C compiler flags alone do not change the host CRT's GNU ISA note.
-          # Extract matching normal-amd64 startup objects from libc6-dev too.
-          index_sha=ed1bd94c89b0fd9f1e978606d92fefd682cba79382663e619eeb32c7ad5c2411
-          index_path=dists/resolute-updates/main/binary-amd64
-          snapshot=https://snapshot.ubuntu.com/ubuntu/20270101T160000Z
-          archive=https://archive.ubuntu.com/ubuntu
-          verified=0
-          # Every permitted mirror must deliver the SAME signed-index digest.
-          for url in \
-            "$snapshot/$index_path/by-hash/SHA256/$index_sha" \
-            "$snapshot/$index_path/Packages.xz" \
-            "$archive/$index_path/by-hash/SHA256/$index_sha"; do
-            if curl --fail --silent --show-error --location --retry 2 --max-time 60 "$url" -o "$guest/Packages.xz" \
-              && echo "$index_sha  $guest/Packages.xz" | sha256sum --check; then
-              verified=1
-              break
-            fi
-          done
-          test "$verified" = 1
-          manifest=$(python3 - "$guest/Packages.xz" <<'PY'
-          import lzma
-          import re
-          import sys
-          with lzma.open(sys.argv[1], "rt") as index:
-              matches = []
-              for stanza in index.read().split("\n\n"):
-                  fields = dict(line.split(": ", 1) for line in stanza.splitlines()
-                                if ": " in line and not line.startswith((" ", "\t")))
-                  if fields.get("Package") == "libc6-dev" and fields.get("Version") == "2.43-2ubuntu2.9":
-                      matches.append(fields)
-          assert len(matches) == 1, "matching baseline CRT package not found in signed index"
-          fields = matches[0]
-          assert fields["Filename"] == "pool/main/g/glibc/libc6-dev_2.43-2ubuntu2.9_amd64.deb"
-          assert re.fullmatch(r"[0-9a-f]{64}", fields["SHA256"])
-          print(fields["SHA256"], fields["Filename"])
-          PY
-          )
-          read -r dev_sha dev_path <<< "$manifest"
-          curl --fail --silent --show-error --location --retry 3 --max-time 90 \
-            "https://snapshot.ubuntu.com/ubuntu/20270101T033709Z/$dev_path" -o "$guest/libc6-dev.deb"
-          echo "$dev_sha  $guest/libc6-dev.deb" | sha256sum --check
-          dpkg-deb --extract "$guest/libc6-dev.deb" "$guest"
-          readelf -n "$guest/usr/lib/x86_64-linux-gnu/Scrt1.o"
-          qemu-x86_64 --version
-          "$guest/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" --version
-          readelf -n "$guest/usr/lib/x86_64-linux-gnu/libc.so.6"
-          echo "NOESIS_TEST_GUEST_SYSROOT=$guest" >> "$GITHUB_ENV"
-      - name: Verify isolated cold/warm and parallel N3 selfhost execution
-        env:
-          NOESIS_TEST_QEMU_X86_64: qemu-x86_64
+          ref: ceca9487b6db8475eded45cb0300607f3a72fca8
+          persist-credentials: false
+      - name: One bounded diagnostic (no release or performance claim)
+        shell: bash
         run: |
           set -euo pipefail
-          # Separate processes reproduce the original CI signal-4 topology.
-          # The same compiled test binary is reused across all invocations.
-          for name in n3_selfhost_fixed_point_bootstrap_bit_exact n3_selfhost_stage2_compiles_and_executes_real_user_kernels; do
-            export NOESIS_CACHE_DIR="$(mktemp -d "$RUNNER_TEMP/noesis-n3-cache.XXXXXXXX")"
-            test -z "$(find "$NOESIS_CACHE_DIR" -mindepth 1 -print -quit)"
-            export NOESIS_TEST_N3_ARTIFACT_CACHE=cold
-            echo "COLD: $name"
-            cargo test --locked --test n3_selfhost "$name" -- --exact --test-threads=1 --nocapture
-            test -n "$(find "$NOESIS_CACHE_DIR/native_stage2" -type f -name 'stage2_*.so' -print -quit)"
-            manifest="$NOESIS_CACHE_DIR/stage2-shas.txt"
-            find "$NOESIS_CACHE_DIR/native_stage2" -type f -print0 | sort -z | xargs -0 sha256sum > "$manifest"
-            export NOESIS_TEST_N3_ARTIFACT_CACHE=warm
-            echo "WARM: $name"
-            cargo test --locked --test n3_selfhost "$name" -- --exact --test-threads=1 --nocapture
-            sha256sum --check "$manifest"
+          umask 077
+          test "$(id -u)" -ne 0
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = ceca9487b6db8475eded45cb0300607f3a72fca8
+          test "$GITHUB_REF" = refs/heads/dot/131-sealed-env
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          uname -srm
+          head -6 /etc/os-release
+          nproc
+          free -h
+          df -h "$RUNNER_TEMP"
+          findmnt -T "$RUNNER_TEMP" -no FSTYPE
+          for tool in mkfs.ext4 tune2fs findmnt mount umount losetup python3 gcc g++ readelf cmake ninja git rustc cargo; do
+            command -v "$tool" >/dev/null
           done
-          unset NOESIS_TEST_N3_ARTIFACT_CACHE
-          export NOESIS_CACHE_DIR="$(mktemp -d "$RUNNER_TEMP/noesis-n3-parallel.XXXXXXXX")"
-          echo "COLD PARALLEL: both original tests"
-          cargo test --locked --test n3_selfhost -- --test-threads=2 --nocapture
-      - name: Run !N1 parity & !N2 native AOT prover tests
-        env:
-          NOESIS_TEST_QEMU_X86_64: qemu-x86_64
-        run: cargo test --verbose
-      - name: Verify CLI check, skills, mask, lens v2, native build, 8-target matrix & capsule pack
-        run: |
-          cargo run -- skills --format compact > /dev/null
-          cargo run -- check examples/sys/systems_kernels.noe --diag json
-          cargo run -- check examples/sys/json_parser.noe --diag json
-          cargo run -- check examples/sys/swisstable.noe --diag json
-          cargo run -- check examples/sys/quicksort.noe --diag json
-          cargo run -- mask --format gbnf > /dev/null
-          cargo run -- mask --format prompt > /dev/null
-          cargo run -- lens examples/sys/systems_kernels.noe
-          cargo run -- lens examples/sys/systems_kernels.noe --v2 --format json --sign > /dev/null
-          cargo run -- build examples/sys/systems_kernels.noe -o /tmp/libkernels.so --emit-rs /tmp/kernels_ffi.rs --emit-h /tmp/kernels.h
-          cargo run -- matrix examples/sys/systems_kernels.noe
-          cargo run -- lens examples/dex_pen_spin.noe
-          cargo run -- pack examples/dex_pen_spin.noe -o /tmp/dex_pen_spin.noeb
-          cargo run -- run /tmp/dex_pen_spin.noeb --input "0,0,0.22,0.707,0.707,0.05" --trace > /dev/null
-      - name: Verify Stage-1/2/3 Self-Hosting Fixed-Point & 7-domain benchmarks vs Rust
-        run: |
-          RUSTFLAGS="-C target-cpu=native" cargo run --release --example selfhost_bootstrap
-          RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_vs_rust
-          RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_json
-          RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_swisstable
-          RUSTFLAGS="-C target-cpu=native" cargo run --release --example bench_sort
-
-  msrv:
-    name: Exact Rust source-build floor (Linux x86-64)
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Test manifest selection
-        run: sh scripts/tests/check-msrv.sh
-      - name: Install exact manifest toolchain
-        run: |
-          floor=$(sh scripts/check-msrv.sh --print)
-          rustup toolchain install "$floor" --profile minimal
-      - name: Test compiler selection against ambient wrappers
-        run: sh scripts/tests/check-msrv-toolchain.sh
-      - name: Check all host targets and execute the built CLI
-        run: sh scripts/check-msrv.sh --check
+          root="$(mktemp -d "$RUNNER_TEMP/noesis-131.XXXXXXXX")"
+          test "$(dirname "$root")" = "$RUNNER_TEMP"
+          image="$root/verity.img"
+          volume="$root/volume"
+          mkdir -m 700 "$volume" "$root/output"
+          cleanup() {
+            if mountpoint -q -- "$volume"; then
+              sudo -n umount -- "$volume"
+            fi
+          }
+          trap cleanup EXIT
+          # Only this exact new regular file, never any existing block device or system volume.
+          test ! -e "$image"
+          test ! -L "$image"
+          truncate -s 2G "$image"
+          test -f "$image"
+          test ! -L "$image"
+          test "$(stat -c '%s' "$image")" -eq 2147483648
+          mkfs.ext4 -q -F -b 4096 -O verity "$image"
+          tune2fs -l "$image" | grep '^Filesystem features:' | grep -w verity
+          sudo -n mount -t ext4 -o loop,nodev,nosuid "$image" "$volume"
+          mountpoint -q -- "$volume"
+          test "$(findmnt -n -o TARGET -M "$volume")" = "$volume"
+          test "$(findmnt -n -o FSTYPE -M "$volume")" = ext4
+          src="$(findmnt -n -o SOURCE -M "$volume")"
+          sudo -n losetup -j "$image" | grep -F "$src:" >/dev/null
+          opts="$(findmnt -n -o OPTIONS -M "$volume")"
+          printf '%s\n' "$opts" | grep -Eq '(^|,)nodev(,|$)'
+          printf '%s\n' "$opts" | grep -Eq '(^|,)nosuid(,|$)'
+          sudo -n chown "$(id -u):$(id -g)" -- "$volume"
+          test "$(stat -c '%u' "$volume")" -eq "$(id -u)"
+          test "$(id -u)" -ne 0
+          cat > "$root/probe.c" <<'NOESIS_131_C'
+          #define _GNU_SOURCE
+          #include <unistd.h>
+          #include <fcntl.h>
+          #include <sys/socket.h>
+          #include <stdio.h>
+          #include <errno.h>
+          #include <stdlib.h>
+          #include <string.h>
+          int main(int argc,char**argv) {
+            if(argc!=3) return 30;
+            char data[7], path[80];
+            int fd=atoi(argv[1]);
+            if(pread(fd,data,7,0)!=7 || memcmp(data,"known A",7)) return 31;
+            snprintf(path,sizeof(path),"/proc/self/fd/%d",fd);
+            int same=open(path,O_RDONLY|O_CLOEXEC);
+            if(same<0 || read(same,data,7)!=7 || memcmp(data,"known A",7)) return 32;
+            close(same);
+            int outside=open(argv[2],O_RDONLY|O_CLOEXEC);
+            if(outside>=0 || errno!=EACCES) return 33;
+            int net=socket(AF_INET,SOCK_STREAM,0);
+            if(net>=0 || errno!=EPERM) return 34;
+            int ipc=socket(AF_UNIX,SOCK_STREAM,0);
+            if(ipc>=0 || errno!=EPERM) return 35;
+            return 17;
+          }
+          NOESIS_131_C
+          cat > "$root/emit.rs" <<'NOESIS_131_RS'
+          use noesis::{LlvmBuildOptions,TargetSpec,TargetTriple,CrateType,blake3_256};
+          use noesis::nir::{digest_to_hex,lower_n2_module};
+          use noesis::nir::llvm::emit_llvm_ir_detailed;
+          use noesis::sys::{parse_sys_noe,verify_sys_module};
+          fn main() {
+            let args:Vec<_>=std::env::args().collect();
+            if args[1]=="hash" { println!("{}",digest_to_hex(&blake3_256(&std::fs::read(&args[2]).unwrap()))); return; }
+            let code=std::fs::read_to_string(&args[1]).unwrap();
+            let ast=parse_sys_noe(&code).unwrap();
+            verify_sys_module(&ast).unwrap();
+            let nir=lower_n2_module(&ast).unwrap();
+            assert!(nir.extern_fns.is_empty());
+            let target=TargetSpec{triple:TargetTriple::X86_64Linux,opt_level:3,march_native:false,prefer_vector_width:None,freestanding:false};
+            let opts=LlvmBuildOptions{target,crate_type:CrateType::Bin,emit_main_entrypoint:true,..Default::default()};
+            let out=emit_llvm_ir_detailed(&nir,&opts).unwrap();
+            assert!(!out.uses_libm);
+            std::fs::write(&args[2],out.llvm_ir).unwrap();
+          }
+          NOESIS_131_RS
+          cat > "$root/verify.py" <<'NOESIS_131_PY'
+          import ctypes, errno, fcntl, hashlib, json, os, pathlib, shutil, stat, struct, subprocess, sys
+          P=pathlib.Path
+          root=P(sys.argv[1]).resolve()
+          mode=sys.argv[2]
+          vol=root/'volume'
+          private=root/'output'
+          assert root.parent == P(os.environ['RUNNER_TEMP']).resolve()
+          assert vol.is_dir() and private.is_dir()
+          O= os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW
+          libc=ctypes.CDLL(None,use_errno=True)
+          libc.syscall.restype=ctypes.c_long
+          def sy(num,*args):
+              r=libc.syscall(ctypes.c_long(num),*args)
+              if r<0: raise OSError(ctypes.get_errno(),os.strerror(ctypes.get_errno()))
+              return r
+          def ck(cmd,**kw):
+              return subprocess.run(cmd,check=True,**kw)
+          def io(n,size,dir):
+              return dir<<30 | size<<16 | ord('f')<<8 | n
+          def expected(path):
+              size=path.stat().st_size
+              with path.open('rb') as f:
+                  hs=[hashlib.sha256(x.ljust(4096,b'\x00')).digest() for x in iter(lambda:f.read(4096),b'')]
+              while len(hs)>1:
+                  hs=[hashlib.sha256(b''.join(hs[n:n+128]).ljust(4096,b'\0')).digest() for n in range(0,len(hs),128)]
+              desc=struct.pack('<BBBBIQ',1,1,12,0,0,size)+(hs[0] if hs else bytes(32))+bytes(32+32+144)
+              assert len(desc)==256
+              return hashlib.sha256(desc).digest()
+          def measure(fd):
+              b=bytearray(68); struct.pack_into('=HH',b,0,0,64)
+              fcntl.ioctl(fd,io(134,4,3),b,True)
+              assert struct.unpack_from('=HH',b)==(1,32)
+              return bytes(b[4:36])
+          def enroll(path,exp):
+              fd=os.open(path,O)
+              try:
+                  assert stat.S_ISREG(os.fstat(fd).st_mode)
+                  arg=struct.pack('=IIIIQIIQ',1,1,4096,0,0,0,0,0)+bytes(88)
+                  assert len(arg)==128
+                  fcntl.ioctl(fd,io(133,128,1),arg)
+                  assert measure(fd)==exp
+                  return fd
+              except BaseException:
+                  os.close(fd)
+                  raise
+          def static_elf(p,fd=None):
+              if fd is not None: p='/proc/self/fd/'+str(fd)
+              pf=() if fd is None else (fd,)
+              head=ck(['readelf','-hW',str(p)],capture_output=True,text=True,pass_fds=pf).stdout
+              seg=ck(['readelf','-lW',str(p)],capture_output=True,text=True,pass_fds=pf).stdout
+              dyn=ck(['readelf','-dW',str(p)],capture_output=True,text=True,pass_fds=pf).stdout
+              assert 'ELF64' in head and 'Advanced Micro Devices X86-64' in head, 'wrong ELF architecture'
+              assert ' INTERP ' not in seg and not any(l.strip().startswith('INTERP ') for l in seg.splitlines()),'PT_INTERP'
+              assert '(NEEDED)' not in dyn,'DT_NEEDED'
+          def fresh_seal(src,name,executable=False):
+              p=vol/name
+              exp=expected(src)
+              assert not p.exists()
+              shutil.copyfile(src,p);os.utime(p,ns=(src.stat().st_atime_ns,src.stat().st_mtime_ns))
+              p.chmod(0o700 if executable else 0o600)
+              return p,exp,enroll(p,exp)
+          def denied_write(p):
+              try: fd=os.open(p,os.O_WRONLY|os.O_NOFOLLOW)
+              except OSError as e:
+                  assert e.errno in (errno.EPERM,errno.EROFS,errno.EACCES)
+              else:
+                  os.close(fd); raise RuntimeError('verity inode unexpectedly writable')
+          class LLRule(ctypes.Structure):
+              _pack_=1
+              _fields_=[('allowed_access',ctypes.c_uint64),('parent_fd',ctypes.c_int32)]
+          class BPF(ctypes.Structure):
+              _fields_=[('code',ctypes.c_uint16),('jt',ctypes.c_uint8),('jf',ctypes.c_uint8),('k',ctypes.c_uint32)]
+          class Prog(ctypes.Structure):
+              _fields_=[('len',ctypes.c_ushort),('filter',ctypes.POINTER(BPF))]
+          def restrict(execfd,readfds,outdir,abi):
+              assert 4<=abi<=7, 'unreviewed Landlock ABI'
+              # Rights execute/write/read/read_dir/remove_dir/remove_file/make_char/dir/reg/sock/fifo/block/sym; refer, truncate, ioctl_dev if supported.
+              fs=(1<<15)-1
+              if abi>=5:fs|=1<<15
+              rr=struct.pack('=QQ',fs,3)  # TCP bind/connect additionally denied by Landlock
+              raw=ctypes.create_string_buffer(rr)
+              rs=sy(444,ctypes.byref(raw),ctypes.c_size_t(len(rr)),ctypes.c_uint(0))
+              def rule(fd,rights):
+                  q=LLRule(rights,fd)
+                  sy(445,ctypes.c_int(rs),ctypes.c_int(1),ctypes.byref(q),ctypes.c_uint(0))
+              rule(execfd,1|4)
+              for fd in readfds: rule(fd,4)
+              rule(outdir,2|4|8|32|256|(1<<14))
+              assert libc.prctl(38,1,0,0,0)==0, 'no_new_privs'
+              sy(446,ctypes.c_int(rs),ctypes.c_uint(0))
+              os.close(rs)
+              # Default-deny syscall filter for trusted static compiler/probe x86-64 processes.
+              # No sockets, io_uring, ptrace, arbitrary ioctl, namespace/mount, pidfd, or process_vm operations.
+              # clone3 is not allowed: tools receive single-thread options; if a tool needs more rights, fail closed.
+              # Many metadata calls are intentionally omitted; no inference from a failed tool.
+              # execveat/fexecve is admitted while Landlock permits execution of the exact opened tool alone.
+              allow=[0,1,2,3,5,8,9,10,11,12,13,14,15,17,18,19,20,21,22,23,24,25,28,32,33,35,39,60,63,72,74,75,77,78,79,81,89,96,97,98,99,100,102,104,107,108,131,158,186,202,217,218,228,230,231,257,262,263,264,267,269,273,280,292,293,302,316,318,322,332,334,436,439]
+              # path-metadata syscalls are observable caveat; real product acceptance needs proof no ambient metadata can affect recipe.
+              # deny all ordinary execve (execveat only).
+              ins=[BPF(0x20,0,0,4),BPF(0x15,1,0,0xc000003e),BPF(0x06,0,0,0x80000000),
+                   BPF(0x20,0,0,0),BPF(0x35,0,1,0x40000000),BPF(0x06,0,0,0x80000000)]
+              for n in sorted(set(allow)):ins.extend([BPF(0x15,0,1,n),BPF(0x06,0,0,0x7fff0000)])
+              ins.append(BPF(0x06,0,0,0x00050000|errno.EPERM))
+              arr=(BPF*len(ins))(*ins); prog=Prog(len(ins),arr)
+              if libc.prctl(22,2,ctypes.byref(prog),0,0)!=0:raise OSError(ctypes.get_errno(),'install seccomp')
+          def run(execfd,readfds,args,abi,inputfd=None):
+              outdir=os.open(private,os.O_PATH|os.O_DIRECTORY|os.O_CLOEXEC)
+              null=os.open('/dev/null',os.O_RDONLY|os.O_CLOEXEC)
+              pid=os.fork()
+              if pid==0:
+                  try:
+                      os.dup2(null if inputfd is None else inputfd,0)
+                      os.fchdir(outdir)
+                      # Replace stdout/stderr inherited from job with a fresh private regular file.
+                      log=os.open('child.log',os.O_WRONLY|os.O_CREAT|os.O_APPEND|os.O_CLOEXEC,0o600)
+                      os.dup2(log,1);os.dup2(log,2)
+                      # Intended input FDs visible by /proc/self/fd, no other inherited handles.
+                      keep={0,1,2,execfd,outdir,*readfds}
+                      for s in os.listdir('/proc/self/fd'):
+                          fd=int(s)
+                          if fd not in keep:
+                              try:os.close(fd)
+                              except OSError:pass
+                      for fd in readfds:os.set_inheritable(fd,True)
+                      restrict(execfd,readfds,outdir,abi)
+                      # Direct syscall to avoid pathname or /proc fallback for exec.
+                      argv=(ctypes.c_char_p*(len(args)+1))(*(os.fsencode(x) for x in args),None)
+                      env=(ctypes.c_char_p*6)(b'LANG=C',b'LC_ALL=C',b'TZ=UTC0',b'SOURCE_DATE_EPOCH=1718756837',b'TMPDIR=.',None)
+                      sy(322,ctypes.c_int(execfd),ctypes.c_char_p(b''),argv,env,ctypes.c_int(0x1000))
+                  except BaseException as e:
+                      try:os.write(2,('sealed child failure: '+str(e)+'\n').encode())
+                      except OSError:pass
+                  os._exit(125)
+              os.close(outdir);os.close(null)
+              _,status=os.waitpid(pid,0)
+              rc=os.waitstatus_to_exitcode(status)
+              if rc!=0 and rc!=17:
+                  log=private/'child.log'
+                  if log.is_file(): print(log.read_text(errors='replace')[-4000:],flush=True)
+              return rc
+          abi=sy(444,ctypes.c_void_p(0),ctypes.c_size_t(0),ctypes.c_uint(1))
+          assert 4<=abi<=7,'unreviewed Landlock ABI'
+          print('OBSERVED landlock ABI',abi,flush=True)
+          if mode=='preflight':
+              # Local producer, fixed known fixture bytes, non-production executable.
+              a=root/'known.a';b=root/'known.b'
+              a.write_bytes(b'known A'+bytes(9000));b.write_bytes(b'known B'+bytes(9000));os.utime(a,ns=(1234567890000000000,1234567890000000000));os.utime(b,ns=(1234567890000000000,1234567890000000000))
+              p,exp,fd=fresh_seal(a,'input')
+              other,otherexp,otherfd=fresh_seal(b,'alternate')
+              assert exp!=otherexp
+              denied_write(p)
+              old=vol/'renamed';p.rename(old);other.rename(p)
+              assert measure(fd)==exp and measure(otherfd)==otherexp and os.pread(fd,7,0)==b'known A'
+              assert os.fstat(fd).st_ino!=os.fstat(otherfd).st_ino and os.fstat(fd).st_size==os.fstat(otherfd).st_size and os.fstat(fd).st_mtime_ns==os.fstat(otherfd).st_mtime_ns
+              new=os.open(p,O)
+              try: assert measure(new)==otherexp and os.pread(new,7,0)==b'known B'
+              finally:os.close(new)
+              # Probe binary tests FD alias, denied unrelated actual readable file, denied socket, expected 17.
+              marker=root/'ambient-marker';marker.write_bytes(b'known forbidden data');assert marker.read_bytes()==b'known forbidden data'
+              cp=ck(['gcc','-O2','-static','-no-pie',str(root/'probe.c'),'-o',str(root/'probe')])
+              static_elf(root/'probe')
+              exe,expex,exefd=fresh_seal(root/'probe','probe',True)
+              static_elf(exe,exefd)
+              rc=run(exefd,[fd],['probe',str(fd),str(marker)],abi)
+              assert rc==17, f'actual isolated static probe exit {rc}'
+              print('PREFLIGHT_PASS: real verity descriptor/negative and isolated static executable exit17; not SDK/Noesis proof',flush=True)
+              for f in (fd,otherfd,exefd):os.close(f)
+          elif mode=='sdk':
+              sources={'clang':(root/'llvm-build/bin/clang').resolve(strict=True),'lld':(root/'llvm-build/bin/lld').resolve(strict=True)}
+              for p in sources.values(): assert (root/'llvm-build/bin') in p.parents
+              # Exact roles, deliberately no implicit link search; GNU roles from identified GCC toolchain.
+              role_order=['crt1.o','crti.o','crtbeginT.o','libgcc.a','libgcc_eh.a','libc.a','crtend.o','crtn.o']
+              for x in role_order:
+                  found=ck(['gcc','-print-file-name='+x],capture_output=True,text=True).stdout.strip()
+                  p=P(found)
+                  assert p.is_absolute() and p.is_file(), f'missing role {x}'
+                  if x.endswith('.a'):
+                      with p.open('rb') as f: assert f.read(8)==b'!<arch>\n',f'not ordinary archive {x}'
+                  sources[x]=p.resolve()
+              for t in ('clang','lld'):static_elf(sources[t])
+              lock={'version':1,'target':'x86_64-pc-linux-gnu','llvm_tag':'76caf4176cd7877ad5952737d56da6f515ee4602','llvm_commit':'3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff','roles':[]}
+              fds={}
+              for n,p in sources.items():
+                  dst,exp,fd=fresh_seal(p,n,n in ('clang','lld'))
+                  lock['roles'].append({'role':n,'verity_sha256':exp.hex(),'bytes':p.stat().st_size})
+                  fds[n]=fd
+                  if n in ('clang','lld'): static_elf(dst,fd)
+              # Feasibility trusted producer is this reviewed pinned-source acquisition step, not arbitrary SDK content.
+              lock_bytes=json.dumps(lock,separators=(',',':'),sort_keys=True).encode()
+              trusted=root/'trusted-lock.json';trusted.write_bytes(lock_bytes)
+              def blake(p):return ck([str(root/'emit'), 'hash',str(p)],capture_output=True,text=True).stdout.strip()
+              pin=blake(trusted);assert len(pin)==64
+              local=vol/'profile.lock';local.write_bytes(lock_bytes)
+              assert blake(local)==pin and local.read_bytes()==lock_bytes
+              # Keep the trusted pin separate, and demonstrate substituted lock rejection.
+              bad=root/'wrong-lock.json';bad.write_bytes(lock_bytes+b'\n');assert blake(bad)!=pin
+              print('candidate independently retained fixture BLAKE3 lock',pin,flush=True)
+              for item in lock['roles']:
+                  assert measure(fds[item['role']]).hex()==item['verity_sha256']
+              # Open Noesis-produced verified IR as an enrolled role, outside manifest SDK roles.
+              ir,irexp,irfd=fresh_seal(root/'main.ll','noesis-input.ll')
+              # Fixed direct cc1 and GNU linker recipe. Inputs by same verified opened FDs, no search or wrapper.
+              args=['clang','-cc1','-triple','x86_64-pc-linux-gnu','-target-cpu','x86-64','-O3','-emit-obj','-x','ir','-o','module.o','-']
+              rc=run(fds['clang'],[],args,abi,inputfd=irfd)
+              assert rc==0, f'isolated real clang exited {rc}'
+              obj,objexp,objfd=fresh_seal(private/'module.o','compiled.o')
+              def arg(n):return '/proc/self/fd/'+str(fds[n])
+              roles=[fds[n] for n in role_order]+[objfd]
+              args=['lld','-flavor','gnu','--threads=1','-m','elf_x86_64','-static','--build-id=none','-o','app',arg('crt1.o'),arg('crti.o'),arg('crtbeginT.o'),'/proc/self/fd/'+str(objfd),'--start-group',arg('libgcc.a'),arg('libgcc_eh.a'),arg('libc.a'),'--end-group',arg('crtend.o'),arg('crtn.o')]
+              rc=run(fds['lld'],roles,args,abi)
+              assert rc==0, f'isolated real linker exited {rc}'
+              app=private/'app';static_elf(app)
+              appcopy,appexp,appfd=fresh_seal(app,'final-app',True)
+              static_elf(appcopy,appfd)
+              rc=run(appfd,[],['app'],abi)
+              assert rc==17, f'wrong static fixture exit {rc}'
+              print('SDK_CONTROL_PASS: pinned-source candidate, actual static tool+ordered input verity FDs and Noesis app exit17. Requires independent review of complete closure, metadata limits and lock authority; NOT product/benchmark approval.',flush=True)
+          else:raise RuntimeError('wrong mode')
+          
+          NOESIS_131_PY
+          python3 -B "$root/verify.py" "$root" preflight
+          # Source acquisition only after actual positive integrity AND isolated static probe.
+          gcc --version | head -1
+          g++ --version | head -1
+          getconf GNU_LIBC_VERSION
+          rustc -V
+          cargo -V
+          avail="$(df -PB1 "$root" | awk 'NR==2 {print $4}')"
+          echo "Post-preflight free bytes=$avail"
+          test "$avail" -ge 12884901888 || { echo "BLOCKED: less than 12 GiB free budget before LLVM acquisition"; exit 40; }
+          export GIT_TERMINAL_PROMPT=0
+          git init -q "$root/llvm-src"
+          git -C "$root/llvm-src" -c credential.helper= fetch --no-recurse-submodules --depth=1 https://github.com/llvm/llvm-project.git refs/tags/llvmorg-18.1.8:refs/tags/llvmorg-18.1.8
+          # This annotated tag and commit were independently read through the official GitHub API pre-run; signed tag verified there.
+          test "$(git -C "$root/llvm-src" rev-parse refs/tags/llvmorg-18.1.8)" = 76caf4176cd7877ad5952737d56da6f515ee4602
+          test "$(git -C "$root/llvm-src" rev-parse 'refs/tags/llvmorg-18.1.8^{commit}')" = 3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff
+          git -C "$root/llvm-src" -c advice.detachedHead=false checkout --detach 3b5b5c1ec4a3095ab096dd780e84d7ab81f3d7ff
+          echo "LLVM official annotated tag and commit pinned exactly"
+          avail="$(df -PB1 "$root" | awk 'NR==2 {print $4}')"
+          test "$avail" -ge 8589934592 || { echo "BLOCKED: less than 8 GiB remaining after source checkout"; exit 41; }
+          cmake -S "$root/llvm-src/llvm" -B "$root/llvm-build" -G Ninja \
+           -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+           '-DLLVM_ENABLE_PROJECTS=clang;lld' -DLLVM_TARGETS_TO_BUILD=X86 \
+           -DBUILD_SHARED_LIBS=OFF -DLLVM_BUILD_LLVM_DYLIB=OFF -DLLVM_LINK_LLVM_DYLIB=OFF -DCLANG_LINK_CLANG_DYLIB=OFF \
+           '-DCMAKE_EXE_LINKER_FLAGS=-static' \
+           -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_TERMINFO=OFF -DLLVM_ENABLE_LIBXML2=OFF \
+           -DLLVM_ENABLE_LIBEDIT=OFF -DLLVM_ENABLE_BINDINGS=OFF -DLLVM_ENABLE_THREADS=OFF -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF \
+           -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_DOCS=OFF -DCLANG_INCLUDE_TESTS=OFF -DLLD_INCLUDE_TESTS=OFF \
+           -DLLVM_PARALLEL_LINK_JOBS=1 -DLLVM_PARALLEL_COMPILE_JOBS=3
+          echo "Static X86-only candidate build started; 90 minute cap, one attempt"
+          rc=0
+          timeout --signal=TERM --kill-after=30s 90m cmake --build "$root/llvm-build" --target clang lld --parallel 3 > "$root/llvm-build.log" 2>&1 || rc=$?
+          tail -n 35 "$root/llvm-build.log"
+          df -h "$root"
+          if [ "$rc" -ne 0 ]; then echo "BLOCKED: LLVM candidate build exit $rc"; exit "$rc"; fi
+          rustc -V
+          cargo -V
+          CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$root/noesis-target" CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --offline --lib --jobs 2
+          rustc --edition 2021 "$root/emit.rs" --extern "noesis=$root/noesis-target/debug/libnoesis.rlib" -L "dependency=$root/noesis-target/debug/deps" -o "$root/emit"
+          printf '!N2\nfn main -> i64\n  %%0:i64 = const 17\n  ret %%0\nend\n' >"$root/main.noe"
+          "$root/emit" "$root/main.noe" "$root/main.ll"
+          python3 -B "$root/verify.py" "$root" sdk
+          echo "Diagnostics complete. No product acceptance or performance claim."
+          
