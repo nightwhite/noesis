@@ -121,6 +121,18 @@ class ReceiptCLI(unittest.TestCase):
         self.assertIsNone(out["performance_verdict"])
         self.assertIsNone(out["host_eligibility"])
 
+    def test_reports_digest_of_exact_replayed_bytes(self):
+        # Binary hashing must not collapse CRLF into LF.
+        path = self.dir / "windows-lines"
+        with self.raw.open("rb") as src, path.open("wb") as dst:
+            for line in src:
+                dst.write(line.rstrip(b"\n") + b"\r\n")
+        result = self.invoke(path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        parsed = json.loads(result.stdout)
+        self.assertEqual(parsed.get("plan_sha256"), self.pin)
+        self.assertEqual(parsed.get("raw_sha256"), hashlib.sha256(path.read_bytes()).hexdigest())
+
     def test_dot_has_no_row_denominator(self):
         res = self.invoke(None, None, None, "--show-pair", "session1/first/dot-0/aa/0")
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -139,6 +151,7 @@ class ReceiptCLI(unittest.TestCase):
         for key, edit in [
             ("control", lambda p: p["variants"]["safe"].update(revision="0" * 40)),
             ("artifact", lambda p: p["variants"]["safe"].update(dot=p["variants"]["safe"]["q8"])),
+            ("artifact", lambda p: p["variants"]["candidate"].update(dot=p["variants"]["memo"]["q8"])),
             ("cell", lambda p: p["cells"].pop("q8-2048x256")),
             ("session", lambda p: p["sessions"].reverse() or p["sessions"].__setitem__(1, "session2")),
             ("schedule", lambda p: p["schedule"].__setitem__(3, p["schedule"][0])),
