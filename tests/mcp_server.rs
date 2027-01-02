@@ -2286,8 +2286,7 @@ fn m13_linked_raii_extern_entrypoints() {
                             .get("message")
                             .unwrap()
                             .as_str()
-                            .unwrap()
-                            .contains("UNPROVEN BOUNDS on `ld ")
+                            .is_some_and(|m| m.contains("UNPROVEN BOUNDS") && m.contains("access"))
                         && String::from_utf8_lossy(&human.stderr)
                             .contains(&format!("{}:{line}: E3001", dep.display()))
                 };

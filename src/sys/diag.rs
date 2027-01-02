@@ -3162,11 +3162,78 @@ fn check_n2_text(path: String, src: &str) -> CheckReport {
     }
 }
 
+// Native parser hints and edit templates target numbered N2 registers. A line
+// map locates an error, but cannot translate those edits into the author's source.
+fn check_lowered_n3(path: String, lowered: &str) -> CheckReport {
+    let mut report = check_n2_text(path, lowered);
+    report.dialect = "!N3";
+    for d in &mut report.diagnostics {
+        d.patch = None;
+        match d.code {
+            "E3001" => {
+                d.message = "UNPROVEN BOUNDS: the verifier could not prove this access stays in bounds. Check that the full range fits before the access; for a scalar slice access, the index must be less than the slice length.".into();
+                d.hint = "Establish the bounds on every path that reaches the access and for each dimension being indexed.".into();
+                if d.witness.is_some() {
+                    d.hint.push_str(" The witness uses lowered verifier names, not source variables; it is not a concrete execution of the original source.");
+                }
+                d.fix_template = None;
+            }
+            "E1001" => {
+                // Only forward parser reasons known to describe source types.
+                // Other native messages can themselves contain a repair recipe.
+                if d.message.starts_with("unexpected top-level token `use`") {
+                    d.message = "unexpected top-level token `use`: inline checking does not resolve imports".into();
+                    d.hint = "Check the entry file by path instead of supplying inline source to resolve its imports.".into();
+                } else if d.message.starts_with("syntax: `guard ") {
+                    d.message = "Unsupported comparison in this guard.".into();
+                    d.hint = "Review the guard relation in the original statement; preserve the intended boundary condition.".into();
+                } else if d.message.starts_with("unknown parameter type `")
+                    || d.message.starts_with("unknown return type `")
+                {
+                    d.hint = "Check the type in the original function signature.".into();
+                } else {
+                    d.message =
+                        "The checker could not parse the lowered form of this construct.".into();
+                    d.hint = "Review the original declaration or statement; no source edit can be inferred from this error.".into();
+                }
+                d.fix_template = None;
+            }
+            _ => {}
+        }
+    }
+    report
+}
+
 fn n3_frontend_error(path: String, error: crate::sys::frontend::FrontendError) -> CheckReport {
+    // A resolver failure may refer to a dependency written directly in N2.
+    // Keep its reason and original location without assuming the file's dialect.
+    let mut message = error.message;
+    if message.starts_with("unexpected top-level token `") {
+        if let Some(i) = message.find(" (expected ") {
+            message.truncate(i);
+        }
+    }
+    let hint = match error.kind {
+        crate::sys::frontend::FrontendErrorKind::ModuleNotFound => {
+            "Check the imported module path relative to the entry file."
+        }
+        _ => "Check the original declaration, expression, or import identified by this diagnostic.",
+    };
     CheckReport::err(
         "!N3",
         path,
-        Diagnostic::from_parse_message(&error.message, error.line),
+        Diagnostic {
+            code: "E1001",
+            severity: "error",
+            phase: "parse",
+            func: None,
+            line: error.line,
+            message,
+            hint: hint.into(),
+            fix_template: None,
+            witness: None,
+            patch: None,
+        },
     )
 }
 
@@ -3176,8 +3243,7 @@ fn check_inline_n3(path: String, src: &str) -> CheckReport {
         Ok(out) => out,
         Err(err) => return n3_frontend_error(path, err),
     };
-    let mut report = check_n2_text(path, &lowered.n2_source);
-    report.dialect = "!N3";
+    let mut report = check_lowered_n3(path, &lowered.n2_source);
     for d in &mut report.diagnostics {
         if let Some(line) = d
             .line
@@ -3199,8 +3265,7 @@ pub fn check_n3_file_report(entry: &std::path::Path, src: &str) -> CheckReport {
         Ok(mapped) => mapped,
         Err(e) => return n3_frontend_error(e.path.display().to_string(), e.error),
     };
-    let mut report = check_n2_text(entry.display().to_string(), &mapped.text);
-    report.dialect = "!N3";
+    let mut report = check_lowered_n3(entry.display().to_string(), &mapped.text);
     for diagnostic in &mut report.diagnostics {
         let origin = diagnostic
             .line
@@ -3211,10 +3276,7 @@ pub fn check_n3_file_report(entry: &std::path::Path, src: &str) -> CheckReport {
         if let Some((path, _)) = origin {
             report.path = path.display().to_string();
         }
-        if mapped.linked {
-            // Neither snippets nor offsets in flattened N2 can patch an N3 entry file.
-            diagnostic.patch = None;
-        } else if diagnostic.message.contains("line ") {
+        if !mapped.linked && diagnostic.message.contains("line ") {
             // Preserve the existing single-file diagnostic, including embedded line references.
             let lines: Vec<_> = mapped
                 .origins
