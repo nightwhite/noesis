@@ -806,7 +806,9 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     });
 
     if backend == BuildBackend::Native {
-        use noesis::native_multi::compile_zero_llvm_target_with_cache;
+        use noesis::native_multi::{
+            compile_linux_x64_cdylib_with_prefix, compile_zero_llvm_target_with_cache,
+        };
 
         let native_target = match target_raw {
             Some(t) => NativeTarget::parse(t).ok_or_else(|| {
@@ -872,15 +874,27 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             None => Path::new(in_path).with_extension(native_target.default_extension(kind)),
         };
 
-        let report = compile_zero_llvm_target_with_cache(
-            &resolved_src,
-            native_target,
-            kind,
-            &out_file,
-            cache_dir.map(Path::new),
-            use_cache,
-        )
-        .map_err(|e| remap_err_if_n3(e, line_map.as_deref()))?;
+        let cache_dir = cache_dir.map(Path::new);
+        let report =
+            if (native_target, kind) == (NativeTarget::LinuxX64, NativeOutputKind::SharedLib) {
+                compile_linux_x64_cdylib_with_prefix(
+                    &resolved_src,
+                    &out_file,
+                    cache_dir,
+                    use_cache,
+                    prefix,
+                )
+            } else {
+                compile_zero_llvm_target_with_cache(
+                    &resolved_src,
+                    native_target,
+                    kind,
+                    &out_file,
+                    cache_dir,
+                    use_cache,
+                )
+            }
+            .map_err(|e| remap_err_if_n3(e, line_map.as_deref()))?;
         let cache_label = if !use_cache {
             "off"
         } else if report.artifact_cache_hit {

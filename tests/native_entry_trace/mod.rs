@@ -2,7 +2,7 @@
 
 // strace -f can prefix each record with its PID. Every other record (including
 // failed and unfinished execs) is a failure, not just successful tool launches.
-fn only_cli_exec(trace: &str, cli: &str) -> bool {
+pub(super) fn only_cli_exec(trace: &str, cli: &str) -> bool {
     let mut lines = trace.lines();
     let Some(line) = lines.next() else {
         return false;

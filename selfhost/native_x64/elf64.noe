@@ -5,7 +5,7 @@
 // =============================================================================
 // Pure `!N2` (0 `unsafe`, 0 `trusted`, 100% statically proven bounds).
 // Emits a 100% valid, PIC, zero-relocation Linux x86-64 ELF64 shared object
-// loadable directly via glibc `dlopen()` + `dlsym("noesis_<fn>")`:
+// loadable directly via glibc `dlopen()` + `dlsym(exported_name)`:
 //   Segment 0 (PT_LOAD R,   vaddr 0):         Ehdr + 5 Phdrs + .hash + .dynsym + .dynstr
 //   Segment 1 (PT_LOAD R|X, page-aligned):    .text machine code
 //   Segment 2 (PT_LOAD R|W, page-aligned):    .dynamic (DT_HASH/STRTAB/SYMTAB/STRSZ/SYMENT/NULL)
@@ -42,33 +42,15 @@ pub fn elf_hash_step %0:u32 %1:u8 -> u32
   ret %10
 end
 
-// Compute SysV ELF hash of `"noesis_" + src[off..off+len]`.
-pub fn elf_hash_noesis_name %0:ro<u8> %1:usize %2:usize -> u32
+// Hash the exact exported bytes already present in .dynstr (excluding the NUL).
+fn elf_hash_name %0:ro<u8> %1:usize %2:usize -> u32
   %3:usize = len %0
+  guard <= %2 %3
   var %4:u32 = 0
-  %5:u32 = call elf_hash_step %4 110 // 'n'
-  %6:u32 = call elf_hash_step %5 111 // 'o'
-  %7:u32 = call elf_hash_step %6 101 // 'e'
-  %8:u32 = call elf_hash_step %7 115 // 's'
-  %9:u32 = call elf_hash_step %8 105 // 'i'
-  %10:u32 = call elf_hash_step %9 115 // 's'
-  %11:u32 = call elf_hash_step %10 95 // '_'
-  set %4 = %11
-  %12:bool = le %1 %3
-  if_cond %12
-    %13:usize = sub %3 %1
-    %14:bool = le %2 %13
-    if_cond %14
-      %15:usize = add %1 %2
-      %16:bool = le %15 %3
-      if_cond %16
-        for_range %17 %1 %15
-          %18:u8 = ld %0 %17
-          %19:u32 = call elf_hash_step %4 %18
-          set %4 = %19
-        end
-      end
-    end
+  for_range %5 %1 %2
+    %6:u8 = ld %0 %5
+    %7:u32 = call elf_hash_step %4 %6
+    set %4 = %7
   end
   ret %4
 end
@@ -86,18 +68,6 @@ fn align_up %0:usize %1:usize -> usize
     end
   end
   ret %0
-end
-
-// Emit ASCII prefix `"noesis_"` (7 bytes).
-fn emit_noesis_prefix %0:mut<u8> %1:mut<usize> -> void
-  call put_u8 %0 %1 110 // 'n'
-  call put_u8 %0 %1 111 // 'o'
-  call put_u8 %0 %1 101 // 'e'
-  call put_u8 %0 %1 115 // 's'
-  call put_u8 %0 %1 105 // 'i'
-  call put_u8 %0 %1 115 // 's'
-  call put_u8 %0 %1 95  // '_'
-  ret
 end
 
 // Emit a 56-byte `Elf64_Phdr` (with `p_paddr = p_vaddr`).
@@ -129,15 +99,27 @@ end
 //   %4 fn_names_src  : source buffer holding function name slices
 //   %5 fn_name_table : `fn_name_table[i*2]` = off, `fn_name_table[i*2+1]` = len
 //   %6 fn_offsets    : `fn_offsets[i]` = byte offset of function `i` inside `code`
-//   %7 fn_count      : number of functions to export as `noesis_<name>`
-pub fn emit_elf64_so %0:mut<u8> %1:mut<usize> %2:ro<u8> %3:usize %4:ro<u8> %5:ro<usize> %6:ro<usize> %7:usize -> void
+//   %7 fn_count      : number of functions to export
+//   %100 prefix      : bytes excluding separator (empty means export bare names)
+pub fn emit_elf64_so %0:mut<u8> %1:mut<usize> %2:ro<u8> %3:usize %4:ro<u8> %5:ro<usize> %6:ro<usize> %7:usize %100:ro<u8> -> void
   %8:usize = len %1
   %9:usize = len %5
   %10:usize = len %6
   guard <= 4 %8
   st %1 0 0
 
-  // Compute exact `.dynstr` byte size: leading NUL + sum(7 + name_len + 1).
+  // st_name is a u32; reject unrepresentable names/tables or insufficient output space.
+  %101:usize = len %100
+  %102:bool = gt %101 0
+  %103:usize = sel %102 2 1 // separator (if nonempty) and terminating NUL
+  %104:usize = len %0
+  %105:bool = gt %101 0xFFFFFFFF
+  if_cond %105
+    st %1 1 1
+    ret
+  end
+  %106:usize = add %101 %103 // constant overhead of each exported name
+  // Compute exact .dynstr size: leading NUL + sum(overhead + name_len).
   var %11:usize = 1
   for_range %12 0 %7
     %13:usize = mul %12 2
@@ -145,8 +127,20 @@ pub fn emit_elf64_so %0:mut<u8> %1:mut<usize> %2:ro<u8> %3:usize %4:ro<u8> %5:ro
     %15:bool = lt %14 %9
     if_cond %15
       %16:usize = ld %5 %14
-      %17:usize = add %16 8
+      %107:bool = gt %16 0xFFFFFFFF
+      if_cond %107
+        st %1 1 1
+        ret
+      end
+      %17:usize = add %16 %106
       %18:usize = add %11 %17
+      %108:bool = gt %18 0xFFFFFFFF
+      %109:bool = gt %18 %104
+      %110:bool = or %108 %109
+      if_cond %110
+        st %1 1 1
+        ret
+      end
       set %11 = %18
     end
   end
@@ -220,28 +214,6 @@ pub fn emit_elf64_so %0:mut<u8> %1:mut<usize> %2:ro<u8> %3:usize %4:ro<u8> %5:ro
   %43:usize = call buf_pos %1
   %44:usize = mul %21 4
   call put_zeros %0 %1 %44
-  for_range %45 0 %7
-    %46:usize = mul %45 2
-    %47:usize = add %46 1
-    %48:bool = lt %47 %9
-    if_cond %48
-      %49:usize = ld %5 %46
-      %50:usize = ld %5 %47
-      %51:u32 = call elf_hash_noesis_name %4 %49 %50
-      %52:u32 = rem %51 %39
-      %53:usize = cast usize %52
-      %54:usize = mul %53 4
-      %55:usize = add %41 %54
-      %56:u32 = call read_u32 %0 %55
-      %57:usize = add %45 1
-      %58:usize = mul %57 4
-      %59:usize = add %43 %58
-      %60:u32 = cast u32 %57
-      call patch_u32 %0 %59 %56
-      call patch_u32 %0 %55 %60
-    end
-  end
-
   // 4. `.dynsym` (8-byte aligned: null symbol + `fn_count` STB_GLOBAL/STT_FUNC entries).
   call align_to %0 %1 8 0
   call put_zeros %0 %1 24
@@ -285,14 +257,15 @@ pub fn emit_elf64_so %0:mut<u8> %1:mut<usize> %2:ro<u8> %3:usize %4:ro<u8> %5:ro
         call put_u64 %0 %1 %80  // st_value = text_vaddr + fn_off
         call put_u64 %0 %1 %81  // st_size
         %82:u32 = cast u32 %68
-        %83:u32 = add %82 8
+        %111:u32 = cast u32 %106
+        %83:u32 = add %82 %111
         %84:u32 = add %61 %83
         set %61 = %84
       end
     end
   end
 
-  // 5. `.dynstr` (leading NUL + `"noesis_<name>\0"` for each function).
+  // 5. Emit each full name into .dynstr and index those very bytes in .hash.
   call put_u8 %0 %1 0
   for_range %85 0 %7
     %86:usize = mul %85 2
@@ -301,9 +274,26 @@ pub fn emit_elf64_so %0:mut<u8> %1:mut<usize> %2:ro<u8> %3:usize %4:ro<u8> %5:ro
     if_cond %88
       %89:usize = ld %5 %86
       %90:usize = ld %5 %87
-      call emit_noesis_prefix %0 %1
+      %112:usize = call buf_pos %1
+      if_cond %102
+        call copy_slice %0 %1 %100 0 %101
+        call put_u8 %0 %1 95 // '_'
+      end
       call copy_slice %0 %1 %4 %89 %90
+      %113:usize = call buf_pos %1
       call put_u8 %0 %1 0
+      %51:u32 = call elf_hash_name %0 %112 %113
+      %52:u32 = rem %51 %39
+      %53:usize = cast usize %52
+      %54:usize = mul %53 4
+      %55:usize = add %41 %54
+      %56:u32 = call read_u32 %0 %55
+      %57:usize = add %85 1
+      %58:usize = mul %57 4
+      %59:usize = add %43 %58
+      %60:u32 = cast u32 %57
+      call patch_u32 %0 %59 %56
+      call patch_u32 %0 %55 %60
     end
   end
 
