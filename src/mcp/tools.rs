@@ -89,7 +89,7 @@ pub fn tool_definitions() -> Vec<JsonValue> {
                         ),
                         (
                             "apply_patch",
-                            prop("boolean", "If true and verification fails with a structured patch, automatically apply the minimal 1-turn patch and return `patched_source` + `patched_check`."),
+                            prop("boolean", "For direct !N2 source only: if verification yields a patch, apply it and return `patched_source` + `patched_check`."),
                         ),
                     ]),
                 ),

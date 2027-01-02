@@ -96,7 +96,7 @@ pub fn compact_prompt_card() -> String {
     }
     card.push_str(
         "\nSINGLE-BINARY WORKFLOW (`noesis`):\n\
-         - Verify + 1-turn self-heal: `noesis check f.noe --diag json` (apply `diagnostics[0].patch`)\n\
+         - Verify: `noesis check f.noe --diag json` (direct !N2 only: apply a non-null `diagnostics[0].patch` and recheck)\n\
          - Prefix mask / JIT / tune: `noesis mask --check-prefix -` | `noesis run --jit f.noe --fn <f> --args ...` | `noesis tune f.noe --dataset d.json`\n\
          - Multi-target LLVM 18 build & MCP: `noesis build f.noe --target x86_64|aarch64|wasm32|no_std --emit-rs ffi.rs --emit-h f.h` | `noesis mcp`\n",
     );

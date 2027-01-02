@@ -187,8 +187,8 @@ noesis check kernel.noe --diag json
 If `"ok": false`, read `diagnostics[0]`:
 - `code` (`E1001` syntax, `E2001`/`E2002` types/regs, `E3001` unproven bounds, `E3002` alias, `E3005` contract, `E3006` ownership)
 - `line`, `message`, `hint`
-- **`witness`**: concrete counterexample variable assignment proving why the check failed (e.g., `{"%0_len": 0, "%2": 1}`)
-- **`patch`**: structured minimal fix (`insert_before_line`, `replace_line`, `snippet`, `description`) — apply it in **1 turn** (or pass `apply_patch: true` to MCP `noesis_check`) and re-run `noesis check --diag json` until `"ok": true`!
+- **`witness`**: numeric verifier evidence when available. In an `!N3` bounds report the names belong to the lowered verifier model, not to a concrete execution of the source.
+- **`patch`**: an optional structured edit for **direct `!N2` source only**. If present, apply it and recheck (or request `apply_patch: true` with MCP). For `!N3`, `patch` is null: review the original source using the diagnostic and check again.
 
 ### Step 3 — Sub-Millisecond Tier-1 Native JIT Verification
 Execute directly in W^X memory in ~30–80 µs with zero disk I/O or C compiler overhead:
@@ -256,7 +256,7 @@ Register the single `noesis` binary directly in Claude Code, Codex, Cursor, or A
 ```
 
 ### Exposed MCP Tools & Resources (`2024-11-05`)
-- **`noesis_check`**: Formal verification (`--diag json v2` with concrete `witness` & `patch`; set `apply_patch: true` for instant 1-turn repair).
+- **`noesis_check`**: Formal verification (`--diag json v2`). For direct `!N2` source, `apply_patch: true` applies an available patch and rechecks the result.
 - **`noesis_mask`**: Emit `gbnf` / `prompt`, or run stateful `MaskEngine` on a partial `prefix` (with optional `vocab` token filtering).
 - **`noesis_jit_run`**: Sub-ms Tier-1 native `x86_64` JIT compile & typed execution with `compile_time_us` & `code_bytes`.
 - **`noesis_build`**: Direct Tier-2 LLVM 18 IR & native multi-target compilation (`x86_64`, `aarch64`, `wasm32`, `no_std`).

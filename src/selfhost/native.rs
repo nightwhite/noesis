@@ -98,6 +98,18 @@ type NativeCompileFn = unsafe extern "C" fn(
     arena_len: usize,
 ) -> i64;
 
+/// Additional entry with a fourth N2 slice, after the same three original arguments.
+type NativeCompileWithPrefixFn = unsafe extern "C" fn(
+    src_ptr: *const u8,
+    src_len: usize,
+    out_ptr: *mut u8,
+    out_len: usize,
+    arena_ptr: *mut u8,
+    arena_len: usize,
+    prefix_ptr: *const u8,
+    prefix_len: usize,
+) -> i64;
+
 fn tmp_native_artifact(tag: &str, ext: &str) -> PathBuf {
     let seq = NATIVE_ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -200,6 +212,7 @@ pub struct LoadedNativeCompiler {
     handle: *mut c_void,
     so_path: PathBuf,
     compile_fn: NativeCompileFn,
+    compile_with_prefix_fn: Option<NativeCompileWithPrefixFn>,
     remove_on_drop: bool,
 }
 
@@ -253,11 +266,26 @@ impl LoadedNativeCompiler {
             ));
         }
         let compile_fn: NativeCompileFn = unsafe { std::mem::transmute(sym) };
+        // An older, explicitly loaded compiler still supports its original entrypoint.
+        let prefix_sym = unsafe {
+            dlsym(
+                handle,
+                c"noesis_noesisc_native_compile_with_prefix".as_ptr(),
+            )
+        };
+        let compile_with_prefix_fn = if prefix_sym.is_null() {
+            None
+        } else {
+            Some(unsafe {
+                std::mem::transmute::<*mut c_void, NativeCompileWithPrefixFn>(prefix_sym)
+            })
+        };
         Ok(Self {
             stage,
             handle,
             so_path,
             compile_fn,
+            compile_with_prefix_fn,
             remove_on_drop,
         })
     }
@@ -289,24 +317,35 @@ impl LoadedNativeCompiler {
     /// Invokes native `noesis_noesisc_native_compile` directly on raw UTF-8 bytes with
     /// caller-specified output and linear scratch arena capacities.
     pub fn compile_raw(&self, src: &[u8], out_cap: usize, arena_cap: usize) -> (i64, Vec<u8>, u64) {
-        let mut out_buf = vec![0u8; out_cap];
-        let mut arena_buf = vec![0u8; arena_cap];
-        let t0 = Instant::now();
-        let rc = unsafe {
+        Self::run_compile(out_cap, arena_cap, |out, arena| unsafe {
             (self.compile_fn)(
                 src.as_ptr(),
                 src.len(),
-                out_buf.as_mut_ptr(),
-                out_buf.len(),
-                arena_buf.as_mut_ptr(),
-                arena_buf.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                arena.as_mut_ptr(),
+                arena.len(),
             )
-        };
+        })
+    }
+
+    fn run_compile(
+        out_cap: usize,
+        arena_cap: usize,
+        compile: impl FnOnce(&mut [u8], &mut [u8]) -> i64,
+    ) -> (i64, Vec<u8>, u64) {
+        let mut out_buf = vec![0u8; out_cap];
+        let mut arena_buf = vec![0u8; arena_cap];
+        let t0 = Instant::now();
+        let rc = compile(&mut out_buf, &mut arena_buf);
         let elapsed_us = t0.elapsed().as_micros() as u64;
-        if rc >= 0 {
-            out_buf.truncate(rc as usize);
-        } else {
+        if rc < 0 {
             out_buf.clear();
+        } else if rc as u64 > out_cap as u64 {
+            // Never accept a claimed ELF size beyond the supplied storage.
+            return (-4, Vec::new(), elapsed_us);
+        } else {
+            out_buf.truncate(rc as usize);
         }
         (rc, out_buf, elapsed_us)
     }
@@ -314,11 +353,44 @@ impl LoadedNativeCompiler {
     /// Compiles `!N2` source text directly to a loadable x86_64 ELF64 `.so` byte vector
     /// via `noesis_noesisc_native_compile`, returning `(elf_so_bytes, elapsed_us)`.
     pub fn compile_to_elf_so(&self, src: &str) -> Result<(Vec<u8>, u64), SelfHostError> {
-        let (rc, bytes, elapsed_us) = self.compile_raw(
-            src.as_bytes(),
-            NATIVE_DEFAULT_OUTPUT_CAPACITY,
-            NATIVE_DEFAULT_ARENA_CAPACITY,
-        );
+        self.compile_to_elf_so_with_prefix(src, "noesis")
+    }
+
+    /// Like [`Self::compile_to_elf_so`], but exports `prefix_name` (or bare `name`
+    /// for an empty prefix). An old compiler lacking the extra entry can only emit
+    /// the default; it never silently emits a default artifact for another prefix.
+    pub fn compile_to_elf_so_with_prefix(
+        &self,
+        src: &str,
+        prefix: &str,
+    ) -> Result<(Vec<u8>, u64), SelfHostError> {
+        let (rc, bytes, elapsed_us) = if prefix == "noesis" {
+            self.compile_raw(
+                src.as_bytes(),
+                NATIVE_DEFAULT_OUTPUT_CAPACITY,
+                NATIVE_DEFAULT_ARENA_CAPACITY,
+            )
+        } else {
+            let compile = self.compile_with_prefix_fn.ok_or_else(|| {
+                SelfHostError::MissingSymbol("noesis_noesisc_native_compile_with_prefix".to_owned())
+            })?;
+            Self::run_compile(
+                NATIVE_DEFAULT_OUTPUT_CAPACITY,
+                NATIVE_DEFAULT_ARENA_CAPACITY,
+                |out, arena| unsafe {
+                    compile(
+                        src.as_ptr(),
+                        src.len(),
+                        out.as_mut_ptr(),
+                        out.len(),
+                        arena.as_mut_ptr(),
+                        arena.len(),
+                        prefix.as_ptr(),
+                        prefix.len(),
+                    )
+                },
+            )
+        };
         if rc < 0 {
             return Err(SelfHostError::CompilerError(rc));
         }
@@ -620,6 +692,7 @@ pub(crate) fn native_artifact_cache_key(
     target: NativeTarget,
     kind: NativeOutputKind,
     embed_name: &str,
+    effective_prefix: &str,
     canonical_src: &str,
 ) -> String {
     let kind_label = match kind {
@@ -627,7 +700,16 @@ pub(crate) fn native_artifact_cache_key(
         NativeOutputKind::Executable => "bin",
     };
     let mut buf = Vec::with_capacity(192 + embed_name.len() + canonical_src.len());
-    buf.extend_from_slice(b"noesis-native-artifact-v2\0");
+    // Old entries all contain the default spelling. Keep them usable for default
+    // builds (and all unaffected targets), never for an explicitly different prefix.
+    // Stage-2's source-derived compiler_key independently invalidates changed compilers.
+    if effective_prefix == "noesis" {
+        buf.extend_from_slice(b"noesis-native-artifact-v2\0");
+    } else {
+        buf.extend_from_slice(b"noesis-native-artifact-prefixed-v1\0");
+        buf.extend_from_slice(&(effective_prefix.len() as u64).to_le_bytes());
+        buf.extend_from_slice(effective_prefix.as_bytes());
+    }
     buf.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
     buf.push(0);
     buf.extend_from_slice(std::env::consts::ARCH.as_bytes());
@@ -795,6 +877,16 @@ pub fn compile_n2_zero_llvm_so_with_cache(
     cache_dir: Option<&Path>,
     use_cache: bool,
 ) -> Result<NativeCompileReport, SelfHostError> {
+    compile_n2_zero_llvm_so_with_cache_and_prefix(src, out_path, cache_dir, use_cache, "noesis")
+}
+
+pub(crate) fn compile_n2_zero_llvm_so_with_cache_and_prefix(
+    src: &str,
+    out_path: &Path,
+    cache_dir: Option<&Path>,
+    use_cache: bool,
+    prefix: &str,
+) -> Result<NativeCompileReport, SelfHostError> {
     if use_cache {
         let resolved_root = cache_dir
             .map(Path::to_path_buf)
@@ -806,6 +898,7 @@ pub fn compile_n2_zero_llvm_so_with_cache(
             NativeTarget::LinuxX64,
             NativeOutputKind::SharedLib,
             "",
+            prefix,
             &canon_src,
         );
         let art_dir = resolved_root.join("native_artifacts");
@@ -827,11 +920,11 @@ pub fn compile_n2_zero_llvm_so_with_cache(
             cache_dir.is_none() && std::env::var_os("NOESIS_CACHE_DIR").is_none();
         let (so_bytes, compile_us, stage2_cache_hit) = if use_process_static {
             let (compiler, hit) = shared_stage2_compiler_default()?;
-            let (bytes, us) = compiler.compile_to_elf_so(src)?;
+            let (bytes, us) = compiler.compile_to_elf_so_with_prefix(src, prefix)?;
             (bytes, us, hit)
         } else {
             let (compiler, hit) = load_or_bootstrap_stage2(Some(&resolved_root))?;
-            let (bytes, us) = compiler.compile_to_elf_so(src)?;
+            let (bytes, us) = compiler.compile_to_elf_so_with_prefix(src, prefix)?;
             (bytes, us, hit)
         };
 
@@ -847,7 +940,7 @@ pub fn compile_n2_zero_llvm_so_with_cache(
 
     verify_noesisc_source(src)?;
     let (compiler, _) = load_or_bootstrap_stage2(None)?;
-    let (so_bytes, compile_us) = compiler.compile_to_elf_so(src)?;
+    let (so_bytes, compile_us) = compiler.compile_to_elf_so_with_prefix(src, prefix)?;
     write_output_so(out_path, &so_bytes)?;
     Ok(NativeCompileReport {
         so_bytes: so_bytes.len(),

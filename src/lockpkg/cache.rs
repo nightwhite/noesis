@@ -2,10 +2,11 @@
 //!
 //! Stores verified `.noeb` v2 binary capsules, emitted LLVM 18 `.ll` IR, and compiled
 //! native/cross-target artifacts (`.o`, `.so`, `.a`, `.s`, `.ll`, executables) keyed by
-//! `BLAKE3-256(canonical_nir_hash || target || crate_type || opt_flags || symbol_prefix)`:
+//! the canonical NIR/build tuple (plus executable provenance when linking a bin):
 //! - **100% deterministic incremental rebuilds**: Comment, indentation, and formatting
 //!   edits keep the identical canonical NIR structural hash and produce an instant
-//!   verified cache hit (`hit == true`) without invoking Clang/LLVM.
+//!   verified cache hit (`hit == true`). LLVM executables first validate the resolved
+//!   driver/linker recipe and any linked runtime; other artifact kinds keep v1 offline hits.
 //! - **Cryptographic integrity on every read**: Every cached `meta.txt`, `module.noeb`,
 //!   `module.ll`, and `artifact.<ext>` is verified against BLAKE3-256 digests and lossless
 //!   `.noeb` v2 decoding. Any 1-byte corruption is immediately detected, reported via
@@ -101,7 +102,10 @@ pub struct ArtifactKey {
 
 impl ArtifactKey {
     /// Constructs an [`ArtifactKey`] from a module's canonical 64-hex NIR structural hash
-    /// and [`LlvmBuildOptions`].
+    /// and [`LlvmBuildOptions`]. For a linked executable this is only the historical
+    /// tuple; [`ContentCache::compile_nir_cached`] returns the prepared recipe's
+    /// actual opaque key in [`CachedArtifact::cache_key`]. Raw tuple lookups do not
+    /// establish executable provenance.
     pub fn from_build_options(
         semantic_hash: impl Into<String>,
         options: &LlvmBuildOptions,
@@ -720,6 +724,26 @@ impl ContentCache {
     ///   truncated, or missing (incrementing `stats.corruptions_detected`).
     pub fn get(&mut self, key: &ArtifactKey) -> Result<Option<CachedArtifact>, CacheError> {
         let key_hex = key.cache_key_hex();
+        self.get_named(Some(key), key_hex)
+    }
+
+    /// Reads a raw entry by its exact returned 64-hex key, including a prepared
+    /// executable. This verifies stored bytes, not the active compiler's provenance.
+    /// Use compile_nir_cached to request an executable matching current build inputs.
+    pub fn get_by_cache_key(
+        &mut self,
+        cache_key: &str,
+    ) -> Result<Option<CachedArtifact>, CacheError> {
+        let norm = normalize_blake3_hex(cache_key)
+            .ok_or_else(|| CacheError::InvalidKey(cache_key.into()))?;
+        self.get_named(None, norm)
+    }
+
+    fn get_named(
+        &mut self,
+        key: Option<&ArtifactKey>,
+        key_hex: String,
+    ) -> Result<Option<CachedArtifact>, CacheError> {
         let dir = self.entry_dir(&key_hex)?;
         if !dir.exists() {
             self.stats.misses += 1;
@@ -728,11 +752,12 @@ impl ContentCache {
 
         match self.read_and_verify_entry(&dir, &key_hex) {
             Ok(artifact) => {
-                if artifact.semantic_hash != key.semantic_hash
-                    || artifact.crate_type != key.crate_type
-                    || artifact.opt_level != key.opt_level
-                    || artifact.target != key.target_triple.triple_str()
-                {
+                if key.is_some_and(|key| {
+                    artifact.semantic_hash != key.semantic_hash
+                        || artifact.crate_type != key.crate_type
+                        || artifact.opt_level != key.opt_level
+                        || artifact.target != key.target_triple.triple_str()
+                }) {
                     self.stats.corruptions_detected += 1;
                     return Err(CacheError::CorruptedEntry {
                         cache_key: key_hex,
@@ -784,7 +809,12 @@ impl ContentCache {
 
     /// Removes a cached entry from local disk, returning `true` if an entry existed.
     pub fn evict(&mut self, key: &ArtifactKey) -> Result<bool, CacheError> {
-        let dir = self.entry_dir(&key.cache_key_hex())?;
+        self.evict_by_cache_key(&key.cache_key_hex())
+    }
+
+    /// Evicts an exact opaque cache key. Tuple-based evict retains historical v1 semantics.
+    pub fn evict_by_cache_key(&mut self, key_hex: &str) -> Result<bool, CacheError> {
+        let dir = self.entry_dir(key_hex)?;
         if !dir.exists() {
             return Ok(false);
         }
@@ -834,11 +864,20 @@ impl ContentCache {
     ) -> Result<BuildCacheResult, CacheError> {
         let semantic_hash = nir.structural_hash_hex();
         let key = ArtifactKey::from_build_options(&semantic_hash, options);
-        let key_hex = key.cache_key_hex();
+        let recipe = if options.crate_type == CrateType::Bin {
+            Some(
+                crate::nir::llvm::executable::Executable::prepare(nir, options)
+                    .map_err(|e| CacheError::CompilationFailed(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let v1 = key.cache_key_hex();
+        let key_hex = recipe.as_ref().map(|r| r.cache_key(&v1)).unwrap_or(v1);
         let mut rebuilt_after_corruption = false;
 
         // 1. Try local disk cache first
-        match self.get(&key) {
+        match self.get_named(Some(&key), key_hex.clone()) {
             Ok(Some(artifact)) => {
                 if let Some(dest) = out_path {
                     materialize_artifact(dest, &artifact.artifact_bytes, artifact.crate_type)?;
@@ -854,7 +893,7 @@ impl ContentCache {
             Ok(None) => {}
             Err(CacheError::CorruptedEntry { .. }) => {
                 rebuilt_after_corruption = true;
-                let _ = self.evict(&key);
+                let _ = self.evict_by_cache_key(&key_hex);
             }
             Err(e) => return Err(e),
         }
@@ -865,7 +904,10 @@ impl ContentCache {
                 match RemoteCacheEnvelope::decode(&envelope) {
                     Ok(artifact)
                         if artifact.cache_key == key_hex
-                            && artifact.semantic_hash == semantic_hash =>
+                            && artifact.semantic_hash == semantic_hash
+                            && artifact.crate_type == key.crate_type
+                            && artifact.target == key.target_triple.triple_str()
+                            && artifact.opt_level == key.opt_level =>
                     {
                         self.put(&artifact)?;
                         // Adjust miss counter from step 1 into a remote hit when not recovering.
@@ -911,7 +953,11 @@ impl ContentCache {
         );
         let tmp_path = self.root_dir.join(tmp_name);
 
-        let build_res = compile_nir_llvm(nir, options, &tmp_path).map_err(|e| {
+        let build_res = match recipe {
+            Some(r) => r.build(options, &tmp_path),
+            None => compile_nir_llvm(nir, options, &tmp_path),
+        }
+        .map_err(|e| {
             let _ = fs::remove_file(&tmp_path);
             CacheError::CompilationFailed(e.to_string())
         })?;
@@ -924,13 +970,14 @@ impl ContentCache {
         })?;
         let _ = fs::remove_file(&tmp_path);
 
-        let artifact = CachedArtifact::new(
+        let mut artifact = CachedArtifact::new(
             &key,
             build_res.compiler,
             noeb_v2_bytes,
             build_res.llvm_ir,
             artifact_bytes,
         );
+        artifact.cache_key = key_hex.clone();
 
         self.put(&artifact)?;
 

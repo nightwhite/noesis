@@ -28,4 +28,6 @@ remote_commit=$(printf '%s\n' "$refs" | awk -v ref="$ref" '
 ') || die "Ambiguous remote release tag $tag"
 [ "$remote_commit" = "$commit" ] ||
     die "Remote tag $tag resolves to $remote_commit, not the tested commit $commit"
+version=$(sh scripts/noesis-cargo-version.sh)
+[ "$tag" = "v$version" ] || die "Release tag $tag does not match Noesis package v$version"
 printf 'Release tag %s resolves to tested commit %s\n' "$tag" "$commit"

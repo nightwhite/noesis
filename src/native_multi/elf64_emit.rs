@@ -101,14 +101,14 @@ pub fn emit_elf64_shared_lib(
 
     // 4. Layout inside a single RX+R PT_LOAD (file offset == vaddr) + PT_DYNAMIC:
     //    0x0000: ELF64 header (64B)
-    //    0x0040: Program headers (2 * 56B = 112B)
+    //    0x0040: Program headers (2 on AArch64; 3 on x86-64, ending at 0x00e8)
     //    0x0100: .hash, .dynsym, .dynstr, .dynamic
     //    0x1000: .text (page-aligned RX)
     //    aligned: .rodata
     //    aligned: .shstrtab
     //    aligned: Section Header Table (8 entries * 64B)
     let phoff = 64usize;
-    let phnum = 2u16;
+    let phnum = if e_machine == EM_X86_64 { 3 } else { 2 };
 
     let hash_off = 0x100usize;
     let dynsym_off = align_up(hash_off + hash_bytes.len(), 8);
@@ -160,16 +160,26 @@ pub fn emit_elf64_shared_lib(
     put_u64(&mut buf, phoff + 40, load_end as u64);
     put_u64(&mut buf, phoff + 48, 0x1000);
 
-    // Program Header 1: PT_DYNAMIC (PF_R | PF_W = 6)
+    // Keep PT_DYNAMIC read-only, matching the RX PT_LOAD. glibc uses PF_W
+    // to decide whether it may relocate dynamic-table pointers in place.
     let ph1 = phoff + 56;
     put_u32(&mut buf, ph1, 2); // PT_DYNAMIC
-    put_u32(&mut buf, ph1 + 4, 6); // PF_R | PF_W
+    put_u32(&mut buf, ph1 + 4, 4); // PF_R
     put_u64(&mut buf, ph1 + 8, dynamic_off as u64);
     put_u64(&mut buf, ph1 + 16, dynamic_off as u64);
     put_u64(&mut buf, ph1 + 24, dynamic_off as u64);
     put_u64(&mut buf, ph1 + 32, dynamic_size as u64);
     put_u64(&mut buf, ph1 + 40, dynamic_size as u64);
     put_u64(&mut buf, ph1 + 48, 8);
+
+    // glibc on x86-64 treats a missing PT_GNU_STACK as requiring an executable
+    // stack. This marker occupies existing padding and maps no bytes.
+    if e_machine == EM_X86_64 {
+        let stack = ph1 + 56;
+        put_u32(&mut buf, stack, 0x6474_e551); // PT_GNU_STACK
+        put_u32(&mut buf, stack + 4, 6); // PF_R | PF_W
+        put_u64(&mut buf, stack + 48, 16); // p_align; addresses and sizes stay zero
+    }
 
     // Copy .hash, .dynsym, .dynstr, .dynamic, .text, .rodata, .shstrtab
     buf[hash_off..hash_off + hash_bytes.len()].copy_from_slice(&hash_bytes);
@@ -286,13 +296,13 @@ pub fn emit_elf64_shared_lib(
         16,
         0,
     );
-    // 6: .dynamic  (SHT_DYNAMIC=6, SHF_WRITE|SHF_ALLOC=3, link=3, entsize=16)
+    // 6: .dynamic  (SHT_DYNAMIC=6, SHF_ALLOC=2, link=3, entsize=16)
     write_shdr(
         &mut buf,
         shoff + 6 * 64,
         sh_dynamic,
         6,
-        3,
+        2,
         dynamic_off,
         dynamic_off,
         dynamic_size,
@@ -328,11 +338,27 @@ pub fn emit_elf64_shared_lib(
 /// Emits a standalone, zero-libc, static Linux ELF64 `ET_EXEC` executable with a
 /// 16-byte `_start` raw-syscall trampoline calling `main` and terminating via
 /// `SYS_exit_group` (x86_64: `231`, AArch64: `94`).
+/// The raw caller supplies `main` returning its exit status in the integer result register.
 pub fn emit_elf64_executable(
     e_machine: u16,
     code: &[u8],
     rodata: &[u8],
     symbols: &[CompiledSymbol],
+) -> Result<EmittedBinary, String> {
+    emit_elf64_executable_with_status(e_machine, code, rodata, symbols, X64ExitStatus::FromMain)
+}
+
+pub(super) enum X64ExitStatus {
+    FromMain,
+    Zero,
+}
+
+pub(super) fn emit_elf64_executable_with_status(
+    e_machine: u16,
+    code: &[u8],
+    rodata: &[u8],
+    symbols: &[CompiledSymbol],
+    x64_status: X64ExitStatus,
 ) -> Result<EmittedBinary, String> {
     let main_sym = symbols.iter().find(|s| s.name == "main").ok_or_else(|| {
         "cannot emit standalone Linux ELF64 executable: no `main` function defined in module"
@@ -352,7 +378,7 @@ pub fn emit_elf64_executable(
             // On Linux x86_64 entry, `%rsp` is 16-byte aligned; `call rel32` pushes the
             // 8-byte return address so `main` enters with `%rsp % 16 == 8` (System V ABI).
             //   0x00: e8 <disp32>          call main
-            //   0x05: 48 89 c7             mov rdi, rax
+            //   0x05: 48 89 c7             mov rdi, rax (or xor rdi, rdi for void)
             //   0x08: b8 e7 00 00 00       mov eax, 231 (SYS_exit_group)
             //   0x0d: 0f 05                syscall
             //   0x0f: 90                   nop (pad to 16 bytes)
@@ -363,7 +389,10 @@ pub fn emit_elf64_executable(
                 .map_err(|_| "`main` offset exceeds x86_64 rel32 call range".to_string())?;
             start_stub[0] = 0xE8;
             start_stub[1..5].copy_from_slice(&disp32.to_le_bytes());
-            start_stub[5..8].copy_from_slice(&[0x48, 0x89, 0xC7]);
+            start_stub[5..8].copy_from_slice(match x64_status {
+                X64ExitStatus::FromMain => &[0x48, 0x89, 0xC7],
+                X64ExitStatus::Zero => &[0x48, 0x31, 0xFF],
+            });
             start_stub[8..13].copy_from_slice(&[0xB8, 0xE7, 0x00, 0x00, 0x00]);
             start_stub[13..15].copy_from_slice(&[0x0F, 0x05]);
             start_stub[15] = 0x90;
@@ -654,6 +683,60 @@ fn put_u64(buf: &mut [u8], off: usize, v: u64) {
 mod tests {
     use super::*;
     use crate::release_matrix::inspect::{inspect_object, BinaryFormat, TargetArch};
+
+    // Validate both users of the portable ELF shared-object emitter directly.
+    // The Linux x86_64 host CLI uses a separate self-hosted emitter.
+    #[test]
+    fn shared_elf_dynamic_metadata_matches_load_for_both_arches() {
+        let arm_code = [0xe0, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6];
+        let x64_code = [0xb8, 0x07, 0x00, 0x00, 0x00, 0xc3];
+        for (machine, code) in [
+            (EM_AARCH64, arm_code.as_slice()),
+            (EM_X86_64, x64_code.as_slice()),
+        ] {
+            let sym = CompiledSymbol {
+                name: "main".to_string(),
+                offset: 0,
+                size: code.len(),
+            };
+            let emitted = emit_elf64_shared_lib(machine, code, &[], &[sym], "noesis");
+            let b = &emitted.bytes;
+            let u16_at = |i: usize| u16::from_le_bytes(b[i..i + 2].try_into().unwrap());
+            let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+            let u64_at = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+            assert_eq!(u16_at(16), 3);
+            assert_eq!(u16_at(18), machine);
+            let phoff = u64_at(32) as usize;
+            let phentsize = usize::from(u16_at(54));
+            let phnum = usize::from(u16_at(56));
+            let phdrs = (0..phnum).map(|i| phoff + i * phentsize);
+            let load = phdrs.clone().find(|&i| u32_at(i) == 1).unwrap();
+            let dynamic = phdrs.clone().find(|&i| u32_at(i) == 2).unwrap();
+            for i in phdrs.filter(|&i| u32_at(i) == 1) {
+                assert_ne!(u32_at(i + 4) & 3, 3, "writable executable mapping");
+            }
+            assert_eq!(u32_at(load + 4), 5);
+            assert_eq!(u32_at(dynamic + 4), 4, "PT_DYNAMIC must be read-only");
+            let start = u64_at(dynamic + 16);
+            let size = u64_at(dynamic + 32);
+            assert!(start >= u64_at(load + 16));
+            assert!(start + size <= u64_at(load + 16) + u64_at(load + 40));
+            let shoff = u64_at(40) as usize;
+            let shentsize = usize::from(u16_at(58));
+            let shnum = usize::from(u16_at(60));
+            let dynsh = (0..shnum)
+                .map(|i| shoff + i * shentsize)
+                .find(|&i| u32_at(i + 4) == 6)
+                .unwrap();
+            assert_eq!(u64_at(dynsh + 8), 2, "SHT_DYNAMIC flags");
+            assert_eq!(u64_at(dynsh + 16), start);
+            assert_eq!(u64_at(dynsh + 32), size);
+            assert_eq!(
+                emitted.exported_symbols,
+                vec![("noesis_main".to_string(), 0)]
+            );
+        }
+    }
 
     #[test]
     fn emit_elf64_executable_with_rodata_and_error_paths() {

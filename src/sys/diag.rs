@@ -3162,11 +3162,162 @@ fn check_n2_text(path: String, src: &str) -> CheckReport {
     }
 }
 
+#[derive(Clone, Copy)]
+enum N3Input {
+    Inline,
+    File,
+}
+
+// SysParseError has no structured reason besides its text. Preserve facts
+// about source types, but never forward native grammar examples or SSA edits.
+fn lowered_parse_advice(message: &str, input: N3Input) -> (String, &'static str) {
+    if matches!(input, N3Input::Inline) && message.starts_with("unexpected top-level token `use`") {
+        return (
+            "unexpected top-level token `use`: inline checking does not resolve imports".into(),
+            "Check the entry file by path instead of supplying inline source to resolve its imports.",
+        );
+    }
+    if message.starts_with("syntax: `guard ") {
+        return (
+            "The guard could not be checked. Review its comparison and both operands.".into(),
+            "Check the original guard without weakening its boundary condition.",
+        );
+    }
+    if message == "`!N2` module must define at least one `fn`" {
+        return (
+            "The module must define at least one function.".into(),
+            "Add a function definition to the module.",
+        );
+    }
+    if matches!(
+        message,
+        "`ensures` clause must refer to `ret` or `len(ret)`"
+            | "`ensures pow2` must constrain `ret` or `len(ret)`"
+    ) {
+        return (
+            "The postcondition must refer to the function's return value or its length.".into(),
+            "Review what the original postcondition constrains.",
+        );
+    }
+    // Both forms refer to a recognized type which the parser rejects for a
+    // value binding (as opposed to an actually unknown type name).
+    let non_value = message
+        .strip_prefix("non-value type ")
+        .and_then(|s| s.strip_suffix(" not valid in `var`"))
+        .or_else(|| {
+            message
+                .strip_prefix("unknown value type ")
+                .and_then(|s| s.strip_suffix(" in SSA binding"))
+        });
+    if let Some(ty) = non_value {
+        return (
+            format!("Type {ty} is not valid for this value binding."),
+            "Choose a type that can hold the assigned value.",
+        );
+    }
+    // Preserve declaration diagnostics, not the native example following the
+    // reason. The quoted type/declaration is reported as-is, never reconstructed.
+    let reason = message
+        .split_once(" (expected ")
+        .map_or(message, |(reason, _)| reason);
+    if reason == "`void` is not valid as a parameter type" {
+        return (
+            reason.to_owned(),
+            "Check the type in the original declaration.",
+        );
+    }
+    if let Some((kind, subject)) = reason.rsplit_once(" `") {
+        if subject
+            .strip_suffix('`')
+            .is_some_and(|name| !name.is_empty() && !name.contains(['%', '`']))
+        {
+            if (kind.starts_with("unknown ") && kind.ends_with(" type") && !kind.contains('`'))
+                || matches!(
+                    kind,
+                    "unsupported `extern fn` parameter type"
+                        | "unsupported `extern fn` return type"
+                )
+            {
+                return (
+                    reason.to_owned(),
+                    "Check the type in the original declaration.",
+                );
+            }
+            if kind == "duplicate extern function declaration" {
+                return (
+                    reason.to_owned(),
+                    "Review the declarations of this external function.",
+                );
+            }
+        }
+    }
+    (
+        "The checker could not parse the lowered form of this construct.".into(),
+        "Review the original declaration or statement; no source edit can be inferred from this error.",
+    )
+}
+
+// Native parser hints and edit templates target numbered N2 registers. A line
+// map locates an error, but cannot translate those edits into the author's source.
+fn check_lowered_n3(path: String, lowered: &str, input: N3Input) -> CheckReport {
+    let mut report = check_n2_text(path, lowered);
+    report.dialect = "!N3";
+    for d in &mut report.diagnostics {
+        d.patch = None;
+        match d.code {
+            "E3001" => {
+                d.message = "UNPROVEN BOUNDS: the verifier could not prove this access stays in bounds. Check that the full range fits before the access; for a scalar slice access, the index must be less than the slice length.".into();
+                d.hint = "Establish the bounds on every path that reaches the access and for each dimension being indexed.".into();
+                if d.witness.is_some() {
+                    d.hint.push_str(" The witness uses lowered verifier names, not source variables; it is not a concrete execution of the original source.");
+                }
+                d.fix_template = None;
+            }
+            "E1001" => {
+                let (message, hint) = lowered_parse_advice(&d.message, input);
+                d.message = message;
+                d.hint = hint.into();
+                d.fix_template = None;
+            }
+            _ => {}
+        }
+    }
+    report
+}
+
 fn n3_frontend_error(path: String, error: crate::sys::frontend::FrontendError) -> CheckReport {
+    // A resolver failure may refer to a dependency written directly in N2.
+    // Keep its reason and original location without assuming the file's dialect.
+    let mut message = error.message;
+    if message.starts_with("guard requires a comparison (") {
+        // The N3 front end parses more relations than the verifier accepts.
+        message = "A guard requires a supported comparison between two operands.".into();
+    } else if message.starts_with("unexpected top-level token `") {
+        if let Some(i) = message.find(" (expected ") {
+            message.truncate(i);
+        }
+    }
+    let hint = match error.kind {
+        crate::sys::frontend::FrontendErrorKind::ModuleNotFound => {
+            "Check the imported module path relative to the entry file."
+        }
+        _ => "Check the original declaration, expression, or import identified by this diagnostic.",
+    };
     CheckReport::err(
         "!N3",
         path,
-        Diagnostic::from_parse_message(&error.message, error.line),
+        Diagnostic {
+            code: "E1001",
+            severity: "error",
+            phase: "parse",
+            func: None,
+            line: error.line,
+            message,
+            hint: hint.into(),
+            fix_template: None,
+            witness: None,
+            patch: None,
+        },
     )
 }
 
@@ -3176,8 +3327,7 @@ fn check_inline_n3(path: String, src: &str) -> CheckReport {
         Ok(out) => out,
         Err(err) => return n3_frontend_error(path, err),
     };
-    let mut report = check_n2_text(path, &lowered.n2_source);
-    report.dialect = "!N3";
+    let mut report = check_lowered_n3(path, &lowered.n2_source, N3Input::Inline);
     for d in &mut report.diagnostics {
         if let Some(line) = d
             .line
@@ -3199,8 +3349,7 @@ pub fn check_n3_file_report(entry: &std::path::Path, src: &str) -> CheckReport {
         Ok(mapped) => mapped,
         Err(e) => return n3_frontend_error(e.path.display().to_string(), e.error),
     };
-    let mut report = check_n2_text(entry.display().to_string(), &mapped.text);
-    report.dialect = "!N3";
+    let mut report = check_lowered_n3(entry.display().to_string(), &mapped.text, N3Input::File);
     for diagnostic in &mut report.diagnostics {
         let origin = diagnostic
             .line
@@ -3211,10 +3360,7 @@ pub fn check_n3_file_report(entry: &std::path::Path, src: &str) -> CheckReport {
         if let Some((path, _)) = origin {
             report.path = path.display().to_string();
         }
-        if mapped.linked {
-            // Neither snippets nor offsets in flattened N2 can patch an N3 entry file.
-            diagnostic.patch = None;
-        } else if diagnostic.message.contains("line ") {
+        if !mapped.linked && diagnostic.message.contains("line ") {
             // Preserve the existing single-file diagnostic, including embedded line references.
             let lines: Vec<_> = mapped
                 .origins
