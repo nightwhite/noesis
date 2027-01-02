@@ -3179,8 +3179,8 @@ fn lowered_parse_advice(message: &str, input: N3Input) -> (&str, &'static str) {
     }
     if message.starts_with("syntax: `guard ") {
         return (
-            "Unsupported comparison in this guard.",
-            "Review the guard relation in the original statement; preserve the intended boundary condition.",
+            "The guard could not be checked. Review its comparison and both operands.",
+            "Check the original guard without weakening its boundary condition.",
         );
     }
     if message == "`!N2` module must define at least one `fn`" {
@@ -3189,25 +3189,43 @@ fn lowered_parse_advice(message: &str, input: N3Input) -> (&str, &'static str) {
             "Add a function definition to the module.",
         );
     }
-    if !message.contains('%')
-        && [
-            "unknown parameter type `",
-            "unknown return type `",
-            "unknown value type `",
-            "unknown extern fn parameter type `",
-            "unsupported `extern fn` return type `",
-            "unsupported `extern fn` parameter type `",
-        ]
-        .iter()
-        .any(|prefix| message.starts_with(prefix))
-    {
-        let reason = message
-            .split_once(" (expected ")
-            .map_or(message, |(reason, _)| reason);
+    if matches!(
+        message,
+        "`ensures` clause must refer to `ret` or `len(ret)`"
+            | "`ensures pow2` must constrain `ret` or `len(ret)`"
+    ) {
         return (
-            reason.strip_suffix(" in SSA binding").unwrap_or(reason),
-            "Check the type in the original declaration.",
+            "The postcondition must refer to the function's return value or its length.",
+            "Review what the original postcondition constrains.",
         );
+    }
+    // Preserve declaration diagnostics, not the native example following the
+    // reason. The quoted type/declaration is reported as-is, never reconstructed.
+    let reason = message
+        .split_once(" (expected ")
+        .map_or(message, |(reason, _)| reason);
+    let reason = reason.strip_suffix(" in SSA binding").unwrap_or(reason);
+    if reason == "`void` is not valid as a parameter type" {
+        return (reason, "Check the type in the original declaration.");
+    }
+    if let Some((kind, subject)) = reason.rsplit_once(" `") {
+        if subject
+            .strip_suffix('`')
+            .is_some_and(|name| !name.is_empty() && !name.contains(['%', '`']))
+        {
+            if (kind.starts_with("unknown ") && kind.ends_with(" type") && !kind.contains('`'))
+                || matches!(
+                    kind,
+                    "unsupported `extern fn` parameter type"
+                        | "unsupported `extern fn` return type"
+                )
+            {
+                return (reason, "Check the type in the original declaration.");
+            }
+            if kind == "duplicate extern function declaration" {
+                return (reason, "Review the declarations of this external function.");
+            }
+        }
     }
     (
         "The checker could not parse the lowered form of this construct.",
@@ -3247,7 +3265,10 @@ fn n3_frontend_error(path: String, error: crate::sys::frontend::FrontendError) -
     // A resolver failure may refer to a dependency written directly in N2.
     // Keep its reason and original location without assuming the file's dialect.
     let mut message = error.message;
-    if message.starts_with("unexpected top-level token `") {
+    if message.starts_with("guard requires a comparison (") {
+        // The N3 front end parses more relations than the verifier accepts.
+        message = "A guard requires a supported comparison between two operands.".into();
+    } else if message.starts_with("unexpected top-level token `") {
         if let Some(i) = message.find(" (expected ") {
             message.truncate(i);
         }
