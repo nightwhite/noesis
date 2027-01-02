@@ -3019,3 +3019,228 @@ fn m13_source_non_value_types_identify_the_original_binding() {
     fs::remove_dir_all(dir).unwrap();
     assert!(missing.is_empty(), "{}", missing.join("\n"));
 }
+
+#[test]
+fn m13_source_container_write_errors_name_the_builtin_operation() {
+    let dir = unique_tmp_dir("source_container_writes");
+    let entry = dir.join("main.noe");
+    let cases = [
+        (
+            "var v: Vec<Order> = Vec::new()",
+            "v.push(order) // noesis_vec_push",
+            "Vec::push",
+            "noesis_vec_push",
+        ),
+        (
+            "var v: Vec<Order> = Vec::new()",
+            "v.push(1)\n v.set(0, order)",
+            "Vec::set",
+            "noesis_vec_set",
+        ),
+        (
+            "var v: Map<String, Order> = Map::new()",
+            "v.set(\"noesis_map_set\", order)",
+            "Map::set",
+            "noesis_map_set",
+        ),
+    ];
+    let mut missing = Vec::new();
+    for (declaration, operation, expected, internal) in cases {
+        let src = format!(
+            "!N3\nstruct Order {{ amount: i64 }}\nfn main() -> i64 {{\n {declaration}\n let order = Order {{ amount: 7 }}\n {operation}\n ret 0\n}}\n"
+        );
+        fs::write(&entry, src).unwrap();
+        let line = 5 + operation.lines().count();
+        let (d, human) = source_error(&entry, &entry, line, "E1001", true);
+        let advice = source_advice(&d, &human);
+        assert_eq!(d.get("patch"), Some(&JsonValue::Null));
+        let message = d.get("message").unwrap().as_str().unwrap();
+        if !message.contains(expected)
+            || !human.contains(expected)
+            || !message.contains("Order")
+            || !message.contains("i64")
+            || !message.contains("scalar")
+            || advice.contains(internal)
+        {
+            missing.push(format!("{expected}: {advice}"));
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
+
+#[test]
+fn m13_source_container_diagnostics_do_not_relabel_other_arguments_or_user_calls() {
+    let dir = unique_tmp_dir("source_container_controls");
+    let entry = dir.join("main.noe");
+    let cases = [
+        (
+            "",
+            "var v: Vec<i64> = Vec::new()\n v.push(1)\n noesis_vec_push(0, order)",
+            "noesis_vec_push",
+        ),
+        (
+            "",
+            "var v: Vec<i64> = Vec::new()\n noesis_vec_push(0, 1)\n v.push(order)",
+            "noesis_vec_push",
+        ),
+        (
+            "extern fn noesis_vec_push(v:i64, e:i64) -> void\n",
+            "var v: Vec<i64> = Vec::new()\n v.push(order)",
+            "noesis_vec_push",
+        ),
+        (
+            "fn noesis_vec_push(v:i64, e:i64) {}\n",
+            "noesis_vec_push(0, order)",
+            "noesis_vec_push",
+        ),
+        (
+            "",
+            "var v: Vec<i64> = Vec::new()\n v.push(1)\n v.set(order, 0)",
+            "noesis_vec_set",
+        ),
+        (
+            "",
+            "var v: Map<String, i64> = Map::new()\n v.set(order, 0)",
+            "noesis_map_set",
+        ),
+        (
+            "",
+            "var v: Vec<i64> = Vec::new()\n v.get(order)",
+            "noesis_vec_get",
+        ),
+    ];
+    for (declaration, body, internal) in cases {
+        let src = format!(
+            "!N3\nstruct Order {{ amount: i64 }}\n{declaration}fn main() -> i64 {{\n let order = Order {{ amount: 7 }}\n {body}\n ret 0\n}}\n"
+        );
+        let line = 4 + declaration.lines().count() + body.lines().count();
+        fs::write(&entry, src).unwrap();
+        let (d, human) = source_error(&entry, &entry, line, "E1001", true);
+        assert_eq!(
+            d.get("message").unwrap().as_str().unwrap(),
+            format!("argument to `{internal}` expects `i64`, got `Order`"),
+            "{human}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn m13_source_container_annotation_erasure_and_scalar_storage_are_unchanged() {
+    let dir = unique_tmp_dir("source_container_valid");
+    let entry = dir.join("main.noe");
+    // Check and compare exact canonical lowering for historically equivalent
+    // declarations, including unsupported annotations that are currently erased.
+    for (declarations, body) in [
+        (
+            vec![
+                "var v: Vec<i64> = Vec::new()",
+                "var v: Vec<Order> = Vec::new()",
+                "var v: Vec = Vec::new()",
+                "var v = Vec::new()",
+                "var v = Vec::<Order>::new()",
+            ],
+            "let a: i32 = 7\n let b: u64 = 8\n let c: bool = true\n v.push(a)\n v.push(b)\n v.push(c)\n v.set(1, 42)\n ret v.get(1)",
+        ),
+        (
+            vec![
+                "var v: Vec<i64> = Vec::new()",
+                "var v: Vec<Order> = Vec::new()",
+            ],
+            "ret v.len()",
+        ),
+        (
+            vec![
+                "var v: Map<String, i64> = Map::new()",
+                "var v: Map<String, Order> = Map::new()",
+                "var v: Map = Map::new()",
+                "var v = Map::new()",
+                "var v = Map::<String, Order>::new()",
+            ],
+            "let x: i32 = 7\n v.set(\"status\", x)\n ret v.get(\"status\")",
+        ),
+    ] {
+        let mut baseline = None;
+        for declaration in declarations {
+            let src = format!(
+                "!N3\nstruct Order {{ amount: i64 }}\nfn main() -> i64 {{\n {declaration}\n {body}\n}}\n"
+            );
+            fs::write(&entry, &src).unwrap();
+            let human = cli_check(&entry, false);
+            let json = cli_check(&entry, true);
+            assert_eq!(
+                (human.status.code(), json.status.code()),
+                (Some(0), Some(0)),
+                "{declaration}: {}",
+                String::from_utf8_lossy(&human.stderr)
+            );
+            let r = report(&json);
+            assert_eq!(r.get("ok").unwrap().as_bool(), Some(true));
+            let lowered = noesis::sys::frontend::n3::lower_n3_to_n2(&src).unwrap();
+            if let Some(expected) = &baseline {
+                assert_eq!(&lowered, expected, "{declaration}");
+            } else {
+                baseline = Some(lowered);
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn m13_source_container_writes_retain_origin_through_sync_async_bridge() {
+    let dir = unique_tmp_dir("source_container_async");
+    let entry = dir.join("main.noe");
+    let mut missing = Vec::new();
+    for (async_fn, body, line, expected) in [
+        (
+            "async fn side() -> i64 { ret 1 }\n",
+            "v.push(order)",
+            7,
+            "Vec::push",
+        ),
+        ("", "defer { v.push(1) }\n v.push(order)", 7, "Vec::push"),
+        // A raw call anywhere in the original module, even in the portion
+        // removed by the sync bridge, must retain the conservative fallback.
+        (
+            "async fn side() -> i64 {\n noesis_vec_push(0, 1)\n ret 1\n}\n",
+            "v.push(order)",
+            10,
+            "noesis_vec_push",
+        ),
+    ] {
+        let src = format!(
+            "!N3\nstruct Order {{ amount: i64 }}\n{async_fn}fn main() -> i64 {{\n var v: Vec<Order> = Vec::new()\n let order = Order {{ amount: 7 }}\n {body}\n ret 0\n}}\n"
+        );
+        fs::write(&entry, src).unwrap();
+        let (d, human) = source_error(&entry, &entry, line, "E1001", true);
+        let advice = source_advice(&d, &human);
+        assert_eq!(d.get("patch"), Some(&JsonValue::Null));
+        let message = d.get("message").unwrap().as_str().unwrap();
+        if expected == "Vec::push" {
+            if !message.contains(expected)
+                || !human.contains(expected)
+                || !message.contains("Order")
+                || !message.contains("scalar")
+                || advice.contains("noesis_vec_push")
+            {
+                missing.push(advice);
+            }
+        } else {
+            assert_eq!(
+                message,
+                "argument to `noesis_vec_push` expects `i64`, got `Order`"
+            );
+        }
+    }
+    fs::write(
+        &entry,
+        "!N3\nstruct Order { amount: i64 }\nasync fn side() -> i64 { ret 1 }\nfn main() -> i64 {\n var v: Vec<Order> = Vec::new()\n v.push(1)\n ret v.get(0)\n}\n",
+    )
+    .unwrap();
+    assert_eq!(cli_check(&entry, false).status.code(), Some(0));
+    assert_eq!(cli_check(&entry, true).status.code(), Some(0));
+    fs::remove_dir_all(dir).unwrap();
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+}

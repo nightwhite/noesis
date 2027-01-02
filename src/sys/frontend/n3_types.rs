@@ -104,7 +104,7 @@ impl CompositeRewrite {
 pub(super) fn desugar_n3_composite_types_with_map(
     src: &str,
 ) -> Result<CompositeRewrite, FrontendError> {
-    desugar_n3_composite_types_without_stub_bodies(src, &HashSet::new())
+    desugar_n3_composite_types_without_stub_bodies(src, &HashSet::new(), &HashSet::new())
 }
 
 /// Lower with temporary extern signatures present for inference and validation,
@@ -113,11 +113,12 @@ pub(super) fn desugar_n3_composite_types_with_map(
 pub(super) fn desugar_n3_composite_types_without_stub_bodies(
     src: &str,
     stub_names: &HashSet<String>,
+    container_writes: &HashSet<&'static str>,
 ) -> Result<CompositeRewrite, FrontendError> {
     let toks = tokenize(src)?;
     let module = Parser::new(toks).parse_module()?;
     let types = TypeRegistry::build(&module)?;
-    let fns = FnRegistry::build(&module, &types)?;
+    let fns = FnRegistry::build(&module, &types, stub_names, container_writes)?;
     let mut lowerer = ModuleLowerer::new(&types, &fns);
     lowerer.lower_module(&module, stub_names)
 }
@@ -2299,6 +2300,8 @@ struct CallableDef {
     ret_ty: String,
     mut_self: bool,
     needs_inline: bool,
+    // Only a synthetic extern stub backed by an unambiguous RAII operation.
+    generated_container_write: bool,
     body: Vec<Stmt>,
 }
 
@@ -2312,7 +2315,12 @@ struct FnRegistry {
 }
 
 impl FnRegistry {
-    fn build(module: &Module, types: &TypeRegistry) -> Result<Self, FrontendError> {
+    fn build(
+        module: &Module,
+        types: &TypeRegistry,
+        stub_names: &HashSet<String>,
+        container_writes: &HashSet<&'static str>,
+    ) -> Result<Self, FrontendError> {
         let mut by_name = HashMap::new();
         let mut ordered_names = Vec::new();
         let mut methods = HashMap::new();
@@ -2349,6 +2357,7 @@ impl FnRegistry {
                     ret_ty: m.ret_ty.clone(),
                     mut_self: m.mut_self,
                     needs_inline,
+                    generated_container_write: false,
                     body: m.body.clone(),
                 };
                 methods.insert((imp.target.clone(), m.name.clone()), lowered_name.clone());
@@ -2375,6 +2384,8 @@ impl FnRegistry {
                 ret_ty: f.ret_ty.clone(),
                 mut_self: false,
                 needs_inline,
+                generated_container_write: stub_names.contains(&f.name)
+                    && container_writes.contains(f.name.as_str()),
                 body: f.body.clone(),
             };
             by_name.insert(f.name.clone(), def);
@@ -3774,14 +3785,34 @@ impl<'a> FnDesugarer<'a> {
             param_idx = 1;
         }
 
-        for (arg, (_, pty)) in args.iter().zip(def.params[param_idx..].iter()) {
+        for (index, (arg, (_, pty))) in args.iter().zip(def.params[param_idx..].iter()).enumerate()
+        {
             let val = self.lower_value(arg, Some(pty))?;
             if let LoweredVal::Composite { ref ty, .. } = val {
                 if ty != pty {
+                    // Only relabel this existing rejection for the stored
+                    // value, never the receiver, index, key or a user call.
+                    let operation = if def.generated_container_write && pty == "i64" {
+                        match (name, param_idx + index) {
+                            ("noesis_vec_push", 1) => Some("Vec::push"),
+                            ("noesis_vec_set", 2) => Some("Vec::set"),
+                            ("noesis_map_set", 2) => Some("Map::set"),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let message = if let Some(operation) = operation {
+                        format!(
+                            "`{operation}` stores scalar `i64` values; cannot store composite `{ty}`"
+                        )
+                    } else {
+                        format!("argument to `{name}` expects `{pty}`, got `{ty}`")
+                    };
                     return Err(FrontendError::at_line(
                         FrontendErrorKind::ParseError,
                         arg.line,
-                        format!("argument to `{name}` expects `{pty}`, got `{ty}`"),
+                        message,
                     ));
                 }
             } else if self.types.is_composite(pty) {
