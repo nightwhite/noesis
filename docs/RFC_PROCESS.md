@@ -51,6 +51,10 @@ These teams define the stewardship scopes and decision authorities used in ordin
 - Record the authors, reviewing parties, deciding authority, and relevant affiliations or interests, including proprietary runtimes, LLM providers and commercial integrations. An unresolved credible conflict of interest or soundness concern blocks a decision.
 - In ordinary team governance, no single reviewer may unilaterally merge a language, ABI, or soundness RFC; every RFC requires consensus from the owning team plus an explicit **Soundness & AI-Fluency Sign-Off**.
 
+### Confidential security evidence
+
+Section 6 takes precedence over these publicity requirements throughout charter adoption and the RFC lifecycle. For a credible embargoed security concern, use the private reporting channels in Section 6 for sensitive evidence and its resolution. Publish only minimal redacted blocker, pause, deadline and resolution metadata that cannot reveal the flaw. Do not publish sensitive details before coordinated disclosure. The concern still blocks the decision and pauses any active FCP until resolved with evidence; confidentiality is not grounds to waive the blocker or count paused time.
+
 ### Who decides when the project has one maintainer?
 
 Use single-maintainer procedure (“solo mode”) only while exactly one human has accepted formal maintainer responsibility across the project. The public roster for this amendment names **@nightwhite**, repository owner and sole maintainer. The owner is accountable for decisions in the Core and specialist scopes listed above; the table is not a list of additional people or a claim of technical expertise in every scope. Keep a public record of owner designation, accepted appointments, scopes and departures. Cite that record and identify the affected scopes on each solo RFC. If authority is unclear, do not proceed.
@@ -59,7 +63,7 @@ AI systems and bots may advise, but never count as maintainers, team members, qu
 
 ### Adoption and effective date of this amendment
 
-[Issue #167](https://github.com/nightwhite/noesis/issues/167) records why the owner proposed this one-time charter revision: the previous charter assigned amendments to Core but provided no procedure for an actual sole maintainer. This is an owner-established amendment, not a vote of a pre-existing team. Publish the rationale, independent specification and quality reviews of the exact proposal, disclosures and disposition of material objections. The owner must then explicitly accept the exact reviewed commit (full SHA); proposing or preparing the amendment is not adoption. Only normal merge of that reviewed text after required checks makes the revision effective. Record the merge commit and UTC time. Until then, the prior charter governs.
+[Issue #167](https://github.com/nightwhite/noesis/issues/167) records why the owner proposed this one-time charter revision: the previous charter assigned amendments to Core but provided no procedure for an actual sole maintainer. This is an owner-established amendment, not a vote of a pre-existing team. Obtain at least two independent technical reviews of the same exact proposal by separate non-authors working independently: one specification review and one quality review. Publish the rationale, review records (including identities, AI status, affiliations and evidence) and disclosures, subject to Section 6. Zero unresolved material objections, including procedural and ABI objections, is a prerequisite for adoption; record the evidence-backed resolution of each material objection, subject to Section 6. The owner must then explicitly accept the exact reviewed commit (full SHA); proposing or preparing the amendment is not adoption. Only normal merge of that reviewed text after required checks makes the revision effective. Record the merge commit and UTC time. Until then, the prior charter governs.
 
 Apply the new procedure prospectively: no retroactive credit for reviews, votes or elapsed time on a pending RFC. A pending RFC using solo mode needs fresh Stage 2 reviews and its own Stage 3 FCP. Adopting this charter does not accept any RFC. A change in governance never silently waives the substantive safety, ABI or edition guarantees in §§1, 2 and 5.
 
@@ -98,7 +102,7 @@ Once unresolved concerns are addressed, a team member (the owner in solo mode) p
 **Solo FCP:**
 1. With no outstanding material blockers, the owner starts the FCP by posting explicit approval of the exact reviewed commit for public comment. The start post must identify the proposal (Merge, Close or Postpone), applicable charter revision, full RFC commit SHA, review and sign-off evidence, concern log, actual UTC start and deadline **10 calendar days** later. The owner's proposal is not a 1/1 vote, a two-thirds vote or final acceptance.
 2. Anyone may raise a novel material concern. Pause the clock when it is raised; log the pause, resolution and evidence, UTC resumption and extended deadline. Paused time does not count. A material change requires fresh independent reviews, a fresh owner sign-off on the new exact head and a new full FCP. For an editorial-only revision, publish the diff; both reviewers and the owner must confirm on the record that their assessments apply to the exact final head before a decision.
-3. Only after the full period elapses with no unresolved material objections may the owner publicly record a final **Merge**, **Close** or **Postpone** with the exact final SHA and rationale. Silence, a timer or green CI is not a decision.
+3. Only after the full period elapses with no unresolved material objections may the owner publicly record a final **Merge**, **Close** or **Postpone** with the exact final SHA and rationale. If the FCP proposed Close or Postpone, acceptance instead requires a fresh full 10-calendar-day FCP explicitly proposing Merge. Silence, a timer or green CI is not a decision.
 
 ### Stage 4 — Active & Tracking Issue
 No experimental implementation may begin before an RFC receives a final FCP Merge decision. Upon that decision:
@@ -113,7 +117,7 @@ Stabilization requires a **Stabilization Report** on the Tracking Issue demonstr
 - Zero regressions across `Noesis-Bench` and `selfhost_bootstrap`.
 - A separate **7-day Stabilization FCP** by the owning team (the owner in solo mode).
 
-In solo mode, the owner opens the stabilization FCP on the exact stabilization revision, linking the report and evidence above and recording the UTC start and deadline. Use the same public concern log, pause and resolution rules as Stage 3; a material change needs fresh reviews and a new full **7-day** period. After seven unpaused days and resolution of material objections, the owner must explicitly record the final decision on the exact stabilization revision. Neither RFC acceptance nor passing CI authorizes stabilization.
+In solo mode, the owner opens the stabilization FCP on the exact stabilization revision, linking the report and evidence above and recording the UTC start and deadline. To stabilize, the FCP must explicitly propose stabilization; a comment period proposing withdrawal or postponement does not qualify. Use the same public concern log, pause and resolution rules as Stage 3; a material change needs fresh reviews and a new full **7-day** period. After seven unpaused days and resolution of material objections, the owner must explicitly record the final decision on the exact stabilization revision. Neither RFC acceptance nor passing CI authorizes stabilization.
 
 ---
 
