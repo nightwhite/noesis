@@ -287,7 +287,14 @@ fn linux_x64_cdylib_rejects_nul_without_publishing_an_artifact() {
 #[test]
 fn other_native_outputs_do_not_key_on_ignored_prefix() {
     let f = Fixture::new();
-    for (target, kind) in [("x86_64", "bin"), ("aarch64", "cdylib")] {
+    for (target, kind) in [
+        ("x86_64", "bin"),
+        ("aarch64", "bin"),
+        ("x86_64-macos", "cdylib"),
+        ("aarch64-macos", "cdylib"),
+        ("x86_64-windows", "cdylib"),
+        ("aarch64-windows", "cdylib"),
+    ] {
         for (prefix, cache) in [("noesis", "cold-populated"), ("acme", "artifact-hit")] {
             let r = f.build(
                 "native",
@@ -619,6 +626,145 @@ mod native_entry_trace;
 
 const ELF_EXPORT_FIXTURE: &str = "!N2\nfn answer -> i64\n  %0:i64 = const 42\n  ret %0\nend\n\
                       fn other_value -> i64\n  %0:i64 = const 73\n  ret %0\nend\n";
+
+// Read SHT_DYNSYM and its linked SHT_STRTAB from the emitted ELF. Static symbols,
+// strings elsewhere in the file, and the compiler's own metadata don't count.
+fn elf64_dynamic_exports(b: &[u8]) -> Vec<&str> {
+    let u64_at =
+        |i: usize| usize::try_from(u64::from_le_bytes(b[i..i + 8].try_into().unwrap())).unwrap();
+    let shoff = u64_at(40);
+    let shsize = usize::from(u16_at(b, 58));
+    let shnum = usize::from(u16_at(b, 60));
+    let header = |i: usize| {
+        assert!(i < shnum);
+        shoff + i * shsize
+    };
+    let sym = (0..shnum)
+        .map(header)
+        .find(|&sh| u32_at(b, sh + 4) == 11)
+        .expect("SHT_DYNSYM");
+    let strtab = header(u32_at(b, sym + 40) as usize);
+    assert_eq!(
+        u32_at(b, strtab + 4),
+        3,
+        "SHT_DYNSYM must link a string table"
+    );
+    let section = |sh| &b[u64_at(sh + 24)..][..u64_at(sh + 32)];
+    let names = section(strtab);
+    let entsize = u64_at(sym + 56);
+    assert_eq!(entsize, 24, "unexpected ELF64_Sym size");
+    let mut exports = Vec::new();
+    for entry in section(sym).chunks_exact(entsize) {
+        if u16_at(entry, 6) == 0 || entry[4] >> 4 == 0 || matches!(entry[5] & 3, 1 | 2) {
+            continue; // undefined, local, internal or hidden
+        }
+        let name = &names[u32_at(entry, 0) as usize..];
+        let name = std::ffi::CStr::from_bytes_until_nul(name)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(entry[4] & 15, 2, "{name}: expected STT_FUNC");
+        exports.push(name);
+    }
+    exports.sort_unstable();
+    exports
+}
+
+#[test]
+fn linux_arm64_cdylib_prefix_selects_exact_exports_and_cache_entry() {
+    let cached = Fixture::new();
+    let uncached = Fixture::new();
+    for f in [&cached, &uncached] {
+        fs::write(f.0.join("tiny.noe"), ELF_EXPORT_FIXTURE).unwrap();
+    }
+    let build = |f: &Fixture, prefix: Option<&str>, cache: &str, names: [&str; 2]| {
+        let mut args = vec!["--target=aarch64", "--crate-type=cdylib"];
+        if let Some(p) = prefix {
+            args.extend(["--prefix", p]);
+        }
+        if cache == "off" {
+            args.push("--no-cache");
+        }
+        let r = f.build("native", &args, "lib.so");
+        assert!(
+            r.status.success(),
+            "{prefix:?}: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        let out = f.0.join("lib.so");
+        inspect(&out, "aarch64", "cdylib");
+        let bytes = fs::read(&out).unwrap();
+        fs::remove_file(out).unwrap(); // Require every later invocation to produce its own output.
+        assert_eq!(
+            elf64_dynamic_exports(&bytes),
+            names,
+            "prefix={prefix:?}, expected cache={cache}"
+        );
+        let stdout = String::from_utf8(r.stdout).unwrap();
+        assert!(
+            stdout.contains(&format!("cache={cache},")),
+            "{prefix:?}: {stdout}"
+        );
+        bytes
+    };
+
+    let mut built = Vec::new();
+    for (prefix, first, names) in [
+        (
+            None,
+            "cold-populated",
+            ["noesis_answer", "noesis_other_value"],
+        ),
+        (
+            Some("noesis"),
+            "artifact-hit",
+            ["noesis_answer", "noesis_other_value"],
+        ),
+        (
+            Some("acme"),
+            "cold-populated",
+            ["acme_answer", "acme_other_value"],
+        ),
+        (Some(""), "cold-populated", ["answer", "other_value"]),
+    ] {
+        let bytes = build(&cached, prefix, first, names);
+        assert!(
+            build(&uncached, prefix, "off", names) == bytes,
+            "cache-off mismatch: {prefix:?}"
+        );
+        built.push((prefix, names, bytes));
+    }
+    assert!(!uncached.0.join("cache").exists());
+    assert!(
+        built[0].2 == built[1].2,
+        "omitted and explicit default prefix differ"
+    );
+    let entries = cached.final_cache_entries();
+    let artifacts: Vec<_> = entries
+        .iter()
+        .filter(|(path, _)| Path::new(path).extension().is_some_and(|ext| ext == "bin"))
+        .map(|(_, bytes)| bytes)
+        .collect();
+    assert_eq!(
+        artifacts.len(),
+        3,
+        "one final artifact per effective prefix"
+    );
+    for (prefix, _, bytes) in &built {
+        assert!(
+            artifacts.contains(&bytes),
+            "missing cache entry: {prefix:?}"
+        );
+    }
+
+    // Revisit all ABIs in the same cache after all misses, not just the last output.
+    for (prefix, names, bytes) in built {
+        assert!(
+            build(&cached, prefix, "artifact-hit", names) == bytes,
+            "warm mismatch: {prefix:?}"
+        );
+    }
+}
 
 #[test]
 fn portable_x64_cdylib_declares_nonexec_stack_and_loads() {

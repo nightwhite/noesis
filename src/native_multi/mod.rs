@@ -376,8 +376,9 @@ fn linux_x64_entry_status(module: &SysModule) -> Result<X64ExitStatus, String> {
     }
 }
 
-// Keep the portable emitter independently testable on Linux x86-64, where normal builds use Stage-2.
-fn emit_portable_linux_x64_cdylib(
+// Use the same checked ELF symbol table for both portable Linux targets.
+fn emit_portable_linux_cdylib(
+    machine: u16,
     code: &[u8],
     rodata: &[u8],
     symbols: &[CompiledSymbol],
@@ -385,7 +386,7 @@ fn emit_portable_linux_x64_cdylib(
 ) -> Result<elf64_emit::EmittedBinary, String> {
     check_elf_dynstr_size(prefix.len(), symbols.iter().map(|s| s.name.len()))?;
     Ok(emit_elf64_shared_lib(
-        EM_X86_64, code, rodata, symbols, prefix,
+        machine, code, rodata, symbols, prefix,
     ))
 }
 
@@ -445,12 +446,31 @@ pub fn compile_linux_x64_cdylib_with_prefix(
     use_cache: bool,
     prefix: &str,
 ) -> Result<NativeBuildReport, String> {
-    if prefix.as_bytes().contains(&0) {
-        return Err("ELF symbol prefixes cannot contain NUL".to_string());
-    }
     compile_zero_llvm_target_with_cache_and_prefix(
         src,
         NativeTarget::LinuxX64,
+        NativeOutputKind::SharedLib,
+        out_path,
+        cache_dir,
+        use_cache,
+        prefix,
+    )
+}
+
+/// Emits a Linux AArch64 ELF shared library with the same export naming and cache
+/// controls as [`compile_linux_x64_cdylib_with_prefix`]. For exact names and
+/// offsets, including custom prefixes or ambiguous source names, use
+/// [`NativeBuildReport::exported_symbols`].
+pub fn compile_linux_aarch64_cdylib_with_prefix(
+    src: &str,
+    out_path: &Path,
+    cache_dir: Option<&Path>,
+    use_cache: bool,
+    prefix: &str,
+) -> Result<NativeBuildReport, String> {
+    compile_zero_llvm_target_with_cache_and_prefix(
+        src,
+        NativeTarget::LinuxAarch64,
         NativeOutputKind::SharedLib,
         out_path,
         cache_dir,
@@ -472,7 +492,7 @@ fn portable_native_artifact_cache_key(
         (NativeTarget::LinuxX64, NativeOutputKind::Executable) => "native-multi-elf64-x64-bin-v2",
         // Portable Linux x86-64 shared ELF explicitly declares a non-executable stack in v3.
         (NativeTarget::LinuxX64, NativeOutputKind::SharedLib) => "native-multi-elf64-x64-shared-v3",
-        // Preserve v2 (read-only dynamic table) for the unchanged AArch64 recipe.
+        // Default AArch64 bytes still use v2; non-default prefixes have distinct keys.
         (NativeTarget::LinuxAarch64, NativeOutputKind::SharedLib) => "native-multi-elf64-shared-v2",
         _ => "native-multi-v1",
     };
@@ -489,6 +509,9 @@ fn compile_zero_llvm_target_with_cache_and_prefix(
     prefix: &str,
 ) -> Result<NativeBuildReport, String> {
     target.validate_output(kind)?;
+    if prefix.as_bytes().contains(&0) {
+        return Err("ELF symbol prefixes cannot contain NUL".to_string());
+    }
     let t0 = Instant::now();
     let n2_src = if is_n3_source(src) {
         lower_n3_to_n2(src).map_err(|e| e.to_string())?
@@ -572,13 +595,13 @@ fn compile_zero_llvm_target_with_cache_and_prefix(
                     &compiled.rodata,
                     &compiled.symbols,
                 )?,
-                NativeOutputKind::SharedLib => emit_elf64_shared_lib(
+                NativeOutputKind::SharedLib => emit_portable_linux_cdylib(
                     EM_AARCH64,
                     &compiled.code,
                     &compiled.rodata,
                     &compiled.symbols,
-                    "noesis",
-                ),
+                    prefix,
+                )?,
             };
             (bin, compiled.neon_insts)
         }
@@ -633,7 +656,8 @@ fn compile_zero_llvm_target_with_cache_and_prefix(
                         &syms,
                         exit_status,
                     )?,
-                    NativeOutputKind::SharedLib => emit_portable_linux_x64_cdylib(
+                    NativeOutputKind::SharedLib => emit_portable_linux_cdylib(
+                        EM_X86_64,
                         &raw_x64.code,
                         &raw_x64.rodata,
                         &syms,
@@ -710,7 +734,7 @@ mod prefix_tests {
             ("acme", ["acme_answer", "acme_other"], [2, 0]),
             ("", ["answer", "other"], [2, 0]),
         ] {
-            let bytes = emit_portable_linux_x64_cdylib(&[0xc3], &[], &symbols, prefix)
+            let bytes = emit_portable_linux_cdylib(EM_X86_64, &[0xc3], &[], &symbols, prefix)
                 .unwrap()
                 .bytes;
             // Inspect the actual ELF, not the emitter's exported_symbols report.
@@ -833,7 +857,7 @@ mod cache_recipe_tests {
             offset: 0,
             size: code.len(),
         }];
-        let artifact = emit_portable_linux_x64_cdylib(&code, &[], &symbols, prefix).unwrap();
+        let artifact = emit_portable_linux_cdylib(EM_X86_64, &code, &[], &symbols, prefix).unwrap();
         let meta = CachedMultiMeta {
             text_file_offset: artifact.text_file_offset,
             text_size: artifact.text_size,
@@ -879,6 +903,48 @@ mod cache_recipe_tests {
     #[test]
     fn portable_x64_shared_bare_prefix_ignores_the_old_cache() {
         assert_shared_cache_upgrade("");
+    }
+
+    #[test]
+    fn aarch64_prefix_round_trips_in_the_build_report_on_cache_hit() {
+        let cache = CacheDir::new();
+        let out = cache.0.join("answer.so");
+        for expect_hit in [false, true] {
+            let report = compile_linux_aarch64_cdylib_with_prefix(
+                SOURCE,
+                &out,
+                Some(&cache.0),
+                true,
+                "line\r\nbreak",
+            )
+            .unwrap();
+            assert_eq!(report.artifact_cache_hit, expect_hit);
+            assert_eq!(
+                report.exported_symbols,
+                [("line\r\nbreak_answer".to_owned(), 0)]
+            );
+            let elf =
+                crate::release_matrix::inspect::inspect_object(&fs::read(&out).unwrap()).unwrap();
+            assert_eq!(elf.defined_symbols, ["line\r\nbreak_answer"]);
+        }
+    }
+
+    #[test]
+    fn aarch64_rejects_nul_prefix_without_publishing_an_artifact() {
+        let cache = CacheDir::new();
+        let out = cache.0.join("answer.so");
+        fs::write(&out, b"previous").unwrap();
+        let err = compile_linux_aarch64_cdylib_with_prefix(
+            SOURCE,
+            &out,
+            Some(&cache.0),
+            true,
+            "bad\0prefix",
+        )
+        .expect_err("ELF names cannot contain NUL");
+        assert!(err.contains("NUL"), "{err}");
+        assert_eq!(fs::read(&out).unwrap(), b"previous");
+        assert!(!cache.0.join("native_artifacts").exists());
     }
 
     #[test]
