@@ -3162,9 +3162,62 @@ fn check_n2_text(path: String, src: &str) -> CheckReport {
     }
 }
 
+#[derive(Clone, Copy)]
+enum N3Input {
+    Inline,
+    File,
+}
+
+// SysParseError has no structured reason besides its text. Preserve facts
+// about source types, but never forward native grammar examples or SSA edits.
+fn lowered_parse_advice(message: &str, input: N3Input) -> (&str, &'static str) {
+    if matches!(input, N3Input::Inline) && message.starts_with("unexpected top-level token `use`") {
+        return (
+            "unexpected top-level token `use`: inline checking does not resolve imports",
+            "Check the entry file by path instead of supplying inline source to resolve its imports.",
+        );
+    }
+    if message.starts_with("syntax: `guard ") {
+        return (
+            "Unsupported comparison in this guard.",
+            "Review the guard relation in the original statement; preserve the intended boundary condition.",
+        );
+    }
+    if message == "`!N2` module must define at least one `fn`" {
+        return (
+            "The module must define at least one function.",
+            "Add a function definition to the module.",
+        );
+    }
+    if !message.contains('%')
+        && [
+            "unknown parameter type `",
+            "unknown return type `",
+            "unknown value type `",
+            "unknown extern fn parameter type `",
+            "unsupported `extern fn` return type `",
+            "unsupported `extern fn` parameter type `",
+        ]
+        .iter()
+        .any(|prefix| message.starts_with(prefix))
+    {
+        let reason = message
+            .split_once(" (expected ")
+            .map_or(message, |(reason, _)| reason);
+        return (
+            reason.strip_suffix(" in SSA binding").unwrap_or(reason),
+            "Check the type in the original declaration.",
+        );
+    }
+    (
+        "The checker could not parse the lowered form of this construct.",
+        "Review the original declaration or statement; no source edit can be inferred from this error.",
+    )
+}
+
 // Native parser hints and edit templates target numbered N2 registers. A line
 // map locates an error, but cannot translate those edits into the author's source.
-fn check_lowered_n3(path: String, lowered: &str) -> CheckReport {
+fn check_lowered_n3(path: String, lowered: &str, input: N3Input) -> CheckReport {
     let mut report = check_n2_text(path, lowered);
     report.dialect = "!N3";
     for d in &mut report.diagnostics {
@@ -3179,23 +3232,9 @@ fn check_lowered_n3(path: String, lowered: &str) -> CheckReport {
                 d.fix_template = None;
             }
             "E1001" => {
-                // Only forward parser reasons known to describe source types.
-                // Other native messages can themselves contain a repair recipe.
-                if d.message.starts_with("unexpected top-level token `use`") {
-                    d.message = "unexpected top-level token `use`: inline checking does not resolve imports".into();
-                    d.hint = "Check the entry file by path instead of supplying inline source to resolve its imports.".into();
-                } else if d.message.starts_with("syntax: `guard ") {
-                    d.message = "Unsupported comparison in this guard.".into();
-                    d.hint = "Review the guard relation in the original statement; preserve the intended boundary condition.".into();
-                } else if d.message.starts_with("unknown parameter type `")
-                    || d.message.starts_with("unknown return type `")
-                {
-                    d.hint = "Check the type in the original function signature.".into();
-                } else {
-                    d.message =
-                        "The checker could not parse the lowered form of this construct.".into();
-                    d.hint = "Review the original declaration or statement; no source edit can be inferred from this error.".into();
-                }
+                let (message, hint) = lowered_parse_advice(&d.message, input);
+                d.message = message.to_owned();
+                d.hint = hint.into();
                 d.fix_template = None;
             }
             _ => {}
@@ -3243,7 +3282,7 @@ fn check_inline_n3(path: String, src: &str) -> CheckReport {
         Ok(out) => out,
         Err(err) => return n3_frontend_error(path, err),
     };
-    let mut report = check_lowered_n3(path, &lowered.n2_source);
+    let mut report = check_lowered_n3(path, &lowered.n2_source, N3Input::Inline);
     for d in &mut report.diagnostics {
         if let Some(line) = d
             .line
@@ -3265,7 +3304,7 @@ pub fn check_n3_file_report(entry: &std::path::Path, src: &str) -> CheckReport {
         Ok(mapped) => mapped,
         Err(e) => return n3_frontend_error(e.path.display().to_string(), e.error),
     };
-    let mut report = check_lowered_n3(entry.display().to_string(), &mapped.text);
+    let mut report = check_lowered_n3(entry.display().to_string(), &mapped.text, N3Input::File);
     for diagnostic in &mut report.diagnostics {
         let origin = diagnostic
             .line
