@@ -8,6 +8,10 @@ on:
       - 'Cargo.lock'
       - 'src/**'
       - 'scripts/test_m13_artifact_cache.sh'
+      - 'scripts/m13_sealed_sdk_qualify.py'
+      - 'scripts/test_m13_sealed_sdk.py'
+      - 'scripts/test_m13_sealed_profile.sh'
+      - 'tests/fixtures/m13_sealed_profile/**'
       - 'tests/m13_artifact_cache.rs'
       - 'tests/fixtures/m13_artifact_cache/**'
 
@@ -44,6 +48,23 @@ jobs:
           clang-18 --version
           ld.bfd --version
           readelf --version
+      # Ordinary PRs exercise the inexpensive contract without provisioning an SDK.
+      # A positive disposable qualification is a separately authorized run.
+      - name: Sealed qualification producer and private unit tests (no SDK)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/test_m13_sealed_profile.sh
+          python3 -B scripts/test_m13_sealed_sdk.py -v
+          log="$RUNNER_TEMP/noesis-sealed-unit.log"
+          cargo test --locked --offline --lib nir::llvm::sealed:: -- --test-threads=1 --color never | tee "$log"
+          # Cargo succeeds with zero matching tests: confirm each private module really ran.
+          for name in \
+            lock::tests::accepts_only_an_independently_pinned_canonical_lock \
+            roles::tests::requires_expected_role_size_and_readonly_nonspecial_mode \
+            runner::tests::rejects_non_elf_before_starting_any_child; do
+            grep -Fxq "test nir::llvm::sealed::$name ... ok" "$log"
+          done
       - name: Actual scoped tool digest-read counters and invocation identity
         shell: bash
         run: cargo test --locked --lib m13_digest -- --test-threads=1 --nocapture
