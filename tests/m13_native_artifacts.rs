@@ -303,3 +303,230 @@ fn warm_cli_and_direct_api_rejection_preserve_output_and_cache() {
         assert_eq!(entries(), before);
     }
 }
+
+mod linux_x64_entry {
+    use super::{fs, inspect, Command, Fixture, Output};
+    use noesis::native_multi::{
+        compile_zero_llvm_target_with_cache, NativeBuildReport, NativeOutputKind, NativeTarget,
+    };
+
+    const FLAGS: &[&str] = &["--target=x86_64", "--crate-type=bin"];
+    const FLOAT: &str = "!N2\nfn main -> f64\n  %0:f64 = const 1.5\n  ret %0\nend\n";
+    const PARAM: &str = "!N2\nfn main %0:i64 -> i64\n  %1:i64 = const 7\n  ret %1\nend\n";
+    const MISSING: &str = "!N2\nfn other -> void\n  ret\nend\n";
+    const VOID: &str = "!N2\nfn seven -> i64\n  %0:i64 = const 7\n  ret %0\nend\nfn main -> void\n  %0:i64 = call seven\n  ret\nend\n";
+    const SENTINEL: &[u8] = b"original output";
+
+    fn bin_api(f: &Fixture, src: &str) -> Result<NativeBuildReport, String> {
+        compile_zero_llvm_target_with_cache(
+            src,
+            NativeTarget::LinuxX64,
+            NativeOutputKind::Executable,
+            &f.0.join("app"),
+            Some(&f.0.join("cache")),
+            true,
+        )
+    }
+
+    fn require_success(result: Output) -> String {
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    }
+
+    fn check_invalid_entries(build: impl Fn(&Fixture, &str) -> Result<(), String>) {
+        for (src, reason) in [(FLOAT, "f64"), (PARAM, "param"), (MISSING, "main")] {
+            let f = Fixture::new();
+            let app = f.0.join("app");
+            fs::write(&app, SENTINEL).unwrap();
+            let err = build(&f, src).expect_err(src);
+            assert!(err.contains("main") && err.contains(reason), "{src}: {err}");
+            assert_eq!(fs::read(app).unwrap(), SENTINEL, "{src}");
+            assert!(
+                !f.0.join("cache").exists(),
+                "invalid entry populated the cache: {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn linux_x64_bin_rejects_invalid_entry_cli() {
+        check_invalid_entries(|f, src| {
+            fs::write(f.0.join("tiny.noe"), src).unwrap();
+            let r = f.build("native", FLAGS, "app");
+            if r.status.success() {
+                Ok(())
+            } else {
+                Err(String::from_utf8(r.stderr).unwrap())
+            }
+        });
+    }
+
+    #[test]
+    fn linux_x64_bin_rejects_invalid_entry_api() {
+        check_invalid_entries(|f, src| bin_api(f, src).map(|_| ()));
+    }
+
+    fn check_exit(f: &Fixture, expected: i32) {
+        let app = f.0.join("app");
+        inspect(&app, "x86_64", "bin");
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert_eq!(Command::new(&app).status().unwrap().code(), Some(expected));
+        }
+        fs::remove_file(app).unwrap();
+    }
+
+    #[test]
+    fn linux_x64_bin_entry_exit_status_cold_and_warm() {
+        let f = Fixture::new();
+        for (src, expected) in [
+            (
+                "!N2\nfn main -> i64\n  %0:i64 = const 42\n  ret %0\nend\n",
+                42,
+            ),
+            (
+                "!N2\nfn main -> bool\n  %0:bool = const true\n  ret %0\nend\n",
+                1,
+            ),
+            (
+                "!N2\nfn main -> bool\n  %0:bool = const false\n  ret %0\nend\n",
+                0,
+            ),
+            (
+                "!N2\nfn main -> i8\n  %0:i8 = const -1\n  ret %0\nend\n",
+                255,
+            ),
+            (VOID, 0),
+        ] {
+            fs::write(f.0.join("tiny.noe"), src).unwrap();
+            let stdout = require_success(f.build("native", FLAGS, "app"));
+            assert!(stdout.contains("cache=cold-populated"), "{stdout}");
+            check_exit(&f, expected);
+            assert!(bin_api(&f, src).unwrap().artifact_cache_hit, "{src}");
+            check_exit(&f, expected);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn with_legacy_entry(src: &str, recorded_key: &str) -> Fixture {
+        // Freeze only the field layout/recipe from 5ffe856; do not couple production APIs
+        // to a retired cache format. Check the reconstruction against a real 1.2.0 entry,
+        // then exercise the same old recipe even after the crate's version changes.
+        let canonical = noesis::incremental::normalize_source_for_early_cutoff(src);
+        let legacy_key = |version: &str| {
+            let fields = [
+                "noesis-native-artifact-v2",
+                version,
+                "x86_64",
+                "linux",
+                "x86_64-unknown-linux-gnu",
+                "bin",
+                "",
+                "native-multi-v1",
+                &canonical,
+            ];
+            noesis::selfhost::hex32(&noesis::nir::blake3_256(fields.join("\0").as_bytes()))
+        };
+        assert_eq!(legacy_key("1.2.0"), recorded_key);
+        let key = legacy_key(env!("CARGO_PKG_VERSION"));
+
+        // Seed the recorded old key with a real ELF + matching metadata and digest
+        // whose behavior (exit 7) is observably different from a valid void entry.
+        // This avoids shipping an executable fixture or mocking digest verification.
+        let donor = Fixture::new();
+        require_success(donor.build("native", FLAGS, "app"));
+        check_exit(&donor, 7);
+        let f = Fixture::new();
+        let cache = f.0.join("cache/native_artifacts");
+        fs::create_dir_all(&cache).unwrap();
+        for entry in fs::read_dir(donor.0.join("cache/native_artifacts")).unwrap() {
+            let path = entry.unwrap().path();
+            fs::copy(
+                &path,
+                cache.join(&key).with_extension(path.extension().unwrap()),
+            )
+            .unwrap();
+        }
+        assert_eq!(fs::read_dir(cache).unwrap().count(), 3);
+        f
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn linux_x64_bin_rejects_pre_entry_abi_cached_invalid_signature() {
+        // Recorded with 5ffe856, Linux/x86_64, exact PARAM source.
+        let f = with_legacy_entry(
+            PARAM,
+            "6d09dcd15eee03249dfadce6163732004f07fc98921c7a683a843f3b52007c29",
+        );
+        fs::write(f.0.join("app"), SENTINEL).unwrap();
+        let err = bin_api(&f, PARAM).expect_err("old cache bypassed invalid entry checking");
+        assert!(err.contains("main") && err.contains("param"), "{err}");
+        assert_eq!(fs::read(f.0.join("app")).unwrap(), SENTINEL);
+        assert_eq!(
+            fs::read_dir(f.0.join("cache/native_artifacts"))
+                .unwrap()
+                .count(),
+            3
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn linux_x64_bin_rebuilds_pre_entry_abi_cached_void() {
+        // Recorded with 5ffe856, Linux/x86_64, exact VOID source.
+        let f = with_legacy_entry(
+            VOID,
+            "50dc80c72b63c24bd4c62b36b5985d4232b304bd15f658301ea4ec61c41a17c4",
+        );
+        fs::write(f.0.join("tiny.noe"), VOID).unwrap();
+        let stdout = require_success(f.build("native", FLAGS, "app"));
+        assert!(stdout.contains("cache=cold-populated"), "{stdout}");
+        check_exit(&f, 0);
+        assert!(bin_api(&f, VOID).unwrap().artifact_cache_hit);
+        check_exit(&f, 0);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn linux_x64_shared_main_is_an_ordinary_function() {
+        use std::ffi::{c_char, c_int, c_void, CString};
+        use std::os::unix::ffi::OsStrExt;
+        #[link(name = "dl")]
+        unsafe extern "C" {
+            fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+            fn dlclose(handle: *mut c_void) -> c_int;
+        }
+
+        let f = Fixture::new();
+        fs::write(
+            f.0.join("tiny.noe"),
+            "!N2\nfn main %0:i64 -> i64\n  ret %0\nend\n",
+        )
+        .unwrap();
+        require_success(f.build(
+            "native",
+            &["--target=x86_64", "--crate-type=cdylib"],
+            "lib.so",
+        ));
+        let path = CString::new(f.0.join("lib.so").as_os_str().as_bytes()).unwrap();
+        // SAFETY: load our own ELF and call the symbol with the fixture's exact C ABI.
+        unsafe {
+            let handle = dlopen(path.as_ptr(), 2); // RTLD_NOW
+            assert!(!handle.is_null(), "dlopen failed");
+            let symbol = dlsym(handle, c"noesis_main".as_ptr());
+            assert!(!symbol.is_null(), "missing noesis_main");
+            let main: unsafe extern "C" fn(i64) -> i64 = std::mem::transmute(symbol);
+            assert_eq!(main(42), 42);
+            assert_eq!(dlclose(handle), 0);
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "native_entry_trace/mod.rs"]
+mod native_entry_trace;

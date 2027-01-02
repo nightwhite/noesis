@@ -24,7 +24,8 @@ use crate::jit::lower::compile_nir_to_raw_x86_64;
 use crate::lockpkg::{cache_disabled_by_env, default_cache_dir};
 use crate::native_multi::aarch64::{compile_n2_aarch64, CompiledSymbol};
 use crate::native_multi::elf64_emit::{
-    emit_elf64_executable, emit_elf64_shared_lib, EM_AARCH64, EM_X86_64,
+    emit_elf64_executable, emit_elf64_executable_with_status, emit_elf64_shared_lib, X64ExitStatus,
+    EM_AARCH64, EM_X86_64,
 };
 use crate::native_multi::macho_emit::{emit_macho64_dylib, CPU_TYPE_ARM64, CPU_TYPE_X86_64};
 use crate::native_multi::pe_emit::{
@@ -34,7 +35,7 @@ use crate::nir::{blake3_256, lower_n2_module};
 use crate::selfhost::hex32;
 use crate::selfhost::native::native_artifact_cache_key;
 use crate::sys::frontend::n3::{is_n3_source, lower_n3_to_n2};
-use crate::sys::{parse_sys_noe, verify_sys_module};
+use crate::sys::{parse_sys_noe, verify_sys_module, ScalarType, SysModule, SysType};
 
 static MULTI_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -338,6 +339,32 @@ fn write_output_bytes(
     Ok(())
 }
 
+/// Classify the process entry of a verified Linux x86-64 executable, not an ordinary export.
+fn linux_x64_entry_status(module: &SysModule) -> Result<X64ExitStatus, String> {
+    let main = module
+        .functions
+        .iter()
+        .find(|f| f.name == "main")
+        .ok_or_else(|| {
+            "cannot emit standalone Linux x86-64 executable: no `main` function defined in module"
+                .to_string()
+        })?;
+    if !main.params.is_empty() {
+        return Err(format!(
+            "`fn main` must take 0 parameters for a standalone Linux x86-64 executable (found {})",
+            main.params.len()
+        ));
+    }
+    match &main.ret_type {
+        SysType::Void => Ok(X64ExitStatus::Zero),
+        SysType::Scalar(s) if s.is_integer() || *s == ScalarType::Bool => Ok(X64ExitStatus::FromMain),
+        other => Err(format!(
+            "`fn main` return type `{}` cannot be converted to an executable exit code; expected void, an integer, or bool",
+            other.display_name()
+        )),
+    }
+}
+
 /// Compiles `!N3` or `!N2` source directly into a native OS binary (`ELF64`, `Mach-O 64`,
 /// or `PE32+`) on ANY host without LLVM, Clang, or external linkers, writing to `out_path`.
 ///
@@ -414,16 +441,17 @@ pub fn compile_zero_llvm_target_with_cache(
             .unwrap_or_else(default_cache_dir);
         let art_dir = resolved_root.join("native_artifacts");
         let canon_src = normalize_source_for_early_cutoff(&n2_src);
-        // The portable ELF shared emitter now advertises its dynamic table as
-        // read-only. Old digest-valid objects from that emitter must not be
-        // replayed. Other targets/kinds and the early Linux x64 self-host path
-        // retain their independent cache recipes.
-        let compiler_key = if kind == NativeOutputKind::SharedLib
-            && matches!(target, NativeTarget::LinuxAarch64 | NativeTarget::LinuxX64)
-        {
-            "native-multi-elf64-shared-v2"
-        } else {
-            "native-multi-v1"
+        // Version only the changed recipe: artifacts from the untyped x64 entry
+        // cannot be reused, even for a valid void main (its old exit status was unspecified).
+        let compiler_key = match (target, kind) {
+            (NativeTarget::LinuxX64, NativeOutputKind::Executable) => {
+                "native-multi-elf64-x64-bin-v2"
+            }
+            // Portable shared ELF marks its dynamic table read-only in v2.
+            (NativeTarget::LinuxAarch64 | NativeTarget::LinuxX64, NativeOutputKind::SharedLib) => {
+                "native-multi-elf64-shared-v2"
+            }
+            _ => "native-multi-v1",
         };
         let art_key = native_artifact_cache_key(compiler_key, target, kind, embed_name, &canon_src);
         if let Some((cached_bytes, meta)) = read_cached_multi_verified(&art_dir, &art_key, target) {
@@ -495,6 +523,12 @@ pub fn compile_zero_llvm_target_with_cache(
         NativeTarget::LinuxX64 | NativeTarget::MacOsX64 | NativeTarget::WindowsX64 => {
             let sys_mod = parse_sys_noe(&n2_src).map_err(|e| e.to_string())?;
             verify_sys_module(&sys_mod).map_err(|e| e.to_string())?;
+            let exit_status =
+                if target == NativeTarget::LinuxX64 && kind == NativeOutputKind::Executable {
+                    linux_x64_entry_status(&sys_mod)?
+                } else {
+                    X64ExitStatus::FromMain
+                };
             let nir_mod = lower_n2_module(&sys_mod)?;
             let raw_x64 = compile_nir_to_raw_x86_64(&nir_mod)?;
             let syms: Vec<CompiledSymbol> = raw_x64
@@ -504,9 +538,13 @@ pub fn compile_zero_llvm_target_with_cache(
                 .collect();
             let bin = match target {
                 NativeTarget::LinuxX64 => match kind {
-                    NativeOutputKind::Executable => {
-                        emit_elf64_executable(EM_X86_64, &raw_x64.code, &raw_x64.rodata, &syms)?
-                    }
+                    NativeOutputKind::Executable => emit_elf64_executable_with_status(
+                        EM_X86_64,
+                        &raw_x64.code,
+                        &raw_x64.rodata,
+                        &syms,
+                        exit_status,
+                    )?,
                     NativeOutputKind::SharedLib => emit_elf64_shared_lib(
                         EM_X86_64,
                         &raw_x64.code,

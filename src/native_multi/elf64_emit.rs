@@ -329,11 +329,27 @@ pub fn emit_elf64_shared_lib(
 /// Emits a standalone, zero-libc, static Linux ELF64 `ET_EXEC` executable with a
 /// 16-byte `_start` raw-syscall trampoline calling `main` and terminating via
 /// `SYS_exit_group` (x86_64: `231`, AArch64: `94`).
+/// The raw caller supplies `main` returning its exit status in the integer result register.
 pub fn emit_elf64_executable(
     e_machine: u16,
     code: &[u8],
     rodata: &[u8],
     symbols: &[CompiledSymbol],
+) -> Result<EmittedBinary, String> {
+    emit_elf64_executable_with_status(e_machine, code, rodata, symbols, X64ExitStatus::FromMain)
+}
+
+pub(super) enum X64ExitStatus {
+    FromMain,
+    Zero,
+}
+
+pub(super) fn emit_elf64_executable_with_status(
+    e_machine: u16,
+    code: &[u8],
+    rodata: &[u8],
+    symbols: &[CompiledSymbol],
+    x64_status: X64ExitStatus,
 ) -> Result<EmittedBinary, String> {
     let main_sym = symbols.iter().find(|s| s.name == "main").ok_or_else(|| {
         "cannot emit standalone Linux ELF64 executable: no `main` function defined in module"
@@ -353,7 +369,7 @@ pub fn emit_elf64_executable(
             // On Linux x86_64 entry, `%rsp` is 16-byte aligned; `call rel32` pushes the
             // 8-byte return address so `main` enters with `%rsp % 16 == 8` (System V ABI).
             //   0x00: e8 <disp32>          call main
-            //   0x05: 48 89 c7             mov rdi, rax
+            //   0x05: 48 89 c7             mov rdi, rax (or xor rdi, rdi for void)
             //   0x08: b8 e7 00 00 00       mov eax, 231 (SYS_exit_group)
             //   0x0d: 0f 05                syscall
             //   0x0f: 90                   nop (pad to 16 bytes)
@@ -364,7 +380,10 @@ pub fn emit_elf64_executable(
                 .map_err(|_| "`main` offset exceeds x86_64 rel32 call range".to_string())?;
             start_stub[0] = 0xE8;
             start_stub[1..5].copy_from_slice(&disp32.to_le_bytes());
-            start_stub[5..8].copy_from_slice(&[0x48, 0x89, 0xC7]);
+            start_stub[5..8].copy_from_slice(match x64_status {
+                X64ExitStatus::FromMain => &[0x48, 0x89, 0xC7],
+                X64ExitStatus::Zero => &[0x48, 0x31, 0xFF],
+            });
             start_stub[8..13].copy_from_slice(&[0xB8, 0xE7, 0x00, 0x00, 0x00]);
             start_stub[13..15].copy_from_slice(&[0x0F, 0x05]);
             start_stub[15] = 0x90;
