@@ -87,23 +87,37 @@ jobs:
           #include <inttypes.h>
           #include <stdint.h>
           #include <stdio.h>
+          #include <string.h>
           #include <unistd.h>
 
           int main(int argc, char **argv) {
-              if (argc != 3) return 90;
+              // Each (symbol, expected decimal result | "absent") is checked on the same handle.
+              if (argc < 4 || argc % 2 != 0) return 90;
               setvbuf(stdout, NULL, _IONBF, 0);
               printf("page_size=%ld OPEN %s\n", sysconf(_SC_PAGESIZE), argv[1]);
               void *handle = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
               if (!handle) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 10; }
               puts("OPEN_OK");
-              dlerror();
-              int64_t (*function)(void) = (int64_t (*)(void))dlsym(handle, argv[2]);
-              const char *error = dlerror();
-              if (error || !function) { fprintf(stderr, "dlsym: %s\n", error ? error : "null"); return 11; }
-              puts("LOOKUP_OK");
-              int64_t result = function();
-              printf("CALL_RESULT=%" PRId64 "\n", result);
-              if (result != INT64_C(7)) return 12;
+              for (int i = 2; i < argc; i += 2) {
+                  const char *name = argv[i], *want = argv[i + 1];
+                  dlerror();
+                  void *address = dlsym(handle, name);
+                  const char *error = dlerror();
+                  if (!strcmp(want, "absent")) {
+                      // A zero symbol address without a loader error is still a resolved symbol.
+                      if (!error || address) { fprintf(stderr, "unexpected export: %s\n", name); return 14; }
+                      printf("ABSENT %s\n", name);
+                      continue;
+                  }
+                  if (error || !address) { fprintf(stderr, "dlsym %s: %s\n", name, error ? error : "null"); return 11; }
+                  printf("LOOKUP_OK %s\n", name);
+                  // Only the known no-argument i64 fixture functions enter this arm.
+                  int64_t (*function)(void) = (int64_t (*)(void))address;
+                  char result[32];
+                  snprintf(result, sizeof result, "%" PRId64, function());
+                  printf("CALL_RESULT=%s %s\n", result, name);
+                  if (strcmp(result, want)) return 12;
+              }
               if (dlclose(handle)) return 13;
               return 0;
           }
@@ -123,9 +137,9 @@ jobs:
             printf '%s: status=%s expected=%s\n' "$label" "$status" "$expected"
             test "$status" -eq "$expected"
           }
-          run_expect 0 good_arm qemu-aarch64 -L "$guest" ./consumer-arm "$dir/good-arm.so" noesis_main
-          run_expect 11 missing_export qemu-aarch64 -L "$guest" ./consumer-arm "$dir/good-arm.so" not_exported
-          run_expect 12 wrong_value qemu-aarch64 -L "$guest" ./consumer-arm "$dir/wrong-arm.so" noesis_main
+          run_expect 0 good_arm qemu-aarch64 -L "$guest" ./consumer-arm "$dir/good-arm.so" noesis_main 7
+          run_expect 11 missing_export qemu-aarch64 -L "$guest" ./consumer-arm "$dir/good-arm.so" not_exported 7
+          run_expect 12 wrong_value qemu-aarch64 -L "$guest" ./consumer-arm "$dir/wrong-arm.so" noesis_main 7
 
           mkdir cache
           test -z "$(find cache -mindepth 1 -print -quit)"
@@ -137,7 +151,7 @@ jobs:
           native_build --target x86_64 --crate-type bin --no-cache -o app-x64
           run_expect 7 x64_executable ./app-x64
           native_build --target x86_64 --crate-type cdylib --no-cache -o noesis-x64.so
-          run_expect 0 x64_dlopen ./consumer-x64 "$dir/noesis-x64.so" noesis_main
+          run_expect 0 x64_dlopen ./consumer-x64 "$dir/noesis-x64.so" noesis_main 7
 
           native_build --target aarch64 --crate-type cdylib -o cold-arm.so | tee cold.txt
           grep -F 'cache=cold-populated' cold.txt
@@ -145,18 +159,23 @@ jobs:
           grep -F 'cache=artifact-hit' warm.txt
           # Trace the actual independent-native shared build, without relying on
           # empty PATH or the CLI's summary to rule out compiler/linker fallback.
-          strace -f -qq -s 4096 -e trace=execve,execveat -e signal=none -o producer.trace \
-            "$cli" build tiny.noe --backend native --target aarch64 --crate-type cdylib \
-            --cache-dir "$dir/cache" --no-cache -o uncached-arm.so | tee uncached.txt
-          cat producer.trace
-          python3 - "$cli" <<'PY'
+          trace_build() {
+            local trace=$1
+            shift
+            strace -f -qq -s 4096 -e trace=execve,execveat -e signal=none -o "$trace" "$cli" "$@" || return
+            cat "$trace" >&2
+            python3 - "$cli" "$trace" <<'PYTRACE'
           import re
           import sys
           from pathlib import Path
-          lines = Path("producer.trace").read_text().splitlines()
+          lines = Path(sys.argv[2]).read_text().splitlines()
           entry = r'\s*(?:\d+\s+)?execve\("' + re.escape(sys.argv[1]) + r'", \[.*\], .*\)\s+= 0'
-          assert len(lines) == 1 and re.fullmatch(entry, lines[0]), "expected exactly the initial Noesis exec"
-          PY
+          if len(lines) != 1 or not re.fullmatch(entry, lines[0]):
+              raise SystemExit("expected exactly the initial Noesis exec")
+          PYTRACE
+          }
+          trace_build producer.trace build tiny.noe --backend native --target aarch64 --crate-type cdylib \
+            --cache-dir "$dir/cache" --no-cache -o uncached-arm.so | tee uncached.txt
           grep -F 'cache=off' uncached.txt
           sha256sum cold-arm.so warm-arm.so uncached-arm.so
           cmp cold-arm.so warm-arm.so
@@ -164,7 +183,7 @@ jobs:
           readelf -h -l -d -S -r --dyn-syms cold-arm.so
           failed=0
           for artifact in cold-arm.so warm-arm.so uncached-arm.so; do
-            if ! run_expect 0 "$artifact" qemu-aarch64 -L "$guest" ./consumer-arm "$dir/$artifact" noesis_main; then
+            if ! run_expect 0 "$artifact" qemu-aarch64 -L "$guest" ./consumer-arm "$dir/$artifact" noesis_main 7; then
               failed=1
             fi
           done
@@ -212,7 +231,7 @@ jobs:
           grep -F 'cache=artifact-hit' legacy-warm.txt
           cmp legacy-cold.so legacy-warm.so
           sha256sum legacy-cold.so legacy-warm.so
-          run_expect 139 legacy_cached_loader qemu-aarch64 -L "$guest" ./consumer-arm "$dir/legacy-warm.so" noesis_main
+          run_expect 139 legacy_cached_loader qemu-aarch64 -L "$guest" ./consumer-arm "$dir/legacy-warm.so" noesis_main 7
           find "$upgrade_cache" -type f -print0 | sort -z | xargs -0 sha256sum > old-cache.txt
           test -s old-cache.txt
           cat old-cache.txt
@@ -225,18 +244,75 @@ jobs:
             echo 'Upgrade returned the exact legacy artifact'
             upgrade_failed=1
           fi
-          run_expect 0 upgraded_loader qemu-aarch64 -L "$guest" ./consumer-arm "$dir/upgraded.so" noesis_main || upgrade_failed=1
+          run_expect 0 upgraded_loader qemu-aarch64 -L "$guest" ./consumer-arm "$dir/upgraded.so" noesis_main 7 || upgrade_failed=1
           env PATH='' "$cli" build tiny.noe --backend native --target aarch64 --crate-type cdylib \
             --cache-dir "$upgrade_cache" -o upgraded-warm.so | tee upgrade-warm.txt
           grep -F 'cache=artifact-hit' upgrade-warm.txt
           cmp upgraded.so upgraded-warm.so
           cmp cold-arm.so upgraded.so
           sha256sum upgraded.so upgraded-warm.so
-          run_expect 0 upgraded_warm_loader qemu-aarch64 -L "$guest" ./consumer-arm "$dir/upgraded-warm.so" noesis_main || upgrade_failed=1
+          run_expect 0 upgraded_warm_loader qemu-aarch64 -L "$guest" ./consumer-arm "$dir/upgraded-warm.so" noesis_main 7 || upgrade_failed=1
           printf 'functional status=%s; layout status=%s; legacy upgrade status=%s\n' "$failed" "$layout_status" "$upgrade_failed"
           test "$failed" = 0
           test "$layout_status" = 0
           test "$upgrade_failed" = 0
+
+          # A separate two-export fixture: do not change the historical cache-upgrade input.
+          cat > named.noe <<'NOE'
+          !N3
+          fn answer() -> i64 {
+              ret 42
+          }
+          fn second() -> i64 {
+              ret 73
+          }
+          NOE
+          sha256sum named.noe
+          check_named() {
+            local stem=$1 artifact=$2 alias
+            local -a checks=("${stem}answer" 42 "${stem}second" 73)
+            for alias in noesis_ acme_ '' _; do
+              if [[ $alias != "$stem" ]]; then
+                checks+=("${alias}answer" absent "${alias}second" absent)
+              fi
+            done
+            run_expect 0 "$artifact" qemu-aarch64 -L "$guest" ./consumer-arm "$dir/$artifact" "${checks[@]}"
+          }
+          cat > named-control.c <<'C'
+          #include <stdint.h>
+          int64_t acme_answer(void) { return 42; }
+          int64_t acme_second(void) { return 73; }
+          C
+          aarch64-linux-gnu-gcc -shared -fPIC -O2 named-control.c -o named-control.so
+          check_named acme_ named-control.so
+          run_expect 14 present_forbidden_alias qemu-aarch64 -L "$guest" ./consumer-arm "$dir/named-control.so" acme_answer absent
+
+          # One cache across effective prefixes: different names must populate different artifacts.
+          mkdir named-cache
+          args=(build named.noe --backend native --target aarch64 --crate-type cdylib --cache-dir "$dir/named-cache")
+          for mode in default acme bare; do
+            case "$mode" in
+              default) prefix=(); stem=noesis_ ;;
+              acme) prefix=(--prefix acme); stem=acme_ ;;
+              bare) prefix=(--prefix ''); stem='' ;;
+            esac
+            base=named-$mode
+            env PATH='' "$cli" "${args[@]}" "${prefix[@]}" -o "$base-cold.so" | tee "$base-cold.txt"
+            grep -F 'cache=cold-populated,' "$base-cold.txt"
+            # Explicit noesis must reuse the omitted default and also reproduce its bytes without cache.
+            if [[ $mode == default ]]; then prefix=(--prefix noesis); fi
+            env PATH='' "$cli" "${args[@]}" "${prefix[@]}" -o "$base-warm.so" | tee "$base-warm.txt"
+            grep -F 'cache=artifact-hit,' "$base-warm.txt"
+            trace_build "$base.trace" "${args[@]}" "${prefix[@]}" --no-cache -o "$base-off.so" | tee "$base-off.txt"
+            grep -F 'cache=off,' "$base-off.txt"
+            sha256sum "$base-cold.so" "$base-warm.so" "$base-off.so"
+            cmp "$base-cold.so" "$base-warm.so"
+            cmp "$base-cold.so" "$base-off.so"
+            readelf --wide --dyn-syms "$base-cold.so"
+            for artifact in "$base-cold.so" "$base-warm.so" "$base-off.so"; do
+              check_named "$stem" "$artifact"
+            done
+          done
       - name: Locked artifact contracts and direct portable ELF emitter tests
         run: |
           cargo test --locked --lib shared_elf_dynamic_metadata_matches_load_for_both_arches -- --nocapture

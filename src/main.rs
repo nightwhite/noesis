@@ -807,7 +807,8 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
 
     if backend == BuildBackend::Native {
         use noesis::native_multi::{
-            compile_linux_x64_cdylib_with_prefix, compile_zero_llvm_target_with_cache,
+            compile_linux_aarch64_cdylib_with_prefix, compile_linux_x64_cdylib_with_prefix,
+            compile_zero_llvm_target_with_cache,
         };
 
         let native_target = match target_raw {
@@ -875,8 +876,8 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         };
 
         let cache_dir = cache_dir.map(Path::new);
-        let report =
-            if (native_target, kind) == (NativeTarget::LinuxX64, NativeOutputKind::SharedLib) {
+        let report = match (native_target, kind) {
+            (NativeTarget::LinuxX64, NativeOutputKind::SharedLib) => {
                 compile_linux_x64_cdylib_with_prefix(
                     &resolved_src,
                     &out_file,
@@ -884,17 +885,26 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                     use_cache,
                     prefix,
                 )
-            } else {
-                compile_zero_llvm_target_with_cache(
+            }
+            (NativeTarget::LinuxAarch64, NativeOutputKind::SharedLib) => {
+                compile_linux_aarch64_cdylib_with_prefix(
                     &resolved_src,
-                    native_target,
-                    kind,
                     &out_file,
                     cache_dir,
                     use_cache,
+                    prefix,
                 )
             }
-            .map_err(|e| remap_err_if_n3(e, line_map.as_deref()))?;
+            _ => compile_zero_llvm_target_with_cache(
+                &resolved_src,
+                native_target,
+                kind,
+                &out_file,
+                cache_dir,
+                use_cache,
+            ),
+        }
+        .map_err(|e| remap_err_if_n3(e, line_map.as_deref()))?;
         let cache_label = if !use_cache {
             "off"
         } else if report.artifact_cache_hit {
