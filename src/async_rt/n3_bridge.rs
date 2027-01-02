@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use crate::async_rt::coro::{
     lower_async_fn_in_module, CalleeKind, CoroFrameLayout, LoweredAsyncFnFragment,
 };
-use crate::sys::frontend::n3::{lower_n3_to_n2_with_map, N3LowerOutput};
+use crate::sys::frontend::n3::{lower_n3_sync_bridge, N3LowerOutput};
 use crate::sys::frontend::{FrontendError, FrontendErrorKind};
 
 // =============================================================================
@@ -61,6 +61,15 @@ pub fn has_async_or_defer_syntax(src: &str) -> bool {
 /// Lowers a `!N3` module containing `async fn`, `await`, `defer`, and/or `block_on(...)` into
 /// canonical `!N2` IR with a 1:1 `!N2 line -> !N3 line` source map.
 pub fn lower_n3_with_async_and_defer(src: &str) -> Result<N3LowerOutput, FrontendError> {
+    lower_with_container_writes(src, &HashSet::new())
+}
+
+/// Carry diagnostic provenance from the original RAII pass into the ordinary
+/// sync composite checker. Coroutine-specific lowering remains unchanged.
+pub(crate) fn lower_with_container_writes(
+    src: &str,
+    container_writes: &HashSet<&'static str>,
+) -> Result<N3LowerOutput, FrontendError> {
     let parsed = parse_top_level(src)?;
 
     // Collect sibling function signatures for cross-calling between sync and async functions.
@@ -215,14 +224,15 @@ pub fn lower_n3_with_async_and_defer(src: &str) -> Result<N3LowerOutput, Fronten
                 "unexpected `async`/`await`/`defer`/`block_on` remained after sync !N3 desugaring",
             ));
         }
-        let lowered_sync = lower_n3_to_n2_with_map(&sync_src).map_err(|mut err| {
-            if let Some(l) = err.line {
-                if l >= 1 && l <= sync_orig_lines.len() {
-                    err.line = Some(sync_orig_lines[l - 1]);
+        let lowered_sync =
+            lower_n3_sync_bridge(&sync_src, container_writes).map_err(|mut err| {
+                if let Some(l) = err.line {
+                    if l >= 1 && l <= sync_orig_lines.len() {
+                        err.line = Some(sync_orig_lines[l - 1]);
+                    }
                 }
-            }
-            err
-        })?;
+                err
+            })?;
         let mapped_lines: Vec<(String, usize)> = lowered_sync
             .n2_source
             .lines()

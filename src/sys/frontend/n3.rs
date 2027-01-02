@@ -47,7 +47,7 @@ pub fn is_n3_source(src: &str) -> bool {
 /// Lowers a `!N3` source string into canonical `!N2` IR and returns both the `!N2` source and
 /// its 1:1 `!N2 line -> !N3 line` source map.
 pub fn lower_n3_to_n2_with_map(src: &str) -> Result<N3LowerOutput, FrontendError> {
-    lower_n3(src, None)
+    lower_n3(src, None, None)
 }
 
 /// Canonical N2 declaration line -> expected canonical declaration from the RAII catalog.
@@ -58,20 +58,34 @@ pub(super) fn lower_n3_for_resolver(
     src: &str,
 ) -> Result<(N3LowerOutput, GeneratedExterns), FrontendError> {
     let mut generated = GeneratedExterns::new();
-    let lowered = lower_n3(src, Some(&mut generated))?;
+    let lowered = lower_n3(src, Some(&mut generated), None)?;
     Ok((lowered, generated))
+}
+
+/// The async bridge copies the sync portion of rewritten N3 into a new module.
+/// Keep the first-pass evidence (even when empty); scanning the new text
+/// cannot distinguish runtime calls from user-written calls removed by the bridge.
+pub(crate) fn lower_n3_sync_bridge(
+    src: &str,
+    container_writes: &HashSet<&'static str>,
+) -> Result<N3LowerOutput, FrontendError> {
+    lower_n3(src, None, Some(container_writes))
 }
 
 fn lower_n3(
     src: &str,
     generated: Option<&mut GeneratedExterns>,
+    inherited_container_writes: Option<&HashSet<&'static str>>,
 ) -> Result<N3LowerOutput, FrontendError> {
     if !super::n3_std_raii::needs_std_raii_desugaring(src) {
-        return lower_after_raii(src);
+        return lower_after_raii(src, inherited_container_writes.unwrap_or(&HashSet::new()));
     }
     // Parsing the RAII source already reports input coordinates. Only the
     // downstream result refers to rewritten text.
-    let rewritten = super::n3_std_raii::desugar_n3_std_raii_with_map(src)?;
+    let mut rewritten = super::n3_std_raii::desugar_n3_std_raii_with_map(src)?;
+    let container_writes = inherited_container_writes
+        .cloned()
+        .unwrap_or_else(|| std::mem::take(&mut rewritten.container_writes));
     let count = src.lines().count();
     if rewritten.input_lines.len() != rewritten.text.lines().count()
         || rewritten
@@ -92,7 +106,7 @@ fn lower_n3(
     } else {
         rewritten
     };
-    let result = lower_after_raii(&rewritten.text);
+    let result = lower_after_raii(&rewritten.text, &container_writes);
     if let (Some(generated), Ok(out)) = (generated, &result) {
         // Project the emission marks BEFORE composition. Several generated and user
         // constructs may share an original location, but each catalog declaration
@@ -158,9 +172,12 @@ fn compose_raii_origins(
     }
 }
 
-fn lower_after_raii(src: &str) -> Result<N3LowerOutput, FrontendError> {
+fn lower_after_raii(
+    src: &str,
+    container_writes: &HashSet<&'static str>,
+) -> Result<N3LowerOutput, FrontendError> {
     if crate::async_rt::has_async_or_defer_syntax(src) {
-        return crate::async_rt::lower_n3_with_async_and_defer(src);
+        return crate::async_rt::n3_bridge::lower_with_container_writes(src, container_writes);
     }
     if !super::n3_types::needs_composite_desugaring(src) {
         return lower_plain_n3(src);
@@ -168,7 +185,7 @@ fn lower_after_raii(src: &str) -> Result<N3LowerOutput, FrontendError> {
 
     // Errors in the composite pass already refer to its input. Only map errors
     // from the next pass, whose tokens refer to the rewritten N3.
-    let rewritten = desugar_composite_preserving_externs(src)?;
+    let rewritten = desugar_composite_preserving_externs(src, container_writes)?;
     if rewritten.input_lines.len() != rewritten.text.lines().count() {
         return Err(inconsistent_composite_map());
     }
@@ -258,7 +275,10 @@ fn lower_plain_n3(src: &str) -> Result<N3LowerOutput, FrontendError> {
 
 /// Runs `n3_types::desugar_n3_composite_types` while preserving top-level `extern fn`
 /// declarations and providing exact stub signatures so `n3_types` infers exact return types.
-fn desugar_composite_preserving_externs(src: &str) -> Result<CompositeRewrite, FrontendError> {
+fn desugar_composite_preserving_externs(
+    src: &str,
+    container_writes: &HashSet<&'static str>,
+) -> Result<CompositeRewrite, FrontendError> {
     let mut extern_lines = Vec::new();
     let mut stub_names = HashSet::new();
     let mut rewritten_lines: Vec<String> = Vec::new();
@@ -304,7 +324,8 @@ fn desugar_composite_preserving_externs(src: &str) -> Result<CompositeRewrite, F
 
     let mut stubbed = rewritten_lines.join("\n");
     stubbed.push('\n');
-    let lowered = desugar_n3_composite_types_without_stub_bodies(&stubbed, &stub_names)?;
+    let lowered =
+        desugar_n3_composite_types_without_stub_bodies(&stubbed, &stub_names, container_writes)?;
     if lowered.input_lines.len() != lowered.text.lines().count() {
         return Err(inconsistent_composite_map());
     }

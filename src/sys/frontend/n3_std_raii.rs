@@ -109,6 +109,9 @@ pub(super) struct RaiiRewrite {
     // Rewritten declaration line -> actual catalog entry. Never mark a user declaration,
     // even when it suppressed an auto declaration of exactly the same signature.
     pub(super) generated_externs: BTreeMap<usize, &'static str>,
+    // For source diagnostics only: generated storage externs without any
+    // occurrence of their name among the original module's identifier tokens.
+    pub(super) container_writes: HashSet<&'static str>,
     // Public rewritten line -> legal line-break anchors in its expression fragments.
     splits: BTreeMap<usize, Vec<SplitAnchor>>,
 }
@@ -166,7 +169,10 @@ impl RaiiRewrite {
             return Err(inconsistent_scalar_projection());
         }
 
-        let mut out = Self::default();
+        let mut out = Self {
+            container_writes: self.container_writes,
+            ..Self::default()
+        };
         let mut splits = self.splits;
         let mut externs = self.generated_externs;
         for (index, (text, origin)) in self.text.lines().zip(self.input_lines).enumerate() {
@@ -231,9 +237,35 @@ fn inconsistent_scalar_projection() -> FrontendError {
 
 pub(super) fn desugar_n3_std_raii_with_map(src: &str) -> Result<RaiiRewrite, FrontendError> {
     let toks = tokenize(src)?;
+    // A generated extern alone is not sufficient provenance: a user might
+    // directly call its symbol (including on the same source line). Reuse the
+    // original lexer tokens, which exclude names in comments and literals.
+    let raw_writes: HashSet<&'static str> = toks
+        .iter()
+        .filter_map(|token| match &token.kind {
+            TokKind::Ident(id) => match id.as_str() {
+                "noesis_vec_push" => Some("noesis_vec_push"),
+                "noesis_vec_set" => Some("noesis_vec_set"),
+                "noesis_map_set" => Some("noesis_map_set"),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
     let module = Parser::new(toks).parse_module()?;
     let mut lowerer = ModuleLowerer::new(&module);
-    lowerer.lower_module(&module)
+    let mut rewritten = lowerer.lower_module(&module)?;
+    rewritten.container_writes = ["noesis_vec_push", "noesis_vec_set", "noesis_map_set"]
+        .into_iter()
+        .filter(|name| {
+            !raw_writes.contains(name)
+                && rewritten
+                    .generated_externs
+                    .values()
+                    .any(|decl| Some(*decl) == runtime_extern_decl(name))
+        })
+        .collect();
+    Ok(rewritten)
 }
 
 // ============================================================================
