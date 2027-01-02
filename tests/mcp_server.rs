@@ -2598,3 +2598,296 @@ fn m13_matrix_legacy_typed_extern_does_not_authorize_mapped_check() {
     }
     client.shutdown();
 }
+
+const SOURCE_BOUNDS: &str =
+    "!N3\nfn probe(buf: ro<u64>, i: usize) -> u64 {\n    ret buf[i + 1 + 2 + 3]\n}\n";
+const SOURCE_IMPORT: &str = "!N3\nuse helper probe\nfn entry() -> u64 { ret 0 }\n";
+
+// Exercise the real renderers and transports, including attempts to apply an edit.
+fn source_error(
+    entry: &std::path::Path,
+    origin: &std::path::Path,
+    line: usize,
+    code: &str,
+    inline: bool,
+) -> (JsonValue, String) {
+    let human = cli_check(entry, false);
+    let json = cli_check(entry, true);
+    assert_eq!(
+        (human.status.code(), json.status.code()),
+        (Some(1), Some(1))
+    );
+    let stderr = String::from_utf8(human.stderr).unwrap();
+    assert!(
+        stderr.contains(&format!("{}:{line}: {code}", origin.display())),
+        "{stderr}"
+    );
+    let r = report(&json);
+    assert_eq!(r.get("dialect").unwrap().as_str(), Some("!N3"));
+    assert_eq!(r.get("ok").unwrap().as_bool(), Some(false));
+    assert_eq!(r.get("path").unwrap().as_str(), origin.to_str());
+    let [d] = r.get("diagnostics").unwrap().as_array().unwrap() else {
+        panic!("{r:?}")
+    };
+    assert_eq!(d.get("line").unwrap().as_usize(), Some(line));
+    assert_eq!(d.get("code").unwrap().as_str(), Some(code));
+    assert_eq!(d.get("severity").unwrap().as_str(), Some("error"));
+    assert_eq!(
+        d.get("phase").unwrap().as_str(),
+        Some(if code == "E3001" { "prover" } else { "parse" })
+    );
+    let entry_text = fs::read_to_string(entry).unwrap();
+    let origin_text = fs::read_to_string(origin).unwrap();
+    let mut client = McpClient::spawn();
+    client.initialize_newline();
+    for mode in 0..=i64::from(inline) {
+        let mut args = vec![("path", entry.to_str().unwrap().into())];
+        if mode == 1 {
+            args.push(("source", entry_text.as_str().into()));
+        }
+        assert_eq!(
+            tool_json(&client.call_tool(
+                10 + mode,
+                "noesis_check",
+                JsonValue::object(args.clone())
+            )),
+            r
+        );
+        args.push(("apply_patch", true.into()));
+        let attempted =
+            tool_json(&client.call_tool(20 + mode, "noesis_check", JsonValue::object(args)));
+        assert_eq!(attempted.get("diagnostics"), r.get("diagnostics"));
+        assert_eq!(
+            attempted.get("patch_applied").unwrap().as_bool(),
+            Some(false)
+        );
+        assert!(
+            attempted.get("patched_source").is_none() && attempted.get("patched_check").is_none()
+        );
+    }
+    client.shutdown();
+    assert_eq!(fs::read_to_string(entry).unwrap(), entry_text);
+    assert_eq!(fs::read_to_string(origin).unwrap(), origin_text);
+    (d.clone(), stderr)
+}
+
+fn source_advice(d: &JsonValue, human: &str) -> String {
+    let message = d.get("message").unwrap().as_str().unwrap();
+    let hint = d.get("hint").unwrap().as_str().unwrap();
+    assert!(!hint.is_empty());
+    let template = d.get("fix_template").unwrap().as_str().unwrap_or("");
+    let advice = format!("{human}\n{message}\n{hint}\n{template}");
+    for internal in [
+        "%",
+        "Reg(",
+        "noesis mask",
+        "!N2",
+        "guard <=",
+        "lhs_operand",
+        "for_range",
+        "zero brackets",
+        "~...",
+    ] {
+        assert!(
+            !advice.contains(internal),
+            "not original-source guidance: {advice}"
+        );
+    }
+    advice
+}
+
+fn assert_source_bounds(d: &JsonValue, human: &str) {
+    assert_eq!(
+        d.get("patch"),
+        Some(&JsonValue::Null),
+        "a lowered edit cannot patch source: {d:?}"
+    );
+    let evidence = d.get("witness").unwrap();
+    let index = evidence.get("%4").unwrap().as_i64().unwrap();
+    let length = evidence.get("len(%0)").unwrap().as_i64().unwrap();
+    assert!(index >= length, "real bounds witness: {evidence:?}");
+    let advice = source_advice(d, human);
+    assert!(
+        human.contains("UNPROVEN BOUNDS") && human.contains("access"),
+        "{human}"
+    );
+    assert!(
+        advice.contains("index") && advice.contains("length"),
+        "{advice}"
+    );
+    assert!(
+        advice.contains("lowered") && advice.contains("witness") && advice.contains("execution"),
+        "{advice}"
+    );
+}
+
+#[test]
+fn m13_source_bounds_does_not_offer_lowered_edit() {
+    let dir = unique_tmp_dir("source_bounds");
+    let entry = dir.join("main.noe");
+    for (spacer, line) in [("", 3), ("// inserted comment\n\n", 5)] {
+        fs::write(
+            &entry,
+            SOURCE_BOUNDS.replace("    ret", &format!("{spacer}    ret")),
+        )
+        .unwrap();
+        let (d, human) = source_error(&entry, &entry, line, "E3001", true);
+        assert_source_bounds(&d, &human);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn m13_source_bounds_imported_access_has_source_advice() {
+    let dir = unique_tmp_dir("source_imported_bounds");
+    let entry = dir.join("main.noe");
+    let dep = dir.join("helper.noe");
+    fs::write(&entry, SOURCE_IMPORT).unwrap();
+    fs::write(
+        &dep,
+        SOURCE_BOUNDS.replace("fn probe", "// public entry\npub fn probe"),
+    )
+    .unwrap();
+    let (d, human) = source_error(&entry, &dep, 4, "E3001", false);
+    assert_source_bounds(&d, &human);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn m13_source_frontend_syntax_retains_reason() {
+    let dir = unique_tmp_dir("source_syntax");
+    let entry = dir.join("main.noe");
+    fs::write(
+        &entry,
+        "!N3\nfn choose(flag: bool) -> i64 {\n var d: i64 = if flag { 1 } else { 2 }\n ret d\n}\n",
+    )
+    .unwrap();
+    let (d, human) = source_error(&entry, &entry, 3, "E1001", true);
+    assert!(
+        human.contains("unexpected token") && human.contains("expression"),
+        "{human}"
+    );
+    source_advice(&d, &human);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn m13_source_guard_error_is_not_a_lowered_parser_recipe() {
+    let dir = unique_tmp_dir("source_guard");
+    let entry = dir.join("main.noe");
+    fs::write(
+        &entry,
+        "!N3\nfn probe(buf: ro<u64>, i: usize) -> u64 {\n guard i < #buf\n ret buf[i]\n}\n",
+    )
+    .unwrap();
+    let (d, human) = source_error(&entry, &entry, 3, "E1001", true);
+    assert!(human.contains("guard"), "{human}");
+    source_advice(&d, &human);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn m13_source_unknown_parameter_type_retains_reason() {
+    let dir = unique_tmp_dir("source_type");
+    let entry = dir.join("main.noe");
+    fs::write(&entry, "!N3\nfn probe(x: wobble) -> i64 { ret 0 }\n").unwrap();
+    let (d, human) = source_error(&entry, &entry, 2, "E1001", true);
+    assert!(
+        human.contains("unknown parameter type") && human.contains("wobble"),
+        "{human}"
+    );
+    source_advice(&d, &human);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn m13_source_inline_import_never_reads_a_dependency() {
+    let dir = unique_tmp_dir("source_inline_import");
+    let entry = dir.join("main.noe");
+    fs::write(&entry, SOURCE_IMPORT).unwrap();
+    let (missing, human) = source_error(&entry, &entry, 2, "E1001", false);
+    assert!(
+        human.contains("helper") && human.contains("not found"),
+        "{human}"
+    );
+    let mut client = McpClient::spawn();
+    client.initialize_newline();
+    let args = || {
+        JsonValue::object([
+            ("path", entry.to_str().unwrap().into()),
+            ("source", SOURCE_IMPORT.into()),
+        ])
+    };
+    let absent = tool_json(&client.call_tool(10, "noesis_check", args()));
+    fs::write(
+        dir.join("helper.noe"),
+        "!N3\npub fn probe() -> u64 { ret 0 }\n",
+    )
+    .unwrap();
+    assert!(cli_check(&entry, false).status.success());
+    assert_eq!(
+        tool_json(&client.call_tool(11, "noesis_check", args())),
+        absent
+    );
+    client.shutdown();
+    let d = &absent.get("diagnostics").unwrap().as_array().unwrap()[0];
+    assert_eq!(absent.get("ok").unwrap().as_bool(), Some(false));
+    assert_eq!(absent.get("path").unwrap().as_str(), entry.to_str());
+    assert_eq!(d.get("line").unwrap().as_usize(), Some(2));
+    assert_eq!(d.get("code").unwrap().as_str(), Some("E1001"));
+    assert!(d
+        .get("message")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains("unexpected top-level token `use`"));
+    let advice = source_advice(d, "");
+    assert!(
+        advice.contains("inline") && advice.contains("file"),
+        "{advice}"
+    );
+    source_advice(&missing, &human);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn m13_source_native_dialect_and_guarded_controls() {
+    let dir = unique_tmp_dir("source_controls");
+    let entry = dir.join("main.noe");
+    fs::write(
+        &entry,
+        "!N3\nfn probe(buf: ro<u64>, i: usize) -> u64 {\n if i < #buf { ret buf[i] }\n ret 0\n}\n",
+    )
+    .unwrap();
+    let valid = cli_check(&entry, true);
+    assert!(valid.status.success() && cli_check(&entry, false).status.success());
+    let r = report(&valid);
+    assert_eq!(r.get("functions_verified").unwrap().as_usize(), Some(1));
+    assert_eq!(
+        r.get("eliminated_bounds_checks").unwrap().as_usize(),
+        Some(1)
+    );
+    for (dialect, src, native_hint) in [
+        (
+            "!N2",
+            include_str!("../conformance/v1.0/negative/e1001_syntax_error.noe"),
+            "noesis mask",
+        ),
+        ("!N1", "!N1 2\nnot_a_capsule_instruction\n", "prefix-Polish"),
+    ] {
+        fs::write(&entry, src).unwrap();
+        let invalid = cli_check(&entry, true);
+        assert_eq!(invalid.status.code(), Some(1));
+        let r = report(&invalid);
+        assert_eq!(r.get("dialect").unwrap().as_str(), Some(dialect));
+        let d = &r.get("diagnostics").unwrap().as_array().unwrap()[0];
+        assert_eq!(d.get("code").unwrap().as_str(), Some("E1001"));
+        assert!(d
+            .get("hint")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains(native_hint));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
