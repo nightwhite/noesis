@@ -91,6 +91,26 @@ def check_registration(plan):
             "unbalanced schedule; each session/phase/cell/comparison needs 10 of each order")
 
 
+def check_controls(controls, variants):
+    # Do not ask an unsafe historical binary to run on a feature-ineligible guest.
+    keys(controls, ("safe", "candidate"), "correctness controls")
+    for role, kernels in controls.items():
+        keys(kernels, ("dot", "q8"), f"{role} controls")
+        for kernel, record in kernels.items():
+            label = f"{role}/{kernel} control"
+            native = "native_vector_witness" if kernel == "dot" else "native_output"
+            keys(record, ("artifact", "log_sha256", native, "guests"), label)
+            require(equal(record["artifact"], variants[role][kernel]), f"{label}: wrong artifact")
+            require(sha(record["log_sha256"]), f"{label}: invalid log_sha256")
+            require(record[native] is True, f"{label}: {native} not true")
+            guests = record["guests"]
+            keys(guests, ("Haswell", "Haswell,-xsave", "qemu64"), f"{label}: guests")
+            for guest, result in guests.items():
+                keys(result, ("no_library", "scalar_output"), f"{label}/{guest}")
+                for k in result:
+                    require(result[k] is True, f"{label}/{guest}: {k} not true")
+
+
 def aliases(variants):
     result = {}
     for kernel in ("dot", "q8"):
@@ -143,10 +163,11 @@ def preflight(plan_file, pin, raw_file, show_pair=None):
     selected = None
     with raw_file.open(encoding="utf-8") as stream:
         header = strict_json(stream.readline())
-        keys(header, ("schema", "plan_sha256", "provenance"), "receipt header")
+        keys(header, ("schema", "plan_sha256", "provenance", "controls"), "receipt header")
         require(header["schema"] == "simd-raw-v1", "unknown receipt schema")
         require(equal(header["plan_sha256"], pin), "receipt plan digest mismatch")
         require(equal(header["provenance"], plan["provenance"]), "receipt provenance mismatch")
+        check_controls(header["controls"], plan["variants"])
         for pair in plan["schedule"]:
             line = stream.readline()
             require(line, f"missing pair: {pair['id']}")
