@@ -35,7 +35,7 @@ An RFC is **not** required for:
 
 ## 3. Governance & Team Structure
 
-Noesis follows a transparent, team-based stewardship model modeled after Rust and Zig governance:
+These teams define the stewardship scopes and decision authorities used in ordinary team governance:
 
 | Team | Scope & Stewardship | Decision Authority |
 | :--- | :--- | :--- |
@@ -48,8 +48,20 @@ Noesis follows a transparent, team-based stewardship model modeled after Rust an
 
 ### Maintainer Responsibilities & Conflict of Interest
 
-- Reviewers must disclose affiliations when an RFC affects a proprietary runtime, LLM provider, or commercial integration.
-- No single reviewer may unilaterally merge a language, ABI, or soundness RFC; every RFC requires consensus from the owning team plus an explicit **Soundness & AI-Fluency Sign-Off**.
+- Record the authors, reviewing parties, deciding authority, and relevant affiliations or interests, including proprietary runtimes, LLM providers and commercial integrations. An unresolved credible conflict of interest or soundness concern blocks a decision.
+- In ordinary team governance, no single reviewer may unilaterally merge a language, ABI, or soundness RFC; every RFC requires consensus from the owning team plus an explicit **Soundness & AI-Fluency Sign-Off**.
+
+### Who decides when the project has one maintainer?
+
+Use single-maintainer procedure (“solo mode”) only while exactly one human has accepted formal maintainer responsibility across the project. The public roster for this amendment names **@nightwhite**, repository owner and sole maintainer. The owner is accountable for decisions in the Core and specialist scopes listed above; the table is not a list of additional people or a claim of technical expertise in every scope. Keep a public record of owner designation, accepted appointments, scopes and departures. Cite that record and identify the affected scopes on each solo RFC. If authority is unclear, do not proceed.
+
+AI systems and bots may advise, but never count as maintainers, team members, quorum or votes. Silence, absence, dissent and abstention do not reduce membership. Do not redefine active membership for an individual RFC or use solo mode to bypass a cross-team disagreement. As soon as a second human accepts formal responsibility, use ordinary team procedure, including for pending decisions. A prior solo decision to begin an FCP does not meet the team threshold or start its clock.
+
+### Adoption and effective date of this amendment
+
+[Issue #167](https://github.com/nightwhite/noesis/issues/167) records why the owner proposed this one-time charter revision: the previous charter assigned amendments to Core but provided no procedure for an actual sole maintainer. This is an owner-established amendment, not a vote of a pre-existing team. Publish the rationale, independent specification and quality reviews of the exact proposal, disclosures and disposition of material objections. The owner must then explicitly accept the exact reviewed commit (full SHA); proposing or preparing the amendment is not adoption. Only normal merge of that reviewed text after required checks makes the revision effective. Record the merge commit and UTC time. Until then, the prior charter governs.
+
+Apply the new procedure prospectively: no retroactive credit for reviews, votes or elapsed time on a pending RFC. A pending RFC using solo mode needs fresh Stage 2 reviews and its own Stage 3 FCP. Adopting this charter does not accept any RFC. A change in governance never silently waives the substantive safety, ABI or edition guarantees in §§1, 2 and 5.
 
 ---
 
@@ -61,28 +73,35 @@ Every RFC progresses through six explicit, publicly tracked stages:
 Open a GitHub Discussion (category `Pre-RFC`) or Issue summarizing the problem, motivating workloads, and rough sketch. Gather early feedback before drafting formal grammar or proof rules.
 
 ### Stage 1 — Draft RFC Pull Request
-Fork `nightwhite/noesis`, copy the `RFC-0000` template (Section 7) to `docs/rfcs/0000-short-kebab-title.md`, and open a Pull Request titled `RFC: <Concise Title>`. A shepherd from the owning team is assigned within **7 days**.
+Fork `nightwhite/noesis`, copy the `RFC-0000` template (Section 7) to `docs/rfcs/0000-short-kebab-title.md`, and open a Pull Request titled `RFC: <Concise Title>`. Assign a shepherd from the owning team within **7 days**. In solo mode the owner is the shepherd and records the owning scope; this role does not count as an independent review.
 
 ### Stage 2 — Technical Review, Soundness & AI-Fluency Audit
-The owning team and community review the proposal against four mandatory checklists:
+The owning team (or the sole owner in solo mode) and community review the proposal against four mandatory checklists:
 1. **Formal Soundness Check**: Does the proposal preserve `0 unsafe` / `0 runtime bounds-check` guarantees and avoid undefined behavior under the Noesis Memory Model?
 2. **AI-Fluency & Constrained Decoding Check**: Can `MaskEngine` enforce the syntax incrementally in $O(1)$–$O(\text{scope})$ state, and can `--diag json v2` emit a concrete counterexample witness and 1-turn repair patch?
 3. **Self-Hosting Check**: Can `selfhost/noesisc.noe` implement the feature cleanly while preserving deterministic Stage-1 == Stage-2 == Stage-3 cryptographic fixed-point compilation?
 4. **Zero-Dependency Check**: Does the implementation maintain **0 external Cargo dependencies** for the core compiler and single binary?
 
+In solo mode obtain at least **two independent technical reviews** by non-authors working separately on the same commit. One reviews the specification and soundness; the other reviews quality, ABI compatibility and AI fluency/diagnostics. Between them, address all four checklists, including self-hosting and dependencies. For each review publish reviewer identity (human or AI; identify the AI system/provider), scope, full commit SHA, evidence, disagreements, resolutions and remaining limitations. Separate what the design makes feasible from what tests or measurements actually demonstrate. Reviews are advice, not signatures or human consensus. The owner must give a separate, evidence-linked **Soundness & AI-Fluency Sign-Off** for that exact commit; signing as owner does not make the owner an independent reviewer.
+
 ### Stage 3 — Final Comment Period (FCP)
-Once unresolved concerns are addressed, a team member initiates an **FCP** via a public summary comment proposing one of:
+Once unresolved concerns are addressed, a team member (the owner in solo mode) posts a public summary proposing one of:
 - **FCP Merge** (accept RFC),
 - **FCP Close** (reject RFC with recorded rationale), or
 - **FCP Postpone** (defer to a future milestone/Edition).
 
-**FCP Requirements**:
+**Ordinary team FCP requirements:**
 - **Duration**: **10 calendar days** from the time supermajority team sign-off is reached.
 - **Sign-Off Threshold**: At least **two-thirds (2/3)** of active owning-team members check off, with **zero** unaddressed blocking objections (`concern` blocks).
 - Anyone in the community may raise a novel technical concern during the 10-day window, which pauses the timer until the owning team explicitly resolves it.
 
+**Solo FCP:**
+1. With no outstanding material blockers, the owner starts the FCP by posting explicit approval of the exact reviewed commit for public comment. The start post must identify the proposal (Merge, Close or Postpone), applicable charter revision, full RFC commit SHA, review and sign-off evidence, concern log, actual UTC start and deadline **10 calendar days** later. The owner's proposal is not a 1/1 vote, a two-thirds vote or final acceptance.
+2. Anyone may raise a novel material concern. Pause the clock when it is raised; log the pause, resolution and evidence, UTC resumption and extended deadline. Paused time does not count. A material change requires fresh independent reviews, a fresh owner sign-off on the new exact head and a new full FCP. For an editorial-only revision, publish the diff; both reviewers and the owner must confirm on the record that their assessments apply to the exact final head before a decision.
+3. Only after the full period elapses with no unresolved material objections may the owner publicly record a final **Merge**, **Close** or **Postpone** with the exact final SHA and rationale. Silence, a timer or green CI is not a decision.
+
 ### Stage 4 — Active & Tracking Issue
-Upon FCP Merge:
+No experimental implementation may begin before an RFC receives a final FCP Merge decision. Upon that decision:
 1. The RFC file is assigned its sequential PR number (`docs/rfcs/NNNN-short-kebab-title.md`).
 2. A **Tracking Issue** is opened linking implementation PRs, conformance tests, `MaskEngine` updates, `noesisc` self-hosting support, and `SKILL.md` documentation.
 3. Experimental implementations land behind an explicit feature gate or unstable edition flag until conformance criteria are satisfied.
@@ -92,7 +111,9 @@ Stabilization requires a **Stabilization Report** on the Tracking Issue demonstr
 - Passing conformance tests and differential fuzzing / SMT verification (zero soundness regressions).
 - Updated `docs/SPEC.md` and embedded `skills/noesis/SKILL.md`.
 - Zero regressions across `Noesis-Bench` and `selfhost_bootstrap`.
-- A brief 7-day Stabilization FCP by the owning team.
+- A separate **7-day Stabilization FCP** by the owning team (the owner in solo mode).
+
+In solo mode, the owner opens the stabilization FCP on the exact stabilization revision, linking the report and evidence above and recording the UTC start and deadline. Use the same public concern log, pause and resolution rules as Stage 3; a material change needs fresh reviews and a new full **7-day** period. After seven unpaused days and resolution of material objections, the owner must explicitly record the final decision on the exact stabilization revision. Neither RFC acceptance nor passing CI authorizes stabilization.
 
 ---
 
